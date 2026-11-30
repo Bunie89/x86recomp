@@ -142,6 +142,18 @@ target_compile_features(gl_draw_test PRIVATE cxx_std_20)
 target_compile_options(gl_draw_test PRIVATE -O2)
 add_test(NAME gl_draw COMMAND gl_draw_test)
 
+# gpu_frame: one real frame through the SDL_GPU backend (Vulkan on Windows
+# and Linux, Metal on macOS): fixed-function state, a texture, present and
+# readback. Skips (77) on a host without a usable GPU device.
+add_executable(gpu_frame_test gpu_frame_test.cpp)
+target_link_libraries(gpu_frame_test PRIVATE recomp_gfx)
+add_test(NAME gpu_frame COMMAND gpu_frame_test)
+set_tests_properties(gpu_frame PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT_MODIFICATION
+  "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_gfx>")
+
 # pacing_test: FramePacer's rate and that it waits without spinning;
 # portable. Timing-sensitive, so it runs alone.
 add_executable(pacing_test pacing_test.cpp

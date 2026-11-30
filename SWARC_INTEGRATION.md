@@ -83,7 +83,7 @@ The Windows host is now real, not assumed:
   `FindWindowW`, `SetWindowTextW`, `GetWindowTextW`/Length and
   `GetWindowThreadProcessId` are implemented.
 
-Verification: all 54 tests pass in `build/win64` with
+Verification: all 55 tests pass in `build/win64` with
 `ctest -C RelWithDebInfo`, including guest memory, eight 32-bit PIE
 runtime fixtures (entry/ExitThread, file and mapping I/O, threads and
 interlocked operations, binary CRLF and INI reads, code in a second
@@ -96,6 +96,12 @@ transcendental tolerance when the host's underflow flags and tags follow
 that 1-ulp difference; exactly equal values still require exactly equal
 state.
 
+A real frame now goes through the SDL_GPU device on this host
+(`gpu_frame`, Vulkan): fixed-function state, a CPU-uploaded texture, a
+textured quad, a 2D blit, present, and back/front-buffer readback with
+exact pixel checks. The test skips (CTest 77) on a host without a usable
+GPU device.
+
 Known gaps, deliberately recorded rather than hidden:
 
 - Window titles and class names are stored as Windows-1252 narrow strings,
@@ -105,11 +111,13 @@ Known gaps, deliberately recorded rather than hidden:
 - Windows Bink reads a handle's movie into memory instead of mapping it
   (no placeholder-reservation view yet); large movies cost memory and
   time. The Windows test skips the sparse-file memory assertions.
-- The native Direct3D 9 forwarding backend and a game rendering
-  comparison remain outstanding; the SDL_GPU/Vulkan path is compiled but
-  not yet exercised against a game frame on this host.
+- `gpu_frame` covers the fixed-function and 2D paths, not Direct3D 9's
+  programmable pipeline (`CreateShader`/`DrawShader`) on the device: that
+  still needs a game frame or a synthetic shader draw. The native D3D9
+  forwarding backend remains outstanding, and no game checkout was
+  available here to compare a real frame.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
   through). Game projects must re-lift and diff their `generated/`
-  before updating; no game checkout was available in this environment.
+  before updating.
 
