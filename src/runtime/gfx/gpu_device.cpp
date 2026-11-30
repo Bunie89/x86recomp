@@ -809,14 +809,16 @@ class GpuDevice final : public Device {
 
   void ReadBack(const Rect& r, void* dst, uint32_t pitch, Format fmt) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
-    ReadTexture(pass_color_, pass_w_, pass_h_, r, dst, pitch, fmt, pass_levels_[0]);
+    ReadTexture(pass_color_, pass_w_, pass_h_, r, dst, pitch, fmt, pass_levels_[0],
+                static_cast<SDL_GPUTextureFormat>(pass_fmts_[0]));
   }
 
   uint32_t StartReadBack(const Rect& r) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     uint32_t t = next_read_++;
     if (!t) t = next_read_++;
-    reads_[t] = StartRead(pass_color_, pass_w_, pass_h_, r, false, pass_levels_[0]);
+    reads_[t] = StartRead(pass_color_, pass_w_, pass_h_, r, false, pass_levels_[0],
+                          static_cast<SDL_GPUTextureFormat>(pass_fmts_[0]));
     return t;
   }
 
@@ -1516,6 +1518,8 @@ void r_color0(inout vec4 c) {
   // into `tb` (download_tb_ unless `own`), done when `fence` signals.
   struct Read {
     Rect r{}, c{};
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    uint32_t row_bytes = 0;
     SDL_GPUTransferBuffer* tb = nullptr;
     SDL_GPUFence* fence = nullptr;
     bool own = false;
@@ -1686,9 +1690,11 @@ void r_color0(inout vec4 c) {
 
   // Whether recorded draws or queued uploads use `t`.
   bool Pending(SDL_GPUTexture* t) const {
-    if (!cmds_.empty())
+    if (!cmds_.empty() || pass_clear_color_ || pass_clear_depth_ || pass_clear_stencil_) {
+      if (pass_depth_ == t) return true;
       for (SDL_GPUTexture* x : pass_colors_)
         if (x && x == t) return true;
+    }
     for (const Upload& u : uploads_)
       if (u.tex == t) return true;
     for (const Cmd& c : cmds_)
@@ -2173,8 +2179,9 @@ void main() {
   }
 
   void ReadTexture(SDL_GPUTexture* tex, int tw, int th, const Rect& r, void* dst, uint32_t pitch,
-                   Format fmt, int level = 0) {
-    Read rd = StartRead(tex, tw, th, r, true, level);
+                   Format fmt, int level = 0,
+                   SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM) {
+    Read rd = StartRead(tex, tw, th, r, true, level, format);
     FinishRead(rd, dst, pitch, fmt);
   }
 
@@ -2190,14 +2197,19 @@ void main() {
   // Copies `r` of `tex` (mip `level`, tw x th; after everything recorded
   // so far) into a download transfer buffer: the shared one for a read
   // finished at once (ReadTexture), else one of the read's own.
-  Read StartRead(SDL_GPUTexture* tex, int tw, int th, const Rect& r, bool shared, int level = 0) {
+  Read StartRead(SDL_GPUTexture* tex, int tw, int th, const Rect& r, bool shared, int level = 0,
+                 SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM) {
     Flush();
     Read rd;
     rd.r = r;
     rd.c = Clip(r, tw, th);
     int w = rd.c.right - rd.c.left, h = rd.c.bottom - rd.c.top;
     if (w <= 0 || h <= 0 || !tex) return rd;
-    uint32_t bytes = uint32_t(w) * uint32_t(h) * 4;
+    rd.format = format;
+    // Only colour render targets reach this path; use the actual GPU format.
+    const uint32_t bytes = SDL_CalculateGPUTextureFormatSize(format, uint32_t(w), uint32_t(h), 1);
+    if (!bytes || bytes % uint32_t(h)) FatalF("gfx: invalid readback size");
+    rd.row_bytes = bytes / uint32_t(h);
     if (!shared) {
       rd.tb = NewDownload(bytes);
       rd.own = true;
@@ -2237,14 +2249,22 @@ void main() {
     int w = rd.c.right - rd.c.left, h = rd.c.bottom - rd.c.top;
     if (dst) {
       SDL_WaitForGPUFences(dev_, true, &rd.fence, 1);
-      const auto* px = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(dev_, rd.tb, false));
+      const auto* px = static_cast<const uint8_t*>(SDL_MapGPUTransferBuffer(dev_, rd.tb, false));
+      if (!px) FatalF("gfx: map download buffer: %s", SDL_GetError());
       uint32_t bpp = BitsPerPixel(fmt) / 8;
       // Rows of the requested rectangle that fell outside the target stay
       // as they were.
       int ox = rd.c.left - rd.r.left, oy = rd.c.top - rd.r.top;
       for (int y = 0; y < h; y++) {
-        const uint32_t* s = px + size_t(y) * uint32_t(w);
+        const uint8_t* row = px + size_t(y) * rd.row_bytes;
         uint8_t* out = static_cast<uint8_t*>(dst) + size_t(y + oy) * pitch + size_t(ox) * bpp;
+        if (rd.format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM) {
+          if (GpuFormat(fmt) != rd.format || uint64_t(w) * bpp != rd.row_bytes)
+            FatalF("gfx: unsupported readback format conversion");
+          std::memcpy(out, row, rd.row_bytes);
+          continue;
+        }
+        const auto* s = reinterpret_cast<const uint32_t*>(row);
         if (fmt == Format::X8R8G8B8 || fmt == Format::A8R8G8B8) {
           auto* o = reinterpret_cast<uint32_t*>(out);
           for (int x = 0; x < w; x++) o[x] = s[x] | 0xFF000000u;
