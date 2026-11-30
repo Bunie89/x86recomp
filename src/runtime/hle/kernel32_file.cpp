@@ -52,7 +52,6 @@ inline ssize_t pwrite(int fd, const void* buf, size_t n, int64_t off) {
 #else
 #include <dirent.h>
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifndef O_BINARY
@@ -240,27 +239,6 @@ std::string Resolve(const std::string& root, const std::vector<std::string>& com
     cur = next;
   }
   return cur;
-}
-
-// FindFirstFile's mask: '*' and '?' (patterns here are already lower-cased).
-bool WildcardMatch(const std::string& pat, const std::string& name) {
-  size_t p = 0, n = 0, star = std::string::npos, mark = 0;
-  while (n < name.size()) {
-    if (p < pat.size() && (pat[p] == '?' || pat[p] == name[n])) {
-      p++;
-      n++;
-    } else if (p < pat.size() && pat[p] == '*') {
-      star = p++;
-      mark = n;
-    } else if (star != std::string::npos) {
-      p = star + 1;
-      n = ++mark;
-    } else {
-      return false;
-    }
-  }
-  while (p < pat.size() && pat[p] == '*') p++;
-  return p == pat.size();
 }
 
 }  // namespace
@@ -1278,15 +1256,13 @@ uint32_t FindFirstFile(Ctx& c, const std::string& guest_pattern, bool wide) {
   std::string gdir = pattern.substr(0, s), mask = pattern.substr(s + 1);
   if (gdir.size() == 2) gdir += '\\';
   auto f = std::make_shared<FindObject>();
-  std::string lmask = Lower(mask);
-  if (lmask == "*.*") lmask = "*";
   std::set<std::string> seen;  // lower case: the overlay hides the install
   for (const std::string& hdir : HostDirs(gdir)) {
     std::vector<std::string> names;
     if (!ListHostDir(hdir, &names)) continue;
     for (const std::string& name : names) {
       std::string ln = Lower(name);
-      if (WildcardMatch(lmask, ln) && seen.insert(ln).second)
+      if (MatchFileMask(mask, name) && seen.insert(ln).second)
         f->entries.push_back({hdir, name});
     }
   }

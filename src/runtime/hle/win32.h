@@ -158,6 +158,43 @@ std::vector<S> SplitCommandLine(const S& cmd) {
   return args;
 }
 
+// FindFirstFile DOS wildcard semantics, adapted from SwARc 3c396d318e.
+// Two rolling rows avoid recursive backtracking on long '*' patterns.
+inline bool MatchFileMask(std::string mask, const std::string& name) {
+  const bool had_dot = !mask.empty() && mask.back() == '.';
+  if (mask.find_first_not_of('.') != std::string::npos)
+    while (!mask.empty() && (mask.back() == '.' || mask.back() == ' ')) mask.pop_back();
+  std::string e = Lower(mask), n = Lower(name);
+  if (e == "*.*") e = "*";
+  else {
+    for (size_t i = 1; i < e.size(); ++i) {
+      if (e[i] == '.' && e[i - 1] == '*') e[i - 1] = '<';  // DOS_STAR
+      if ((e[i] == '?' || e[i] == '*') && e[i - 1] == '.') e[i - 1] = '"'; // DOS_DOT
+    }
+    for (char& ch : e) if (ch == '?') ch = '>'; // DOS_QM
+  }
+  if (had_dot && !e.empty() && e.back() == '*') e.back() = '<';
+  const size_t dot = n.rfind('.');
+  std::vector<uint8_t> next(n.size() + 1), cur(n.size() + 1);
+  next[n.size()] = 1;
+  for (size_t i = e.size(); i-- > 0;) {
+    const char ch = e[i];
+    for (size_t j = n.size() + 1; j-- > 0;) {
+      const bool more = j < n.size();
+      if (ch == '*' || ch == '<')
+        cur[j] = next[j] || (more && (ch == '*' || j != dot) && cur[j + 1]);
+      else if (ch == '>')
+        cur[j] = more && n[j] != '.' ? next[j + 1] : next[j];
+      else if (ch == '"')
+        cur[j] = more ? (n[j] == '.' && next[j + 1]) : next[j];
+      else
+        cur[j] = more && n[j] == ch && next[j + 1];
+    }
+    next.swap(cur);
+  }
+  return next[0] != 0;
+}
+
 // Windows-1252 text as UTF-8, for host APIs that take UTF-8 (SDL window
 // titles, message boxes). macOS rejects titles that are not valid UTF-8.
 inline std::string AnsiToUtf8(const std::string& s) {
