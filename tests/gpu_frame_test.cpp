@@ -252,6 +252,70 @@ int main() {
       return Fail("staging ring overwrite or upload ordering");
     dev->DestroyTexture(targets[i]);
   }
+  // Fixed-function depth, stencil and blend tests, isolated from the
+  // preceding programmable and upload cases. Use the original white texel.
+  dev->SetTexture(0, tex);
+  const auto depth = dev->CreateDepth(64, 64, Format::D24S8);
+  if (!depth) return Fail("D24S8 depth/stencil");
+  dev->SetRenderTarget(0, depth);
+  dev->SetViewport({0, 0, 64, 64, 0.0f, 1.0f});
+  auto solid = [&](uint32_t color, float z) {
+    Vertex v[6];
+    for (int i = 0; i < 6; ++i) { v[i] = quad[i]; v[i].color = color; v[i].z = z; }
+    dev->Draw(D3DPT_TRIANGLELIST, kFvf, v, 6, sizeof(Vertex), nullptr, 0);
+  };
+  auto center = [&]() {
+    uint32_t value = 0;
+    dev->ReadBack({32, 32, 33, 33}, &value, 4, Format::A8R8G8B8);
+    return value;
+  };
+  dev->SetRenderState(7, 1);   // ZENABLE
+  dev->SetRenderState(14, 1);  // ZWRITEENABLE
+  dev->SetRenderState(23, 2);  // ZFUNC LESS
+  dev->SetRenderState(52, 0);  // STENCILENABLE
+  dev->SetRenderState(27, 0);  // ALPHABLENDENABLE
+  dev->Clear(0, nullptr, 7, 0xFF000000u, 1.0f, 0);
+  solid(0xFFFF0000u, 0.25f);
+  solid(0xFF00FF00u, 0.75f);
+  if (center() != 0xFFFF0000u) return Fail("depth rejection");
+  solid(0xFF0000FFu, 0.125f);
+  if (center() != 0xFF0000FFu) return Fail("depth acceptance");
+
+  dev->SetRenderState(7, 0);
+  dev->SetRenderState(52, 1);
+  dev->SetRenderState(53, 1);  // STENCILFAIL KEEP
+  dev->SetRenderState(54, 1);  // STENCILZFAIL KEEP
+  dev->SetRenderState(55, 3);  // STENCILPASS REPLACE
+  dev->SetRenderState(56, 8);  // STENCILFUNC ALWAYS
+  dev->SetRenderState(57, 7);  // STENCILREF
+  dev->SetRenderState(58, 0xFF);
+  dev->SetRenderState(59, 0xFF);
+  dev->Clear(0, nullptr, 7, 0xFF000000u, 1.0f, 0);
+  solid(0xFFFF0000u, 0.5f);
+  dev->SetRenderState(55, 1);  // KEEP
+  dev->SetRenderState(56, 3);  // EQUAL
+  dev->SetRenderState(57, 8);
+  solid(0xFF00FF00u, 0.5f);
+  if (center() != 0xFFFF0000u) return Fail("stencil rejection");
+  dev->SetRenderState(57, 7);
+  solid(0xFF0000FFu, 0.5f);
+  if (center() != 0xFF0000FFu) return Fail("stencil acceptance");
+
+  dev->SetRenderState(52, 0);
+  dev->Clear(0, nullptr, 1, 0xFF0000FFu, 1.0f, 0);
+  dev->SetRenderState(27, 1);
+  dev->SetRenderState(19, 5);  // SRCALPHA
+  dev->SetRenderState(20, 6);  // INVSRCALPHA
+  dev->SetRenderState(171, 1); // ADD
+  solid(0x80FF0000u, 0.5f);
+  const uint32_t blended = center();
+  const int r = int((blended >> 16) & 255), g = int((blended >> 8) & 255),
+            blue = int(blended & 255);
+  if (r < 127 || r > 129 || g != 0 || blue < 126 || blue > 128)
+    return Fail("source-alpha blend");
+  dev->SetRenderState(27, 0);
+  dev->SetRenderTarget(0, 0);
+  dev->DestroyDepth(depth);
   dev->SetTexture(0, 0);
   dev->DestroyTexture(streaming);
   dev->DestroyTexture(tex);
