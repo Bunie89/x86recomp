@@ -49,10 +49,10 @@ void GuestAllocator::FreeGap(uint64_t va, uint64_t* base, uint64_t* size) const 
 
 uint64_t GuestAllocator::Reserve(uint64_t va, uint64_t size, bool top_down) {
   std::lock_guard<std::recursive_mutex> l(mu_);
-  if (!size) return 0;
+  if (!size || size > hi_ || size > UINT64_MAX - (kPage - 1)) return 0;
   size = RoundUp(size, kPage);
   auto fits = [&](uint64_t base) {
-    if (base < lo_ || uint64_t(base) + size > hi_) return false;
+    if (base < lo_ || base > hi_ || size > hi_ - base) return false;
     auto it = regions_.lower_bound(base);
     if (it != regions_.end() && it->first < base + size) return false;
     if (it != regions_.begin()) {
@@ -79,28 +79,26 @@ uint64_t GuestAllocator::Reserve(uint64_t va, uint64_t size, bool top_down) {
     regions_[cand] = size;
     return cand;
   }
+  // Check each gap after rounding the candidate down to allocation granularity.
   uint64_t top = hi_;
-  for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
-    uint64_t end = it->first + it->second;
-    if (end > top) {
-      top = std::min(top, it->first);
-      continue;
+  for (auto it = regions_.rbegin();; ++it) {
+    const uint64_t low = it == regions_.rend() ? lo_ : it->first + it->second;
+    if (top >= size) {
+      const uint64_t cand = (top - size) & ~(kGranularity - 1);
+      if (cand >= low && fits(cand)) {
+        regions_[cand] = size;
+        return cand;
+      }
     }
-    if (top - end >= size) break;
-    top = it->first;
+    if (it == regions_.rend()) return 0;
+    top = std::min(top, it->first);
   }
-  if (top < size) return 0;
-  uint64_t cand = (top - size) & ~(kGranularity - 1);
-  if (!fits(cand)) return 0;
-  regions_[cand] = size;
-  return cand;
 }
 
 bool GuestAllocator::Commit(uint64_t va, uint64_t size, Prot prot) {
   std::lock_guard<std::recursive_mutex> l(mu_);
   Region r;
-  if (!FindLocked(va, &r) || uint64_t(va) + size > uint64_t(r.base) + r.size)
-    return false;
+  if (!FindLocked(va, &r) || size > r.base + r.size - va) return false;
   // Commit only pages not already committed, so existing data survives
   // (MEM_COMMIT on committed pages is a no-op apart from protection).
   uint64_t s = va & ~(kPage - 1), e = RoundUp(va + size, kPage);
@@ -117,6 +115,11 @@ bool GuestAllocator::Decommit(uint64_t va, uint64_t size) {
   std::lock_guard<std::recursive_mutex> l(mu_);
   Region r;
   if (!FindLocked(va, &r)) return false;
+  if (!size) {
+    if (va != r.base) return false;
+    size = r.size;
+  }
+  if (size > r.base + r.size - va) return false;
   mem_->Decommit(va, size);
   return true;
 }
@@ -222,6 +225,7 @@ void GuestHeap::EraseFree(uint64_t addr) {
 uint64_t GuestHeap::Alloc(uint64_t size, bool zero) {
   std::lock_guard<std::mutex> l(mu_);
   uint64_t req = size;
+  if (size > UINT64_MAX - (kAlign - 1)) return 0;
   size = RoundUp(std::max<uint64_t>(size, 1), kAlign);
   auto it = free_by_size_.lower_bound(size);
   if (it == free_by_size_.end()) {
@@ -278,6 +282,7 @@ uint64_t GuestHeap::ReAlloc(uint64_t p, uint64_t size, bool zero,
     if (it == used_.end()) return 0;
     old_req = it->second.requested;
     old_size = it->second.size;
+    if (size > UINT64_MAX - (kAlign - 1)) return 0;
     uint64_t want = RoundUp(std::max<uint64_t>(size, 1), kAlign);
     if (want <= old_size) {  // shrink (keep the block) or same
       it->second.requested = size;

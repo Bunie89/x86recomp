@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <typeinfo>
 #include <set>
 #include <thread>
 #include <vector>
@@ -260,6 +261,7 @@ std::string NameOf(gaddr va, bool wide = false) {
 // Registers a named object or returns the existing one (ERROR_ALREADY_EXISTS).
 template <typename Make>
 uint32_t CreateNamed(const std::string& name, Make make) {
+  using Made = typename decltype(make())::element_type;
   std::shared_ptr<KObject> obj;
   bool existed = false;
   {
@@ -267,6 +269,10 @@ uint32_t CreateNamed(const std::string& name, Make make) {
     if (!name.empty()) {
       auto it = g_named.find(name);
       if (it != g_named.end()) {
+        if (typeid(*it->second) != typeid(Made)) {
+          hle::SetLastError(win32::kErrorInvalidHandle);
+          return 0;
+        }
         obj = it->second;
         existed = true;
       }
@@ -326,6 +332,7 @@ HLE("kernel32.dll", CreateMutexA, 3) {
   uint32_t h = CreateNamed(NameOf(Arg(c, 2)), [] {
     return std::make_shared<MutexObject>();
   });
+  if (!h) return 0;
   if (own) {
     auto m = std::dynamic_pointer_cast<MutexObject>(GetHandle(h));
     std::lock_guard<std::mutex> l(g_wait_mu);
