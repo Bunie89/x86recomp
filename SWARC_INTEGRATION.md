@@ -212,3 +212,19 @@ Known gaps, deliberately recorded rather than hidden:
   through the recompiler needs a decrypted image of the same build; the
   lifter is not meant to execute the vendor's decryptor.
 
+
+## Fifth pass: D3D9 resource and readback correctness
+
+Checkpoint: `archive/windows-x64-56-tests` at `03b8c8c824a903950f1e5aac6f5a601fa5269f26` preserves the locally reported 56-test baseline. New changes are on `stabilization/windows-x64`; they have not been built or run here.
+
+- `d07469d`: track offscreen locks, reject copies with locked surfaces, accept SYSTEMMEM offscreen sources in UpdateSurface, use accounted LevelMem allocations, avoid allocating unused DEFAULT texture shadows, protect existing shared lock shadows from in-flight writes, and distinguish NO_DIRTY_UPDATE from READONLY. GetRenderTargetData now checks locked offscreen destinations and returns E_OUTOFMEMORY for failed level allocations.
+- `3636f55`: preserve source alpha in SDL_GPU synchronous and ticketed readback; keep opaque alpha for XRGB/front/back surfaces; validate mip levels.
+- `8b63464`: extend the existing guest D3D9 frame fixture with offscreen lock and unlock error cases, GetRenderTargetData exact alpha readback, invalid UpdateSurface rectangles, locked-source rejection, and sampled offscreen uploads. The 64x64 screenshot checks remain.
+
+### Verification requested
+
+Rebuild the existing Windows configuration and run CTest, especially `runtime_d3d9_frame_fixture` and `gpu_frame`. The new guest fixture exit codes 20–30 identify the new resource checks. Compare the actual alpha value against 0x40203040 if exit 25 occurs. Run the real-game smoke test again. Do not weaken the pixel checks to hide a regression. The new fixture exercises only a subset of the D3D9 resource rules.
+
+### Remaining gaps
+
+Native D3D9 reference forwarding and real-game pixel comparisons remain outstanding. LockFile-family HLE is still a placeholder; implement guest handle and byte-range semantics with tests rather than blindly applying host file locks to shared overlays. UpdateTexture dirty-region/shadow behavior, FillLevel's failure path, standalone destination surface support, and the shared heap's exhausted-rename behavior need further review. Command-buffer batching and fixed-function interface migration should follow GPU regression verification, not precede it. Windows CI has not been added in this pass.
