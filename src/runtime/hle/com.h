@@ -94,6 +94,11 @@ T* As(uint32_t guest) {
 uint32_t AddRef(uint32_t guest);
 // Drops a reference; destroys the object at zero. Returns the new count.
 uint32_t Release(uint32_t guest);
+// Destroys every object still published when the emulated process ends,
+// including references the guest leaked. RunProcess calls it before it
+// returns: otherwise the table's static destructor does, during the host
+// DLL's CRT teardown, after the modules the objects' destructors use.
+void Shutdown();
 
 // The same through the host object, for a caller that holds a reference
 // to it already (a binding): an atomic count, no lock and no lookup, as

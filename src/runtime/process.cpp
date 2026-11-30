@@ -15,6 +15,7 @@
 #include <system_error>
 #include <thread>
 
+#include "runtime/hle/com.h"
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
 #include "runtime/lifted.h"
@@ -499,7 +500,11 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
   InitKernel32State();
 
   Thread* main = CreateGuestThread(p.img.stack_reserve);
-  return int(RunOnMainThread(main, p.img.entry));
+  const uint32_t code = RunOnMainThread(main, p.img.entry);
+  // The guest may have leaked interfaces: destroy them now, while the HLE
+  // modules that their destructors call into are still loaded and whole.
+  com::Shutdown();
+  return int(code);
 }
 
 }  // namespace recomp

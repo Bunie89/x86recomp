@@ -126,6 +126,21 @@ void ReleaseHeld(Object* o) {
   Release(o->guest);
 }
 
+void Shutdown() {
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  // Through Release, so a parent (a texture level's surface) releases its
+  // children as it goes. References a binding held go too.
+  while (!g_objects.empty()) {
+    const uint32_t guest = g_objects.rbegin()->first;
+    while (g_objects.count(guest)) Release(guest);
+  }
+  for (auto& s : g_slot) s.store(nullptr, std::memory_order_release);
+  g_free_slots.clear();
+  g_next_slot = 1;
+  g_vtables.clear();
+  g_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
 guest::GUID ReadGuid(uint32_t va) {
   guest::GUID g;
   std::memcpy(&g, GPtr(va), sizeof g);
