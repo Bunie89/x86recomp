@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "runtime/gfx/device.h"
+#include "runtime/hlsl/hlsl.h"
 
 namespace {
 
@@ -109,7 +110,52 @@ int main() {
   dev->BeginScene();
   dev->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0);
   dev->Draw(D3DPT_TRIANGLELIST, kFvf, quad, 6, sizeof(Vertex), nullptr, 0);
-  // The 2D path draws over the quad, so one frame checks both pipelines.
+
+  // Direct3D 9's programmable path: a translated vertex/pixel shader pair
+  // reads a float3 position from a stream and a sampler register, drawing
+  // a blue triangle over the white quad.
+  recomp::hlsl::Program vs, ps;
+  std::string err;
+  const char* kVs =
+      "struct VOut { float4 pos : POSITION; float4 color : COLOR0; float2 uv : TEXCOORD0; };\n"
+      "VOut main(float3 p : POSITION) {\n"
+      "  VOut o;\n"
+      "  o.pos = float4(p, 1.0);\n"
+      "  o.color = float4(0, 0, 1, 1);\n"
+      "  o.uv = float2(0.5, 0.5);\n"
+      "  return o;\n"
+      "}\n";
+  const char* kPs =
+      "sampler2D s0;\n"
+      "float4 main(float4 color : COLOR0, float2 uv : TEXCOORD0) : COLOR {\n"
+      "  return float4(0, 0, tex2D(s0, uv).a, 1);\n"
+      "}\n";
+  if (!recomp::hlsl::Compile(kVs, {}, "main", "vs_3_0", 0, &vs, &err) ||
+      !recomp::hlsl::Compile(kPs, {}, "main", "ps_3_0", 0, &ps, &err)) {
+    std::fprintf(stderr, "gpu_frame: HLSL: %s\n", err.c_str());
+    return Fail("cannot translate the test shaders");
+  }
+  const recomp::gfx::ShaderId vs_id = dev->CreateShader(vs);
+  const recomp::gfx::ShaderId ps_id = dev->CreateShader(ps);
+  const float tri[9] = {0.4f, -0.4f, 0.5f, 1.0f, -0.4f, 0.5f,
+                        0.4f, -1.0f, 0.5f};
+  const recomp::gfx::VertexInput input{0, 0, 2};  // stream 0, FLOAT3
+  recomp::gfx::ShaderDraw sd;
+  sd.vs = vs_id;
+  sd.ps = ps_id;
+  sd.prim = D3DPT_TRIANGLELIST;
+  sd.primitives = 1;
+  sd.inputs = &input;
+  sd.input_count = 1;
+  sd.streams[0].data = reinterpret_cast<const uint8_t*>(tri);
+  sd.streams[0].size = sizeof tri;
+  sd.streams[0].stride = 12;
+  sd.vertex_count = 3;
+  sd.textures[0] = tex;
+  dev->DrawShader(sd);
+
+  // The 2D path draws over the quad, so one frame checks all three
+  // pipelines.
   const uint32_t red[4] = {kBlit, kBlit, kBlit, kBlit};
   dev->Blit(red, 8, recomp::gfx::Format::A8R8G8B8, {0, 0, 2, 2}, {0, 0, 8, 8},
             false, 0);
@@ -133,6 +179,12 @@ int main() {
     if (blit != kBlit) {
       std::fprintf(stderr, "gpu_frame: %s blit is %08X, expected %08X\n",
                    which, blit, kBlit);
+      return false;
+    }
+    const uint32_t shader = px[48 * kWidth + 48];
+    if (shader != 0xFF0000FFu) {
+      std::fprintf(stderr, "gpu_frame: %s shader pixel is %08X, expected FF0000FF\n",
+                   which, shader);
       return false;
     }
     return true;

@@ -99,7 +99,10 @@ state.
 A real frame now goes through the SDL_GPU device on this host
 (`gpu_frame`, Vulkan): fixed-function state, a CPU-uploaded texture, a
 textured quad, a 2D blit, present, and back/front-buffer readback with
-exact pixel checks. The test skips (CTest 77) on a host without a usable
+exact pixel checks. The same frame draws with a translated Direct3D 9
+shader pair (HLSL -> GLSL -> SPIR-V, a POSITION stream input, a COLOR
+varying and a sampler register), so the programmable path is exercised
+on a device too. The test skips (CTest 77) on a host without a usable
 GPU device.
 
 Known gaps, deliberately recorded rather than hidden:
@@ -111,11 +114,11 @@ Known gaps, deliberately recorded rather than hidden:
 - Windows Bink reads a handle's movie into memory instead of mapping it
   (no placeholder-reservation view yet); large movies cost memory and
   time. The Windows test skips the sparse-file memory assertions.
-- `gpu_frame` covers the fixed-function and 2D paths, not Direct3D 9's
-  programmable pipeline (`CreateShader`/`DrawShader`) on the device: that
-  still needs a game frame or a synthetic shader draw. The native D3D9
-  forwarding backend remains outstanding, and no game checkout was
-  available here to compare a real frame.
+- `gpu_frame` covers the fixed-function, 2D and translated-shader paths on
+  the SDL_GPU device, but not the Direct3D 9 HLE modules end to end
+  (`d3d9.cpp`, `d3d9_draw.cpp` on guest COM calls) or a game's own frame:
+  no game checkout was available here to compare. The native D3D9
+  forwarding backend remains outstanding.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
   through). Game projects must re-lift and diff their `generated/`
