@@ -536,7 +536,13 @@ class GpuDevice final : public Device {
     std::lock_guard<std::recursive_mutex> l(mu_);
     auto it = textures_.find(id);
     if (it == textures_.end()) return;
-    if (Pending(it->second.tex)) Flush();
+    const bool pass_bound = pass_depth_ == it->second.tex ||
+        std::find(pass_colors_.begin(), pass_colors_.end(), it->second.tex) != pass_colors_.end();
+    if (pass_bound || Pending(it->second.tex)) Flush();
+    if (pass_bound) {
+      pass_color_ = pass_depth_ = nullptr;
+      pass_colors_.fill(nullptr);
+    }
     bool bound = current_color_ == id;
     if (current_color_ == id) current_color_ = 0, current_level_ = 0;
     for (ColorTarget& e : current_extra_)
@@ -545,7 +551,7 @@ class GpuDevice final : public Device {
       if (current_depth_ == z) current_depth_ = 0, bound = true;
       depths_.erase(z);
     }
-    if (bound) BindTarget();
+    if (bound || pass_bound) BindTarget();
     SDL_ReleaseGPUTexture(dev_, it->second.tex);
     textures_.erase(it);
     for (TextureId& s : stage_tex_)
@@ -723,11 +729,15 @@ class GpuDevice final : public Device {
     if (it == depths_.end()) return;
     for (auto& [tid, t] : textures_)
       if (t.depth == id) return;  // a depth texture's: DestroyTexture lets go of it
-    if (pass_depth_ == it->second.tex) Flush();
-    if (current_depth_ == id) {
-      current_depth_ = 0;
-      BindTarget();
+    const bool pass_bound = pass_depth_ == it->second.tex;
+    if (pass_bound) {
+      Flush();
+      pass_color_ = pass_depth_ = nullptr;
+      pass_colors_.fill(nullptr);
     }
+    const bool bound = current_depth_ == id;
+    if (bound) current_depth_ = 0;
+    if (bound || pass_bound) BindTarget();
     SDL_ReleaseGPUTexture(dev_, it->second.tex);
     depths_.erase(it);
   }
@@ -2225,9 +2235,11 @@ void main() {
     if (w <= 0 || h <= 0 || !tex) return rd;
     rd.format = format;
     // Only colour render targets reach this path; use the actual GPU format.
-    const uint32_t bytes = SDL_CalculateGPUTextureFormatSize(format, uint32_t(w), uint32_t(h), 1);
-    if (!bytes || bytes % uint32_t(h)) FatalF("gfx: invalid readback size");
-    rd.row_bytes = bytes / uint32_t(h);
+    const uint32_t block = SDL_GPUTextureFormatTexelBlockSize(format);
+    if (!block || uint64_t(w) * block > UINT32_MAX / uint32_t(h))
+      FatalF("gfx: invalid readback size");
+    rd.row_bytes = uint32_t(w) * block;
+    const uint32_t bytes = rd.row_bytes * uint32_t(h);
     if (!shared) {
       rd.tb = NewDownload(bytes);
       rd.own = true;

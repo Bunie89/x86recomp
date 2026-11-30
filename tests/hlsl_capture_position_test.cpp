@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
                         << "#define R_CAPTURE_RANGE_BINDING set = 1, binding = 5\n"
                         << prelude.str() << v;
     const std::string cmd =
-        std::string(argv[1]) + " -V --quiet -o " + path + ".spv " + path + " > " + path + ".log 2>&1";
+        std::string("\"") + argv[1] + "\" -V --quiet -o \"" + path + ".spv\" \"" + path + "\" > \"" + path + ".log\" 2>&1";
     check(std::system(cmd.c_str()) == 0, std::string(c.name) + ": glslang takes it (" + path + ")");
   }
 
