@@ -99,12 +99,42 @@ struct StdIoObject : KObject {
   int fd;
 };
 
+struct FileObject;
+struct ByteRange {
+  const FileObject* owner;
+  uint64_t first, end;  // half-open
+  bool exclusive;
+};
+struct FileRanges {
+  std::mutex mu;
+  std::vector<ByteRange> ranges;
+};
+std::mutex g_ranges_mu;
+std::map<std::string, std::weak_ptr<FileRanges>> g_ranges;
+
+std::shared_ptr<FileRanges> RangesFor(const std::string& key) {
+  std::lock_guard<std::mutex> l(g_ranges_mu);
+  auto& weak = g_ranges[key];
+  auto state = weak.lock();
+  if (!state) weak = state = std::make_shared<FileRanges>();
+  return state;
+}
+
 struct FileObject : KObject {
   FileObject() : KObject(Type::File) {}
   ~FileObject() override {
+    if (ranges) {
+      std::lock_guard<std::mutex> l(ranges->mu);
+      auto& v = ranges->ranges;
+      v.erase(std::remove_if(v.begin(), v.end(), [this](const ByteRange& r) {
+        return r.owner == this;
+      }), v.end());
+    }
     if (fd >= 0) close(fd);
   }
   int fd = -1;
+  uint32_t access = 0;
+  std::shared_ptr<FileRanges> ranges;
 };
 
 struct FindObject : KObject {
@@ -483,6 +513,9 @@ uint32_t CreateFile(Ctx& c, const std::string& gpath) {
   RECOMP_TRACE("  CreateFile(%s) -> %s\n", gpath.c_str(), path.c_str());
   auto f = std::make_shared<FileObject>();
   f->fd = fd;
+  f->access = access;
+  // The guest sees one logical file even when writes create an overlay.
+  f->ranges = RangesFor(win32::Lower(AbsGuest(gpath)));
   SetLastError(exists && (disp == 2 || disp == 4) ? kErrorAlreadyExists : 0);
   return NewHandle(f);
 }
@@ -494,6 +527,41 @@ int FdOf(uint64_t h) {
   auto o = GetHandle(h);
   return o ? FileFd(o.get()) : -1;
 }
+
+// Keep a handle alive across I/O and serialize operations on the same
+// guest file. Lock enforcement is guest-local: it never locks the retail
+// install on behalf of an overlay save.
+struct FileAccess {
+  std::shared_ptr<KObject> object;
+  FileObject* file = nullptr;
+  std::unique_lock<std::mutex> lock;
+  int fd = -1;
+  explicit FileAccess(uint32_t handle) : object(GetHandle(handle)) {
+    if (!object) return;
+    fd = FileFd(object.get());
+    if (object->type == KObject::Type::File) {
+      file = static_cast<FileObject*>(object.get());
+      if (file->ranges) lock = std::unique_lock<std::mutex>(file->ranges->mu);
+    }
+  }
+  bool Allowed(uint64_t at, uint64_t count, bool write) const {
+    if (!count || !file || !file->ranges) return true;
+    if (count > UINT64_MAX - at) return false;
+    for (const auto& r : file->ranges->ranges) {
+      if (at >= r.end || r.first >= at + count) continue;
+      if (r.exclusive ? r.owner != file : write) return false;
+    }
+    return true;
+  }
+  bool Check(uint32_t count, bool write, gaddr ovl = 0) const {
+    if (!file || !file->ranges || file->ranges->ranges.empty() || !count) return true;
+    int64_t at = ovl ? int64_t(uint64_t(Rd32(ovl + 8)) | uint64_t(Rd32(ovl + 12)) << 32)
+                     : lseek(fd, 0, SEEK_CUR);
+    if (at < 0) { SetLastError(kErrorInvalidParameter); return false; }
+    if (!Allowed(uint64_t(at), count, write)) { SetLastError(33); return false; }
+    return true;
+  }
+};
 
 // OVERLAPPED { Internal, InternalHigh, Offset, OffsetHigh, hEvent }:
 // ReadFile/WriteFile with one transfer at its offset at once and complete
@@ -523,7 +591,8 @@ uint64_t OverlappedTransfer(int fd, gaddr buf, uint32_t n, gaddr out, gaddr ovl,
 }
 
 HLE64("kernel32.dll", ReadFile, 5) {
-  int fd = FdOf(Arg(c, 0));
+  FileAccess file(uint32_t(Arg(c, 0)));
+  int fd = file.fd;
   gaddr buf = Arg(c, 1), out = Arg(c, 3);
   uint32_t n = uint32_t(Arg(c, 2));
   if (fd < 0) {
@@ -532,8 +601,10 @@ HLE64("kernel32.dll", ReadFile, 5) {
   }
   if (Arg(c, 4)) {
     if (g_proc->x64) FatalF("ReadFile with OVERLAPPED is not supported in x64 guests");
+    if (!file.Check(n, false, Arg(c, 4))) { if (out) Wr32(out, 0); return 0; }
     return OverlappedTransfer(fd, buf, n, out, Arg(c, 4), false);
   }
+  if (!file.Check(n, false)) { if (out) Wr32(out, 0); return 0; }
   lazy::Touch(buf, n);  // the kernel does not fault on lazy pages
   ssize_t r = n ? read(fd, GPtr(buf), n) : 0;
   if (r < 0) {
@@ -575,13 +646,15 @@ namespace {
 // routine runs at the thread's next alertable wait, as on Windows. Reading
 // at or past the end completes with ERROR_HANDLE_EOF.
 HLE("kernel32.dll", ReadFileEx, 5) {
-  int fd = FdOf(Arg(c, 0));
+  FileAccess file(uint32_t(Arg(c, 0)));
+  int fd = file.fd;
   gaddr buf = Arg(c, 1), ovl = Arg(c, 3);
   uint32_t n = uint32_t(Arg(c, 2)), routine = uint32_t(Arg(c, 4));
   if (fd < 0 || !ovl) {
     SetLastError(kErrorInvalidHandle);
     return 0;
   }
+  if (!file.Check(n, false, ovl)) return 0;
   int64_t at = int64_t(uint64_t(Rd32(ovl + 8)) | uint64_t(Rd32(ovl + 12)) << 32);
   lazy::Touch(buf, n);
   ssize_t r = n ? pread(fd, GPtr(buf), n, at) : 0;
@@ -601,7 +674,8 @@ HLE("kernel32.dll", ReadFileEx, 5) {
 }
 
 HLE64("kernel32.dll", WriteFile, 5) {
-  int fd = FdOf(Arg(c, 0));
+  FileAccess file(uint32_t(Arg(c, 0)));
+  int fd = file.fd;
   gaddr buf = Arg(c, 1), out = Arg(c, 3);
   uint32_t n = uint32_t(Arg(c, 2));
   if (fd < 0) {
@@ -610,8 +684,10 @@ HLE64("kernel32.dll", WriteFile, 5) {
   }
   if (Arg(c, 4)) {
     if (g_proc->x64) FatalF("WriteFile with OVERLAPPED is not supported in x64 guests");
+    if (!file.Check(n, true, Arg(c, 4))) { if (out) Wr32(out, 0); return 0; }
     return OverlappedTransfer(fd, buf, n, out, Arg(c, 4), true);
   }
+  if (!file.Check(n, true)) { if (out) Wr32(out, 0); return 0; }
   lazy::Touch(buf, n);
   ssize_t r = n ? write(fd, GPtr(buf), n) : 0;
   if (r < 0) {
@@ -634,7 +710,8 @@ HLE("kernel32.dll", GetOverlappedResult, 4) {
 }
 
 HLE64("kernel32.dll", SetFilePointer, 4) {
-  int fd = FdOf(Arg(c, 0));
+  FileAccess file(uint32_t(Arg(c, 0)));
+  int fd = file.fd;
   int64_t dist = int32_t(Arg(c, 1));
   gaddr hi = Arg(c, 2);
   uint32_t method = uint32_t(Arg(c, 3));
@@ -657,7 +734,8 @@ HLE64("kernel32.dll", SetFilePointer, 4) {
 // dwMoveMethod). The LARGE_INTEGER takes two stack slots on x86, one
 // register on x64.
 HLE64("kernel32.dll", SetFilePointerEx, 5) {
-  int fd = FdOf(Arg(c, 0));
+  FileAccess file(uint32_t(Arg(c, 0)));
+  int fd = file.fd;
   const int k = g_proc->x64 ? 0 : 1;
   int64_t dist = g_proc->x64 ? int64_t(Arg(c, 1))
                              : int64_t((uint64_t(Arg(c, 2)) << 32) | uint32_t(Arg(c, 1)));
@@ -689,12 +767,64 @@ HLE("kernel32.dll", SetEndOfFile, 1) {
   return 1;
 }
 
-// Byte-range locks are advisory bookkeeping for a single process here; the
-// save path only needs the calls to succeed.
-HLE("kernel32.dll", LockFile, 5) { return 1; }
-HLE("kernel32.dll", UnlockFile, 5) { return 1; }
-HLE("kernel32.dll", LockFileEx, 6) { return 1; }
-HLE("kernel32.dll", UnlockFileEx, 5) { return 1; }
+// Synchronous guest-local byte ranges. DuplicateHandle shares the same
+// FileObject, so its ranges live until the final duplicate closes.
+// A conflicting LockFileEx fails immediately even without FAIL_IMMEDIATELY:
+// asynchronous waiting/cancellation and cross-process locks are not modeled.
+uint64_t RangeWord(uint64_t low, uint64_t high) {
+  return uint32_t(low) | (uint64_t(uint32_t(high)) << 32);
+}
+uint32_t FileRange(uint32_t handle, uint64_t first, uint64_t count,
+                   bool unlock, bool exclusive) {
+  FileAccess f(handle);
+  if (!f.file || !f.file->ranges) { SetLastError(kErrorInvalidHandle); return 0; }
+  if (!(f.file->access & 0xC0000000u)) { SetLastError(kErrorAccessDenied); return 0; }
+  if (!count || count > UINT64_MAX - first) { SetLastError(kErrorInvalidParameter); return 0; }
+  auto& v = f.file->ranges->ranges;
+  const uint64_t end = first + count;
+  if (unlock) {
+    auto i = std::find_if(v.begin(), v.end(), [&](const ByteRange& r) {
+      return r.owner == f.file && r.first == first && r.end == end;
+    });
+    if (i == v.end()) { SetLastError(158); return 0; }  // ERROR_NOT_LOCKED
+    v.erase(i);
+    return 1;
+  }
+  for (const auto& r : v) {
+    if (first >= r.end || r.first >= end) continue;
+    if (exclusive || (r.exclusive && r.owner != f.file)) {
+      SetLastError(33);  // ERROR_LOCK_VIOLATION
+      return 0;
+    }
+  }
+  v.push_back({f.file, first, end, exclusive});
+  return 1;
+}
+HLE("kernel32.dll", LockFile, 5) {
+  return FileRange(Arg(c, 0), RangeWord(Arg(c, 1), Arg(c, 2)),
+                   RangeWord(Arg(c, 3), Arg(c, 4)), false, true);
+}
+HLE("kernel32.dll", UnlockFile, 5) {
+  return FileRange(Arg(c, 0), RangeWord(Arg(c, 1), Arg(c, 2)),
+                   RangeWord(Arg(c, 3), Arg(c, 4)), true, true);
+}
+HLE("kernel32.dll", LockFileEx, 6) {
+  const uint32_t flags = Arg(c, 1), ovl = Arg(c, 5);
+  if (!ovl || Arg(c, 2) || (flags & ~3u)) { SetLastError(kErrorInvalidParameter); return 0; }
+  const auto ok = FileRange(Arg(c, 0), RangeWord(Rd32(ovl + 8), Rd32(ovl + 12)),
+                            RangeWord(Arg(c, 3), Arg(c, 4)), false, (flags & 2) != 0);
+  if (ok) {
+    Wr32(ovl, 0); Wr32(ovl + 4, 0);
+    if (uint32_t ev = Rd32(ovl + 16) & ~1u) SignalEventHandle(ev, false);
+  }
+  return ok;
+}
+HLE("kernel32.dll", UnlockFileEx, 5) {
+  const uint32_t ovl = Arg(c, 4);
+  if (!ovl || Arg(c, 1)) { SetLastError(kErrorInvalidParameter); return 0; }
+  return FileRange(Arg(c, 0), RangeWord(Rd32(ovl + 8), Rd32(ovl + 12)),
+                   RangeWord(Arg(c, 2), Arg(c, 3)), true, true);
+}
 
 HLE("kernel32.dll", GetFileSize, 2) {
   int fd = FdOf(Arg(c, 0));
