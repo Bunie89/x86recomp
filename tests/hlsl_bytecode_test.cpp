@@ -88,6 +88,7 @@ struct Case {
   Tokens tokens;
   size_t inputs, varyings;
   uint32_t colors;
+  std::vector<const char*> glsl = {};
 };
 
 std::vector<Case> Cases() {
@@ -206,6 +207,18 @@ std::vector<Case> Cases() {
     a.I(POW, {Dst(R, 1, 1), Src(R, 0, kXXXX), Src(C, 1, kXXXX)});
     a.I(MOV, {Dst(OC, 0), Src(R, 0)});
     cs.push_back({"ps30", a.End(), 0, 2, 1});
+  }
+  {  // ps_3_0: input reads relative to the loop register
+    Asm a(true, 3, 0);
+    a.Dcl(5, 0, Dst(V, 0));
+    a.Dcl(10, 0, Dst(V, 1));
+    a.I(DEFI, {Dst(I, 0), 2, 0, 1, 0});
+    a.I(MOV, {Dst(R, 0), Src(C, 0)});
+    a.I(LOOP, {Src(AL, 0), Src(I, 0)});
+    a.I(ADD, {Dst(R, 0), Src(R, 0), Src(V, 0, 0xE4, 0, true), 0x80000000u | TypeBits(AL)});
+    a.I(ENDLOOP, {});
+    a.I(MOV, {Dst(OC, 0), Src(R, 0)});
+    cs.push_back({"ps30_relative", a.End(), 0, 2, 1, {"r_v[r_aL + 0]"}});
   }
   return cs;
 }
@@ -501,6 +514,12 @@ int main(int argc, char** argv) {
       std::printf("FAIL %s: %zu inputs, %zu varyings, colours %X\n", c.name, p.inputs.size(),
                   p.varyings.size(), p.color_outputs);
       failures++;
+    }
+    for (const char* expected : c.glsl) {
+      if (p.glsl.find(expected) == std::string::npos) {
+        std::printf("FAIL %s: missing %s\n", c.name, expected);
+        failures++;
+      }
     }
     std::string path = std::string(argv[3]) + "/bytecode_" + c.name + (vs ? ".vert" : ".frag");
     std::ofstream(path) << "#version 450\n#define " << (vs ? "R_VERTEX_SHADER" : "R_PIXEL_SHADER")

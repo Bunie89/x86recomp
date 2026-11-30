@@ -1119,7 +1119,9 @@ class Translator {
   std::string Reg(const Param& p) {
     switch (p.type) {
       case TEMP: return "r_t[" + std::to_string(p.num) + "]";
-      case INPUT: return "r_v[" + std::to_string(p.num) + "]";
+      case INPUT:
+        if (p.rel) return "r_v[" + RelIndex(p) + " + " + std::to_string(p.num) + "]";
+        return "r_v[" + std::to_string(p.num) + "]";
       case CONST: case CONST2: case CONST3: case CONST4: {
         uint32_t k = ConstIndex(p);
         if (p.rel) return "r_crel(" + RelIndex(p) + " + " + std::to_string(k) + ")";
