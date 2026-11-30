@@ -270,8 +270,9 @@ lifter is tractable (rexglue-style: one C++ function per guest function).
     Flags read after an indirect call (or a resumed SEH/setjmp frame)
     are kept by every return (`indirect`);
   - DF, AC and ID live in Ctx::eflags only in 32-bit lifted code (cld,
-    std, popfd write them there; string instructions read DF there), so
-    no spill carries them. The analysis covers CF PF AF ZF SF OF.
+    std, popfd and the 16-bit popf write them there; string instructions
+    read DF there), so no spill carries them. The analysis covers
+    CF PF AF ZF SF OF.
   The masks are a least fixpoint (a worklist over functions; they only
   grow). Without the convention assumptions, junk entries and a few
   hand-written stubs made every spill keep every flag. lift_report.txt
@@ -942,7 +943,8 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
 - kernel32: heap/virtual memory in the arena, files with case-insensitive
   path mapping onto the game dir, MapViewOfFile as mmap into the arena,
   threads (one Ctx + guest stack each), events, mutexes, critical
-  sections, TLS (TEB at a fixed guest VA, fs:[0x2c]), time, locale.
+  sections, TLS (TEB at a fixed guest VA, fs:[0x2c]), the read-only
+  KUSER_SHARED_DATA page at 0x7FFE0000, time, locale.
   The user's language is `GameConfig::user_lang_id`, which
   <ID>_LANG_ID=0x0419 overrides (hexadecimal, the 0x prefix required:
   every other numeric switch is decimal, and 1049 must not quietly be

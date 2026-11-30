@@ -37,10 +37,13 @@ This is an initial ledger, not a completed audit of the 343 upstream commits. Fu
   Windows host build job once dependency installation is reproducible.
   **Build and tests done** (56 tests); CI packaging is outstanding.
 - Compare original game D3D9 frames with recompiled Vulkan frames and use
-  shader/graphics regression cases. **Pending**: no game checkout is
-  available in this environment; the synthetic D3D9 and SDL_GPU frame
-  tests are the current baseline. Do not optimize or add enhancements
-  until that comparison exists.
+  shader/graphics regression cases. **Pending**: a real 32-bit Direct3D 9
+  project now builds and creates its window against this branch in a
+  temporary copy, but its own startup stops before `Direct3DCreate9` (the
+  same boundary as its pinned run), so there is still no real-game frame
+  comparison; the synthetic D3D9 and SDL_GPU frame tests are the current
+  baseline. Do not optimize or add enhancements until that comparison
+  exists.
 
 ## Test status
 
@@ -80,17 +83,19 @@ The Windows host is now real, not assumed:
   waitable timers, MMCSS "Pro Audio" for real-time audio threads, and
   `GmTime`/`LocalTime`/`TimeGm` wrappers in place of POSIX `*_r`/timegm.
 - **HLE**: Windows CRT descriptors and binary I/O, `std::filesystem`
-  directory lookup, file-mapping views read/written through the arena,
-  WinSock socket types and ioctls, profile INI reads, SEH delivery of
-  `int1`/`int3`, and lazy loading of companion HLE DLLs. A game refers
-  to no HLE symbol, so the PE loader would otherwise leave every module
-  unloaded; `CallThunk` loads `librecomp_<module>.dll` beside the
-  executable the first time an import from it is called. COM objects the
-  guest leaks are destroyed at the end of `RunProcess`, while those
-  modules are still loaded; otherwise the table's CRT destructor would
-  run their destructors after the module statics they use are gone. A
-  Bink movie behind a file handle is a view of the file's pages, not a
-  copy, as on the POSIX hosts.
+  directory lookup, KUSER_SHARED_DATA for 32-bit guests, file-mapping
+  views read/written through the arena, WinSock socket types and ioctls,
+  profile INI reads and the global profile flush, user32 menu and IMM32
+  handlers, SEH delivery of `int1`/`int3`, and lazy loading of companion
+  HLE DLLs. A game refers to no HLE symbol, so the PE loader would
+  otherwise leave every module unloaded; `CallThunk` loads
+  `librecomp_<module>.dll` beside the executable the first time an import
+  from it is called. COM objects the guest leaks are destroyed at the end
+  of `RunProcess`, while those modules are still loaded; otherwise the
+  table's CRT destructor would run their destructors after the module
+  statics they use are gone. A Bink movie behind a file handle is a view
+  of the file's pages, not a copy, as on the POSIX hosts. The
+  `<ID>_TRACE` switch enables the per-call HLE trace.
 - **Lifter/dispatch**: code ranges come from every executable PE section,
   not only `.text`; the entry point must resolve to a lifted function.
   An indirect jump to the host's return sentinel leaves the lifted
@@ -105,12 +110,13 @@ The Windows host is now real, not assumed:
 
 Verification: all 56 tests pass in `build/win64` with
 `ctest -C RelWithDebInfo`, including guest memory, nine 32-bit PIE
-runtime fixtures (entry/ExitThread, file and mapping I/O, threads and
-interlocked operations, binary CRLF and INI reads, code in a second
-executable section, mixed ANSI/Unicode window classes, an `int1` handler
-that continues with an edited CONTEXT, scoped lifting with captured
-bytes and checked call/return continuations, and a Direct3D 9 device
-driven through guest COM calls, including a `D3DXCompileShader`
+runtime fixtures (entry/ExitThread with the 16-bit PUSHF/POPF word forms
+and KUSER_SHARED_DATA, file and mapping I/O, threads and interlocked
+operations, binary CRLF/INI reads and the global profile flush, code in a
+second executable section, mixed ANSI/Unicode window classes, an `int1`
+handler that continues with an edited CONTEXT, scoped lifting with
+captured bytes and checked call/return continuations, and a Direct3D 9
+device driven through guest COM calls, including a `D3DXCompileShader`
 vs_2_0/ps_2_0 pair with vertex and pixel constants, a managed vertex
 buffer, an index buffer, an indexed draw, and a texture uploaded through
 LockRect and sampled by a pixel shader, up to a presented frame), x87,
@@ -132,6 +138,23 @@ pages, not a copy, on Windows too (`CreateFileMapping`/`MapViewOfFile`
 from the guest's CRT descriptor); the 512 MB sparse-file test now runs
 there: 0.7 ms to open, 8 bytes read, peak memory +540 KiB.
 
+### Real-game validation
+
+A 32-bit Direct3D 9 title's project (pinned image, symbols and reference
+outputs; outside this repository) was copied to a temporary tree and
+built against this branch; the original project was only read. Its
+lifted-code pilot passes. Re-lifting its pinned pilot scope keeps 96
+functions and 595 instructions, and its 14,365-function menu scope keeps
+all 196,143 instructions in the same order; the generated text differs
+only in the expected lifter changes (XMM entry/spills, flag-liveness
+spills and the DF-aware 16-bit PUSHF/POPF form). The menu launcher
+registers its window class, creates and shows its window, removes the
+system menu, registers drag/drop and refreshes its profile cache. It
+then reaches the same game-side boundary as the project's pinned run: a
+null object write after the profile refresh, with the same registers.
+Neither run reaches `Direct3DCreate9`, so the real game does not yet
+exercise the Direct3D 9 path; the fixture above remains its coverage.
+
 Known gaps, deliberately recorded rather than hidden:
 
 - Window titles and class names are stored as Windows-1252 narrow strings,
@@ -144,10 +167,12 @@ Known gaps, deliberately recorded rather than hidden:
   vs_2_0/ps_2_0 pair, an indexed shader draw from managed vertex and
   index buffers, and a LockRect texture sampled by a pixel shader) up to
   a presented frame, checked from the BMP PresentFrame saves. Neither is
-  a game's own frame: no game checkout was available here to compare. The
-  native D3D9 forwarding backend remains outstanding.
+  a game's own frame: the real-game run above creates its window and then
+  reaches the title's own startup boundary before `Direct3DCreate9`, so no
+  real-game frame could be compared. The native D3D9 forwarding backend
+  remains outstanding.
 - The lifter's generated output changed (a jump to the host return
-  sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
-  through). Game projects must re-lift and diff their `generated/`
-  before updating.
+  sentinel leaves the lifted function, 32-bit `int1`/`int3` fall through,
+  and the 16-bit `pushf`/`popf` forms now lift). Game projects must
+  re-lift and diff their `generated/` before updating.
 
