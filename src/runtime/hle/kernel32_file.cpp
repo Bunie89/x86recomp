@@ -383,8 +383,17 @@ int FileFd(KObject* o) {
 }
 
 bool CloseHandleValue(uint32_t h) {
-  std::lock_guard<std::mutex> l(g_handles_mu);
-  return g_handles.erase(h) != 0;
+  // Drop the last reference outside the handle-table mutex: a file's
+  // destructor takes its range mutex, and I/O may signal another handle.
+  std::shared_ptr<KObject> object;
+  {
+    std::lock_guard<std::mutex> l(g_handles_mu);
+    auto it = g_handles.find(h);
+    if (it == g_handles.end()) return false;
+    object = std::move(it->second);
+    g_handles.erase(it);
+  }
+  return true;
 }
 
 namespace hle {

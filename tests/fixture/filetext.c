@@ -25,6 +25,12 @@ __declspec(dllimport) DWORD __stdcall GetPrivateProfileStringA(
 __declspec(dllimport) int __stdcall WritePrivateProfileStringA(
     const char* section, const char* key, const char* value, const char* path);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
+__declspec(dllimport) int __stdcall LockFile(HANDLE, DWORD, DWORD, DWORD, DWORD);
+__declspec(dllimport) int __stdcall UnlockFile(HANDLE, DWORD, DWORD, DWORD, DWORD);
+typedef struct { DWORD internal, internal_high, offset, offset_high; HANDLE event; } OVERLAPPED;
+__declspec(dllimport) int __stdcall LockFileEx(HANDLE, DWORD, DWORD, DWORD, DWORD, OVERLAPPED*);
+__declspec(dllimport) int __stdcall UnlockFileEx(HANDLE, DWORD, DWORD, DWORD, OVERLAPPED*);
+__declspec(dllimport) int __stdcall DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE*, DWORD, int, DWORD);
 __declspec(dllimport) __attribute__((noreturn)) void __stdcall ExitThread(DWORD code);
 
 #define INVALID_HANDLE ((HANDLE)0xFFFFFFFFu)
@@ -78,6 +84,41 @@ __attribute__((always_inline)) static inline void check_profile(void) {
     ExitThread(20);
 }
 
+__attribute__((always_inline)) static inline void check_locks(void) {
+  HANDLE a = CreateFileA(g_path, GENERIC_READ_WRITE, 3, 0, OPEN_EXISTING, 0x80, 0);
+  HANDLE b = CreateFileA(g_path, GENERIC_READ_WRITE, 3, 0, OPEN_EXISTING, 0x80, 0);
+  if (a == INVALID_HANDLE || b == INVALID_HANDLE) ExitThread(21);
+  if (!LockFile(a, 1, 0, 2, 0) || LockFile(b, 2, 0, 1, 0) ||
+      GetLastError() != 33) ExitThread(22);
+  if (SetFilePointer(b, 1, 0, FILE_BEGIN) != 1 ||
+      ReadFile(b, g_buffer, 1, &g_count, 0) || GetLastError() != 33 || g_count)
+    ExitThread(23);
+  if (SetFilePointer(a, 1, 0, FILE_BEGIN) != 1 ||
+      !ReadFile(a, g_buffer, 1, &g_count, 0) || g_count != 1 || g_buffer[0] != '\r')
+    ExitThread(24);
+  if (SetFilePointer(b, 3, 0, FILE_BEGIN) != 3 ||
+      !ReadFile(b, g_buffer, 1, &g_count, 0) || g_count != 1 || g_buffer[0] != 'B')
+    ExitThread(25);
+  if (UnlockFile(b, 1, 0, 2, 0) || GetLastError() != 158 ||
+      !UnlockFile(a, 1, 0, 2, 0)) ExitThread(26);
+  OVERLAPPED ov = {0};
+  ov.offset = 1;
+  if (!LockFileEx(a, 1, 0, 2, 0, &ov) || !LockFileEx(b, 1, 0, 2, 0, &ov))
+    ExitThread(27);
+  if (SetFilePointer(a, 1, 0, FILE_BEGIN) != 1 ||
+      WriteFile(a, "X", 1, &g_count, 0) || GetLastError() != 33 ||
+      !UnlockFileEx(a, 0, 2, 0, &ov) || !UnlockFileEx(b, 0, 2, 0, &ov))
+    ExitThread(28);
+  // A duplicate shares its open file object, including its locks.
+  HANDLE dup = 0;
+  if (!LockFile(a, 1, 0, 2, 0) ||
+      !DuplicateHandle((HANDLE)-1, a, (HANDLE)-1, &dup, 0, 0, 2) ||
+      !CloseHandle(a) || LockFile(b, 1, 0, 2, 0) || GetLastError() != 33)
+    ExitThread(29);
+  if (!CloseHandle(dup) || !LockFile(b, 1, 0, 2, 0) ||
+      !UnlockFile(b, 1, 0, 2, 0) || !CloseHandle(b)) ExitThread(30);
+}
+
 __declspec(noreturn) void entry(void) {
   HANDLE file = CreateFileA(g_path, GENERIC_READ_WRITE, 0, 0, CREATE_ALWAYS, 0x80, 0);
   if (file == INVALID_HANDLE) ExitThread(1);
@@ -94,6 +135,7 @@ __declspec(noreturn) void entry(void) {
   if (g_buffer[0] != 'A' || g_buffer[1] != '\r' ||
       g_buffer[2] != '\n' || g_buffer[3] != 'B') ExitThread(8);
   if (!CloseHandle(file)) ExitThread(9);
+  check_locks();
   if (!DeleteFileA(g_path)) ExitThread(10);
   check_profile();
   ExitThread(42);
