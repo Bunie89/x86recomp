@@ -55,6 +55,37 @@ static void TestReadback(IDirect3DDevice9* device) {
   }
   sys->lpVtbl->UnlockRect(sys);
   if (FAILED(device->lpVtbl->SetRenderTarget(device, 0, back))) ExitProcess(26);
+  // Give standalone DEFAULT surfaces a non-uniform partial copy and
+  // verify the exact destination rectangle in their lockable memory.
+  IDirect3DSurface9* plain = 0;
+  if (FAILED(device->lpVtbl->CreateOffscreenPlainSurface(device, 4, 4,
+          D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &plain, 0)) ||
+      FAILED(plain->lpVtbl->LockRect(plain, &lock, 0, 0))) ExitProcess(38);
+  {
+    int x, y;
+    for (y = 0; y < 4; ++y) {
+      DWORD* row = (DWORD*)((char*)lock.pBits + y * lock.Pitch);
+      for (x = 0; x < 4; ++x) row[x] = 0xFF010203u;
+    }
+  }
+  if (FAILED(plain->lpVtbl->UnlockRect(plain))) ExitProcess(39);
+  RECT rect = {0, 0, 2, 2};
+  POINT offset = {1, 1};
+  if (FAILED(device->lpVtbl->UpdateSurface(device, sys, &rect, plain, &offset)) ||
+      FAILED(plain->lpVtbl->LockRect(plain, &lock, 0, D3DLOCK_READONLY))) ExitProcess(40);
+  {
+    int x, y;
+    for (y = 0; y < 4; ++y) {
+      const DWORD* row = (const DWORD*)((const char*)lock.pBits + y * lock.Pitch);
+      for (x = 0; x < 4; ++x) {
+        const DWORD expected = x >= 1 && x <= 2 && y >= 1 && y <= 2 ?
+                               0x40203040u : 0xFF010203u;
+        if (row[x] != expected) ExitProcess(41);
+      }
+    }
+  }
+  plain->lpVtbl->UnlockRect(plain);
+  plain->lpVtbl->Release(plain);
   sys->lpVtbl->Release(sys);
   rt->lpVtbl->Release(rt);
   back->lpVtbl->Release(back);

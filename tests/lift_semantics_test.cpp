@@ -209,13 +209,13 @@ void TestWidth() {
     uint64_t fin = 0x202 | (rng() & kAll);  // random input flags
     uint64_t fo;
     Flags f;
-    uint32_t r;
+    uint32_t r, hw;  // hw: the native result, taken before fo is read
 
 #define BIN(label, native, call, mask)                                   \
     f = Unpack(uint32_t(fin));                                           \
     r = call;                                                            \
-    Check(label, N, a, b, uint32_t(fin), native(N, a, b, fin, &fo),      \
-          uint32_t(fo), r, Pack(f), mask);
+    hw = native(N, a, b, fin, &fo);                                      \
+    Check(label, N, a, b, uint32_t(fin), hw, uint32_t(fo), r, Pack(f), mask);
 
     BIN("add", NAdd, L::Add<N>(f, a, b), kAll)
     BIN("adc", NAdc, L::Adc<N>(f, a, b), kAll)
@@ -228,8 +228,8 @@ void TestWidth() {
 #define UN(label, native, call)                                          \
     f = Unpack(uint32_t(fin));                                           \
     r = call;                                                            \
-    Check(label, N, a, 0, uint32_t(fin), native(N, a, fin, &fo),         \
-          uint32_t(fo), r, Pack(f), kAll);
+    hw = native(N, a, fin, &fo);                                         \
+    Check(label, N, a, 0, uint32_t(fin), hw, uint32_t(fo), r, Pack(f), kAll);
 
     UN("inc", NInc, L::Inc<N>(f, a))
     UN("dec", NDec, L::Dec<N>(f, a))
@@ -244,8 +244,8 @@ void TestWidth() {
 #define SH(label, native, call, mask)                                    \
     f = Unpack(uint32_t(fin));                                           \
     r = call;                                                            \
-    Check(label, N, a, cnt, uint32_t(fin), native(N, a, cnt, fin, &fo),  \
-          uint32_t(fo), r, Pack(f), mask);
+    hw = native(N, a, cnt, fin, &fo);                                    \
+    Check(label, N, a, cnt, uint32_t(fin), hw, uint32_t(fo), r, Pack(f), mask);
     SH("shl", NShl, L::Shl<N>(f, a, cnt), smask)
     SH("shr", NShr, L::Shr<N>(f, a, cnt), smask)
     SH("sar", NSar, L::Sar<N>(f, a, cnt), mc ? (kAll & ~AF & ~(mc == 1 ? 0u : OF)) : kAll)
@@ -263,18 +263,18 @@ void TestWidth() {
         uint32_t dmask = mc == 0 ? kAll : (kAll & ~AF & ~(mc == 1 ? 0u : OF));
         f = Unpack(uint32_t(fin));
         r = L::Shld<N>(f, a, b, cnt);
-        Check("shld", N, a, b, uint32_t(fin), NShld(N, a, b, cnt, fin, &fo),
-              uint32_t(fo), r, Pack(f), dmask);
+        hw = NShld(N, a, b, cnt, fin, &fo);
+        Check("shld", N, a, b, uint32_t(fin), hw, uint32_t(fo), r, Pack(f), dmask);
         f = Unpack(uint32_t(fin));
         r = L::Shrd<N>(f, a, b, cnt);
-        Check("shrd", N, a, b, uint32_t(fin), NShrd(N, a, b, cnt, fin, &fo),
-              uint32_t(fo), r, Pack(f), dmask);
+        hw = NShrd(N, a, b, cnt, fin, &fo);
+        Check("shrd", N, a, b, uint32_t(fin), hw, uint32_t(fo), r, Pack(f), dmask);
       }
       // IMUL r, r/m: only CF/OF defined.
       f = Unpack(uint32_t(fin));
       r = L::Imul2<N>(f, a, b);
-      Check("imul2", N, a, b, 0, NImul2(N, a, b, &fo), uint32_t(fo), r,
-            Pack(f), CF | OF);
+      hw = NImul2(N, a, b, &fo);
+      Check("imul2", N, a, b, 0, hw, uint32_t(fo), r, Pack(f), CF | OF);
     }
     if constexpr (N == 4) {
       for (bool sign : {false, true}) {
