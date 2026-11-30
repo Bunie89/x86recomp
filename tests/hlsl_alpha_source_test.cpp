@@ -597,15 +597,16 @@ void PixelChecks() {
     const AlphaValue& c = p.pixel_alpha.color0;
     Check(Texel(c, 0, 3, 0, 0, 1) && c.color == 0 && c.color_lane == 3, "ps_1_1: tex t0, r0.a = t0.a * v0.a (co-issued)");
   }
-  // ps_1_1: texkill t0 tests the texel's r, g and b: unlike components.
+  // ps_1_1: texkill t0 tests stage coordinates, even after tex t0.
   {
     Asm a(true, 1, 1);
     a.Ins(TEX, {Dst(T, 0)});
     a.Ins(TEXKILL, {Dst(T, 0)});
     a.Ins(MOV, {Dst(R, 0), Src(T, 0)});
     const Program p = Translate(a.End());
-    Check(p.pixel_alpha.kills == 1 && !p.pixel_alpha.kill.known && Texel(p.pixel_alpha.color0, 0, 3, 0, 0, 1),
-          "ps_1_1: texkill of a texel's colour (unlike components): not known");
+    Check(p.pixel_alpha.kills == 1 && !p.pixel_alpha.kill.known && !p.pixel_alpha.kill_reads_texel &&
+              Texel(p.pixel_alpha.color0, 0, 3, 0, 0, 1),
+          "ps_1_1: texkill tests coordinates, while r0 reads the sampled colour");
   }
 
   // Cases that must stay unknown.

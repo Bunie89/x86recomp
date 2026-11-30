@@ -168,6 +168,12 @@ std::vector<Case> Cases() {
     a.I(TEXKILL, {Dst(T, 1)});
     cs.push_back({"ps11", a.End(), 0, 4, 1});
   }
+  {  // ps_1_1: texkill reads coordinates even without a tex instruction
+    Asm a(true, 1, 1);
+    a.I(TEXKILL, {Dst(T, 2)});
+    a.I(MOV, {Dst(R, 0), Src(V, 0)});
+    cs.push_back({"ps11_texkill", a.End(), 0, 2, 1, {"if (any(lessThan(r_tc[2].xyz"}});
+  }
   {  // ps_2_0: declared inputs and samplers, texld variants, multiple outputs
     Asm a(true, 2, 0);
     a.I(31, {0x80000000u, Dst(T, 0, 3)});

@@ -754,7 +754,9 @@ class Translator {
       if (in.op == TEXKILL) {
         // The components the translation tests: x, y, z in ps_1_x, all four after.
         const uint8_t m = major_ == 1 ? 0x7 : 0xF;
-        *kill = *kill || ctrl || (in.predicated && Tex(t, MOV, in.pred, m)) || In(t.tex, in.dst, m);
+        const bool coordinates = major_ == 1 && in.dst.type == TEXTURE;
+        *kill = *kill || ctrl || (in.predicated && Tex(t, MOV, in.pred, m)) ||
+                (!coordinates && In(t.tex, in.dst, m));
         continue;
       }
       if (!in.has_dst || in.op == DCL || in.op == DEF || in.op == DEFI || in.op == DEFB) continue;
@@ -902,7 +904,9 @@ class Translator {
         Param p = in.dst;
         p.swz = 0xE4;
         p.mod = 0;
-        bool ok = r.kills == 1 && depth == 0 && !in.predicated, have = false;
+        // The stage coordinates are not a texture-alpha expression.
+        bool ok = r.kills == 1 && depth == 0 && !in.predicated &&
+                  !(major_ == 1 && p.type == TEXTURE), have = false;
         for (int l = 0; l < (major_ == 1 ? 3 : 4) && ok; l++) {
           const Sym s = AsValue(SrcSym(p, l, temps, tx));
           if (s.kind != Sym::kValue) ok = false;
@@ -1044,7 +1048,8 @@ class Translator {
           note(p, false);
         }
       }
-      if (pixel_ && major_ == 1 && (in.op == TEX || in.op == TEXCOORD)) {
+      if (pixel_ && major_ == 1 && (in.op == TEX || in.op == TEXCOORD ||
+                                    (in.op == TEXKILL && in.dst.type == TEXTURE))) {
         ps_texcoords_.insert(in.dst.num);
         if (in.op == TEX) sampler_type_[in.dst.num] = ParamType::Sampler2D;
       }
@@ -1592,7 +1597,10 @@ class Translator {
         return;
       }
       case TEXKILL: {
-        std::string v = pixel_ && major_ == 1 ? Reg(in.dst) : DstName(in.dst);
+        // ps_1_1-1_3 texkill tN tests the interpolated coordinates, not the sampled colour.
+        std::string v = pixel_ && major_ == 1 && in.dst.type == TEXTURE
+                            ? "r_tc[" + std::to_string(in.dst.num) + "]"
+                            : pixel_ && major_ == 1 ? Reg(in.dst) : DstName(in.dst);
         const char* sw = major_ == 1 ? ".xyz" : "";
         Line(std::string("if (any(lessThan(") + v + sw + ", " + (major_ == 1 ? "vec3" : "vec4") + "(0.0)))) discard;");
         return;
