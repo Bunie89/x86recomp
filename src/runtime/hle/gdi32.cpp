@@ -23,6 +23,8 @@ HLE("gdi32.dll", CreateFontIndirectA, 1) { return NewGdi(); }
 HLE("gdi32.dll", CreateHatchBrush, 2) { return NewGdi(); }
 HLE("gdi32.dll", CreateSolidBrush, 1) { return NewGdi(); }
 HLE("gdi32.dll", CreateCompatibleDC, 1) { return NewGdi(); }
+HLE("gdi32.dll", CreateDCA, 4) { return NewGdi(); }
+HLE("gdi32.dll", CreateDCW, 4) { return NewGdi(); }
 HLE("gdi32.dll", CreateCompatibleBitmap, 3) { return NewGdi(); }
 HLE("gdi32.dll", DeleteObject, 1) { return 1; }
 HLE("gdi32.dll", DeleteDC, 1) { return 1; }
@@ -78,6 +80,13 @@ HLE("gdi32.dll", GetCharWidthA, 4) {
 
 HLE("gdi32.dll", TextOutW, 5) { return 1; }
 HLE("gdi32.dll", ExtTextOutA, 8) { return 1; }
+// Vendor-specific display escapes are not available through the D3D9
+// compatibility path. Report failure and leave any output buffer zeroed.
+HLE("gdi32.dll", ExtEscape, 6) {
+  uint32_t size = Arg(c, 4), out = Arg(c, 5);
+  if (out && size) std::memset(GPtr(out), 0, size);
+  return 0;
+}
 HLE("gdi32.dll", GetPixel, 3) { return 0; }
 HLE("gdi32.dll", DPtoLP, 3) { return 1; }
 

@@ -37,6 +37,11 @@ bool JoinThread(uint32_t h, uint32_t* exit_code);
 bool RunUserApcs(Ctx& c);
 // The host file descriptor behind a guest file handle; -1 if it is not one.
 int HostFileFd(uint32_t handle);
+// Registers a pagefile-backed named mapping before the guest starts, the
+// way a companion launcher would create a shared block. False if the name
+// is empty, data is empty, or the name is already in use.
+bool SeedNamedFileMapping(const std::string& name,
+                          const std::vector<uint8_t>& data);
 }  // namespace hle
 
 // QueryPerformanceCounter's clock: 100 ns ticks (QueryPerformanceFrequency

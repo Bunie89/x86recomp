@@ -96,6 +96,8 @@ its lifted code with `recomp_add_lifted()`, and fills a
   dev/test switches (<ID>_TRACE, <ID>_TEST_INPUT, ...);
 - `guest_dir`, `exe_name`: where the game believes it is installed;
 - `registry`: what the retail installer would have written;
+- `shared_memory`: pagefile-backed named mappings a companion launcher
+  would create, seeded before the guest entry point;
 - hooks for the rare behaviour that needs game knowledge (e.g.
   `game_cursor` for games that re-centre the pointer);
 - `fullscreen`: how a window covering the game's screen is shown (see

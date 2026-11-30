@@ -438,7 +438,7 @@ uint64_t WaitOne(const Ctx& c) {
 HLE64("kernel32.dll", WaitForSingleObject, 2) { return WaitOne(c); }
 HLE64("kernel32.dll", WaitForSingleObjectEx, 3) { return WaitOne(c); }
 
-HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
+uint64_t WaitMany(Ctx& c) {
   GuestSyncPoint sync;
   WaitLog log(c, "WaitForMultipleObjects", Arg(c, 1));
   if (perf::On() && Arg(c, 3) == 0) perf::CountPoll(perf::Poll::kZeroWait, Caller(c));
@@ -456,6 +456,9 @@ HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
   }
   return WaitObjects(objs, Arg(c, 2) != 0, Arg(c, 3));
 }
+HLE64("kernel32.dll", WaitForMultipleObjects, 4) { return WaitMany(c); }
+// The Ex form's alertable flag does not matter: no APCs are queued.
+HLE64("kernel32.dll", WaitForMultipleObjectsEx, 5) { return WaitMany(c); }
 
 // ---- slim reader/writer locks and condition variables ------------------------
 // Host objects keyed by the guest SRWLOCK / CONDITION_VARIABLE address (the
@@ -981,6 +984,27 @@ HLE("kernel32.dll", UnmapViewOfFile, 1) {
 }
 
 }  // namespace
+}  // namespace hle
+
+namespace hle {
+
+bool SeedNamedFileMapping(const std::string& name,
+                          const std::vector<uint8_t>& data) {
+  if (name.empty() || data.empty()) return false;
+  auto m = std::make_shared<MappingObject>();
+  m->writable = true;
+  m->size = data.size();
+  m->anon_base = g_proc->vm.Reserve(0, uint32_t(m->size));
+  if (!m->anon_base) return false;
+  if (!g_proc->vm.Commit(m->anon_base, uint32_t(m->size), Prot::RW))
+    return false;
+  std::memcpy(GPtr(m->anon_base), data.data(), data.size());
+  std::lock_guard<std::mutex> l(g_wait_mu);
+  if (g_named.count(name)) return false;
+  g_named[name] = std::move(m);
+  return true;
+}
+
 }  // namespace hle
 
 void OnGuestThreadFinished(uint32_t tid, uint32_t exit_code) {

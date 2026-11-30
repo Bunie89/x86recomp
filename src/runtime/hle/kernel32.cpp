@@ -130,10 +130,17 @@ void InitKernel32State() {
   p.cmdline_w = HeapAllocProcess(uint32_t(wcmd.size() * 2 + 2), true);
   std::memcpy(GPtr(p.cmdline_w), wcmd.data(), wcmd.size() * 2);
 
-  // A small, fixed environment; the game only needs it to exist.
-  SetEnvironmentBlock({"PATH=C:\\WINDOWS\\system32;C:\\WINDOWS",
-                       "SystemRoot=C:\\WINDOWS", "windir=C:\\WINDOWS",
-                       "TEMP=C:\\TEMP", "TMP=C:\\TEMP"});
+  // A small, fixed environment: a Windows user's usual variables, pointing
+  // at the per-user tree the HLE maps there.
+  SetEnvironmentBlock({
+      "PATH=C:\\WINDOWS\\system32;C:\\WINDOWS",
+      "SystemRoot=C:\\WINDOWS", "windir=C:\\WINDOWS",
+      "TEMP=C:\\TEMP", "TMP=C:\\TEMP",
+      "USERPROFILE=C:\\Users\\Player", "HOMEDRIVE=C:",
+      "HOMEPATH=\\Users\\Player", "APPDATA=C:\\Users\\Player\\AppData\\Roaming",
+      "LOCALAPPDATA=C:\\Users\\Player\\AppData\\Local",
+      "ALLUSERSPROFILE=C:\\ProgramData", "ProgramData=C:\\ProgramData",
+      "PUBLIC=C:\\Users\\Public", "USERNAME=Player", "COMPUTERNAME=PLAYER"});
 }
 
 std::vector<std::string> EnvironmentVars() {
@@ -1482,6 +1489,31 @@ HLE("kernel32.dll", GetCPInfo, 2) {
 // CP_UTF8 is UTF-8; every other code page is treated as Windows-1252 (the
 // ANSI code page reported by GetACP).
 constexpr uint32_t kCpUtf8 = 65001;
+
+HLE64("kernel32.dll", GetCPInfoExA, 3) {
+  uint32_t cp = Arg(c, 0);
+  const gaddr info = Arg(c, 2);
+  if (cp == 0 || cp == 3) cp = 1252;  // CP_ACP and CP_THREAD_ACP
+  if (cp == 1) cp = 437;              // CP_OEMCP
+  const char* name = nullptr;
+  switch (cp) {
+    case 1252: name = "1252  (ANSI - Latin I)"; break;
+    case 437: name = "437   (OEM - United States)"; break;
+    case kCpUtf8: name = "65001 (UTF-8)"; break;
+  }
+  if (!info || !name || Arg(c, 1) != 0) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  std::memset(GPtr(info), 0, 284);  // CPINFOEXA has the same layout on x86 and x64.
+  Wr32(info, cp == kCpUtf8 ? 4 : 1);
+  Wr8(info + 4, '?');
+  Wr16(info + 18, cp == kCpUtf8 ? 0xFFFD : '?');
+  Wr32(info + 20, cp);
+  std::memcpy(GPtr(info + 24), name, std::strlen(name) + 1);
+  return 1;
+}
+
 constexpr uint32_t kMbErrInvalidChars = 0x8, kWcErrInvalidChars = 0x80;
 constexpr uint32_t kErrorNoUnicodeTranslation = 1113;
 

@@ -78,7 +78,7 @@ const std::vector<std::string>& KnownDlls() {
       "ole32.dll",    "version.dll", "winmm.dll",    "wsock32.dll",
       "ddraw.dll",    "mss32.dll",   "binkw32.dll",  "dbghelp.dll",
       "imm32.dll",    "shfolder.dll", "ntdll.dll",   "opengl32.dll",
-      "d3d9.dll",     "d3dx9_35.dll", "xinput1_3.dll"};
+      "d3d9.dll",     "d3dx9_35.dll", "d3dx9_42.dll", "xinput1_3.dll"};
   return dlls;
 }
 
@@ -180,6 +180,7 @@ const char* CompanionModule(const std::string& dll) {
       {"dsound.dll", "librecomp_dsound.dll"},
       {"d3d9.dll", "librecomp_d3d9.dll"},
       {"d3dx9_35.dll", "librecomp_d3d9.dll"},
+      {"d3dx9_42.dll", "librecomp_d3d9.dll"},
       {"d3d8.dll", "librecomp_d3d8.dll"},
       {"ddraw.dll", "librecomp_d3d7.dll"},
       {"opengl32.dll", "librecomp_opengl.dll"},

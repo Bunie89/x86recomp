@@ -42,6 +42,8 @@ enum class Format : uint32_t {
   // Floating point, in D3D9's memory layout (red first): uploaded and
   // stored as is.
   R16F, G16R16F, A16B16G16R16F, R32F, G32R32F, A32B32G32R32F,
+  // 16-bit unsigned integer, in D3D9's memory layout (red first).
+  A16B16G16R16,
 };
 uint32_t BitsPerPixel(Format f);
 bool IsCompressed(Format f);
@@ -608,6 +610,11 @@ class Device {
                          const Rect& src_rect, const Rect& dst_rect) = 0;
   virtual void ReadBackFront(const Rect& r, void* dst, uint32_t pitch,
                              Format fmt) = 0;
+  // Reads `r` of a texture (0 = the back buffer) without changing the bound
+  // target, in the texture's own memory layout for `fmt`: D3D9's
+  // GetRenderTargetData.
+  virtual void ReadBackTexture(TextureId tex, int level, const Rect& r,
+                               void* dst, uint32_t pitch, Format fmt) = 0;
   // Shows the front buffer as it is now.
   virtual void PresentFront() = 0;
 

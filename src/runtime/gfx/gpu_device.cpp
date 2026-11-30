@@ -244,6 +244,7 @@ SDL_GPUSamplerAddressMode AddressMode(uint32_t d3d) {
 bool HasAlpha(Format f) {
   switch (f) {
     case Format::A8R8G8B8: case Format::A1R5G5B5: case Format::A4R4G4B4:
+    case Format::A16B16G16R16:
     case Format::A8: case Format::A8L8: case Format::DXT1: case Format::DXT2:
     case Format::DXT3: case Format::DXT4: case Format::DXT5:
     case Format::A16B16G16R16F: case Format::A32B32G32R32F:
@@ -851,6 +852,27 @@ class GpuDevice final : public Device {
   void ReadBackFront(const Rect& r, void* dst, uint32_t pitch, Format fmt) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     ReadTexture(front_, bb_w_, bb_h_, r, dst, pitch, fmt);
+  }
+
+  void ReadBackTexture(TextureId id, int level, const Rect& r, void* dst,
+                       uint32_t pitch, Format fmt) override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    SDL_GPUTexture* tex = nullptr;
+    SDL_GPUTextureFormat gpu_format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    int w = 0, h = 0;
+    if (!id) {
+      tex = backbuffer_;
+      w = bb_w_;
+      h = bb_h_;
+    } else {
+      auto it = textures_.find(id);
+      if (it == textures_.end()) return;
+      tex = it->second.tex;
+      w = LevelSize(it->second.w, level);
+      h = LevelSize(it->second.h, level);
+      gpu_format = GpuFormat(it->second.fmt);
+    }
+    ReadTexture(tex, w, h, r, dst, pitch, fmt, level, gpu_format);
   }
 
   void PresentFront() override {
@@ -1626,6 +1648,7 @@ void r_color0(inout vec4 c) {
       case Format::R16F: return SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
       case Format::G16R16F: return SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
       case Format::A16B16G16R16F: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+      case Format::A16B16G16R16: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
       case Format::R32F: return SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
       case Format::G32R32F: return SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
       case Format::A32B32G32R32F: return SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;

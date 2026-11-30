@@ -18,6 +18,7 @@
 #include "runtime/hle/com.h"
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
+#include "runtime/hle/win32.h"
 #include "runtime/lifted.h"
 #include "runtime/log.h"
 #include "runtime/perf.h"
@@ -79,7 +80,15 @@ std::string DataDir() {
 void MakeDirs(const std::string& path) {
   if (path.empty()) return;
   std::error_code ec;
+#if defined(_WIN32)
+  // Runtime paths are Windows-1252, std::filesystem's narrow paths are
+  // UTF-8 on this toolchain; go through the wide form so that a data
+  // directory with non-ASCII names does not throw.
+  std::filesystem::create_directories(std::filesystem::path(win32::Widen(path)),
+                                      ec);
+#else
   std::filesystem::create_directories(std::filesystem::path(path), ec);
+#endif
 }
 
 std::string ReportPath(const char* kind) {
@@ -470,6 +479,11 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
   }
   p.vm.MarkReserved(p.img.image_base, p.img.image_size);
   for (const Module& m : p.modules) p.vm.MarkReserved(m.img.image_base, m.img.image_size);
+
+  for (const auto& sm : game.shared_memory)
+    if (!hle::SeedNamedFileMapping(sm.name, sm.data))
+      WarnF("shared memory %s (%zu bytes): could not seed\n", sm.name.c_str(),
+            sm.data.size());
 
   // PEB: only the fields Win32 code commonly peeks at. x64 guests see
   // Windows 10 (22H2), 32-bit ones Windows XP.

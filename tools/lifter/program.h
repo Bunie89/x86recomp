@@ -109,7 +109,7 @@ struct Program {
             std::string* err);
 
   // Applies the manifest of the module loaded last (entry/name/probe/
-  // resume/replace/setjmp/hook lines, VAs at its preferred base). A range
+  // resume/returns/replace/setjmp/hook lines, VAs at its preferred base). A range
   // directive opts into scoped lifting: those ranges replace the image's
   // executable sections, and code_bytes/call_continuation/return_jump/
   // ret_targets/external verify the lifted behaviour against the original

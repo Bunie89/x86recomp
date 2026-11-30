@@ -1808,6 +1808,37 @@ HLE("user32.dll", GetWindowRect, 2) {
   return 1;
 }
 
+HLE64("user32.dll", OffsetRect, 3) {
+  const gaddr rect = Arg(c, 0);
+  if (!rect) return 0;
+  const uint32_t dx = Arg(c, 1), dy = Arg(c, 2);
+  Wr32(rect, Rd32(rect) + dx);
+  Wr32(rect + 4, Rd32(rect + 4) + dy);
+  Wr32(rect + 8, Rd32(rect + 8) + dx);
+  Wr32(rect + 12, Rd32(rect + 12) + dy);
+  return 1;
+}
+
+HLE("user32.dll", GetWindowPlacement, 2) {
+  uint32_t hwnd = Arg(c, 0), out = Arg(c, 1);
+  if (!out) return 0;
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  Window* w = Win(hwnd);
+  if (!w) return 0;
+  Wr32(out, 44);  // sizeof(WINDOWPLACEMENT) on x86
+  Wr32(out + 4, 0);
+  Wr32(out + 8, w->minimized ? 6u : 5u);  // SW_SHOWMINIMIZED / SW_SHOW
+  Wr32(out + 12, 0);
+  Wr32(out + 16, 0);
+  Wr32(out + 20, 0);
+  Wr32(out + 24, 0);
+  Wr32(out + 28, uint32_t(w->x));
+  Wr32(out + 32, uint32_t(w->y));
+  Wr32(out + 36, uint32_t(w->x + w->w));
+  Wr32(out + 40, uint32_t(w->y + w->h));
+  return 1;
+}
+
 HLE("user32.dll", ClientToScreen, 2) {
   int ox, oy;
   WindowOrigin(Arg(c, 0), &ox, &oy);
@@ -2174,6 +2205,20 @@ HLE("user32.dll", PostQuitMessage, 1) {
   }
   g_queue_cv.notify_all();
   return 0;
+}
+
+HLE("user32.dll", WaitMessage, 0) {
+  for (;;) {
+    PumpHostEvents();
+    Msg m;
+    if (TakeMessage(0, 0, 0, false, &m)) return 1;
+    if (OnMainThread() && g_sdl_up) {
+      SDL_WaitEventTimeout(nullptr, 10);
+    } else {
+      std::unique_lock<std::recursive_mutex> l(g_mu);
+      g_queue_cv.wait_for(l, std::chrono::milliseconds(10));
+    }
+  }
 }
 
 HLE("user32.dll", SendMessageA, 4) {

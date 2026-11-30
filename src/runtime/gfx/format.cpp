@@ -1,6 +1,7 @@
 // Format/FVF/primitive helpers shared by all backends.
 
 #include <algorithm>
+#include <cstring>
 #include "runtime/gfx/device.h"
 
 namespace recomp::gfx {
@@ -30,6 +31,8 @@ uint32_t BitsPerPixel(Format f) {
       return 64;
     case Format::A32B32G32R32F:
       return 128;
+    case Format::A16B16G16R16:
+      return 64;
     default:
       return 0;
   }
@@ -214,6 +217,11 @@ uint32_t Expand(uint32_t v, int bits) {
 uint32_t RawPixel(const uint8_t* p, Format f) {
   switch (BitsPerPixel(f)) {
     case 32: return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+    case 64: {
+      uint64_t v;
+      std::memcpy(&v, p, sizeof(v));
+      return uint32_t(v);
+    }
     case 24: return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16;
     case 16: return uint32_t(p[0]) | uint32_t(p[1]) << 8;
     case 8: return p[0];
@@ -223,6 +231,11 @@ uint32_t RawPixel(const uint8_t* p, Format f) {
 
 void PutRawPixel(uint8_t* p, Format f, uint32_t v) {
   switch (BitsPerPixel(f)) {
+    case 64: {
+      const uint64_t raw = v;
+      std::memcpy(p, &raw, sizeof(raw));
+      break;
+    }
     case 32: p[3] = uint8_t(v >> 24); [[fallthrough]];
     case 24: p[2] = uint8_t(v >> 16); [[fallthrough]];
     case 16: p[1] = uint8_t(v >> 8); [[fallthrough]];
@@ -235,6 +248,12 @@ uint32_t DecodePixel(const uint8_t* p, Format f) {
   uint32_t v = RawPixel(p, f);
   switch (f) {
     case Format::A8R8G8B8: return v;
+    case Format::A16B16G16R16: {
+      uint16_t c[4];
+      std::memcpy(c, p, sizeof(c));
+      return uint32_t(c[0] >> 8) << 16 | uint32_t(c[1] >> 8) << 8 |
+             uint32_t(c[2] >> 8) | uint32_t(c[3] >> 8) << 24;
+    }
     case Format::X8R8G8B8: case Format::R8G8B8: return v | 0xFF000000u;
     case Format::R5G6B5:
       return 0xFF000000u | Expand((v >> 11) & 0x1F, 5) << 16 |
@@ -267,6 +286,12 @@ void EncodePixel(uint8_t* p, Format f, uint32_t c) {
   uint32_t v = 0;
   switch (f) {
     case Format::A8R8G8B8: case Format::X8R8G8B8: case Format::R8G8B8: v = c; break;
+    case Format::A16B16G16R16: {
+      const uint16_t out[4] = {uint16_t(r * 257u), uint16_t(g * 257u),
+                               uint16_t(b * 257u), uint16_t(a * 257u)};
+      std::memcpy(p, out, sizeof(out));
+      return;
+    }
     case Format::R5G6B5: v = (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3); break;
     case Format::X1R5G5B5: case Format::A1R5G5B5:
       v = (a >= 0x80 ? 0x8000u : 0) | (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3);

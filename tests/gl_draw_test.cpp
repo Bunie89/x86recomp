@@ -80,6 +80,8 @@ class RecordingDevice final : public gfx::Device {
   void BlitFront(const void*, uint32_t, gfx::Format, const gfx::Rect&,
                  const gfx::Rect&) override {}
   void ReadBackFront(const gfx::Rect&, void*, uint32_t, gfx::Format) override {}
+  void ReadBackTexture(gfx::TextureId, int, const gfx::Rect&, void*, uint32_t,
+                       gfx::Format) override {}
   void PresentFront() override {}
   void SetRenderState(uint32_t, uint32_t) override {}
   void SetTextureStageState(uint32_t, uint32_t, uint32_t) override {}

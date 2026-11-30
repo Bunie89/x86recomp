@@ -212,6 +212,17 @@ HLE("user32.dll", GetKeyNameTextA, 3) {
   return uint32_t(n.size());
 }
 
+HLE("user32.dll", GetKeyNameTextW, 3) {
+  uint32_t lparam = Arg(c, 0), buf = Arg(c, 1), size = Arg(c, 2);
+  const KeyDef* k = BySc(uint8_t(lparam >> 16), (lparam >> 24) & 1);
+  if (!k || !size) return 0;
+  std::wstring n = std::wstring(k->name, k->name + std::strlen(k->name))
+                       .substr(0, size - 1);
+  for (size_t i = 0; i < n.size(); i++) Wr16(buf + uint32_t(i * 2), uint16_t(n[i]));
+  Wr16(buf + uint32_t(n.size() * 2), 0);
+  return uint32_t(n.size());
+}
+
 HLE("user32.dll", GetKeyboardLayout, 1) { return 0x04090409; }
 HLE("user32.dll", GetKeyboardLayoutNameA, 1) {
   PutStr(Arg(c, 0), "00000409");
@@ -406,6 +417,18 @@ HLE("user32.dll", RegisterWindowMessageA, 1) {
 // Cursors and icons: opaque handles; the visible cursor is SDL's.
 HLE("user32.dll", LoadCursorA, 2) { return 0x00010000u | (Arg(c, 1) & 0xFFFF); }
 HLE("user32.dll", LoadIconA, 2) { return 0x00020000u | (Arg(c, 1) & 0xFFFF); }
+// LoadCursorFromFileA(path): the file must exist, as on Windows; the handle
+// is opaque because the host cursor is SDL's.
+HLE("user32.dll", LoadCursorFromFileA, 1) {
+  static std::atomic<uint32_t> next{0x00040000};
+  struct stat st;
+  std::string path = HostPath(GStr(Arg(c, 0)));
+  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    SetLastError(2);  // ERROR_FILE_NOT_FOUND
+    return 0;
+  }
+  return next += 0x10;
+}
 HLE("user32.dll", LoadIconW, 2) { return 0x00020000u | (Arg(c, 1) & 0xFFFF); }
 
 // Images are opaque handles too: nothing is drawn through GDI. A file
@@ -436,6 +459,10 @@ HLE("user32.dll", SetCursor, 1) {
 }
 
 HLE("user32.dll", MessageBeep, 1) { return 1; }
+
+// Raw-input registration is accepted; the compatibility input path polls
+// SDL directly and does not synthesize WM_INPUT messages.
+HLE("user32.dll", RegisterRawInputDevices, 3) { return 1; }
 
 // MessageBox(hwnd, text, caption, type) as a host dialog with the Win32
 // buttons, default button and icon; returns the ID of the button chosen.

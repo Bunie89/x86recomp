@@ -257,7 +257,8 @@ add_test(NAME guest_memory COMMAND guest_memory_test)
 # host runtime. Each reaches the entry point, calls HLE imports, and exits
 # with 42. `exit` checks the 16-bit PUSHF/POPF forms and the
 # KUSER_SHARED_DATA page, then calls ExitThread; `mapping` exercises file
-# I/O and an in-arena file-mapping view; `filetext` checks binary CRLF
+# I/O, an in-arena file-mapping view, and a launcher-seeded named mapping;
+# `filetext` checks binary CRLF
 # reads and seeks, INI reads and the global profile flush; `sections`
 # places its entry in a second executable section and jumps indirectly
 # into .text.

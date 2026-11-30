@@ -1432,6 +1432,20 @@ class MetalDevice final : public Device {
     ReadTexture(pass_.color[0], pass_.w, pass_.h, pass_.level[0], r, dst, pitch, fmt);
   }
 
+  void ReadBackTexture(TextureId id, int level, const Rect& r, void* dst,
+                       uint32_t pitch, Format fmt) override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    if (!id) {
+      ReadTexture(backbuffer_, bb_w_, bb_h_, 0, r, dst, pitch, fmt);
+      return;
+    }
+    auto it = textures_.find(id);
+    if (it == textures_.end()) return;
+    const Tex& t = it->second;
+    ReadTexture(t.tex, std::max(1, int(t.tex.width) >> level),
+                std::max(1, int(t.tex.height) >> level), level, r, dst, pitch, fmt);
+  }
+
   uint32_t StartReadBack(const Rect& r) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     uint32_t t = next_read_++;

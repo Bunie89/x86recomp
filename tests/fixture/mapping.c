@@ -1,6 +1,8 @@
 // 32-bit guest fixture: file and file-mapping HLE. Creates a file, maps a
 // writable view, edits it, unmaps (write-back), then reopens and verifies
-// the edit. Built with -nostdlib; the entry point is `entry`.
+// the edit. Also opens a pagefile mapping the host launcher seeded by name
+// (GameConfig::shared_memory) and checks its bytes. Built with -nostdlib;
+// the entry point is `entry`.
 
 typedef unsigned long DWORD;
 typedef void* HANDLE;
@@ -18,6 +20,8 @@ __declspec(dllimport) HANDLE __stdcall CreateFileMappingA(HANDLE file, void* sec
                                                            DWORD protect, DWORD size_hi,
                                                            DWORD size_lo,
                                                            const char* name);
+__declspec(dllimport) HANDLE __stdcall OpenFileMappingA(DWORD access, int inherit,
+                                                        const char* name);
 __declspec(dllimport) void* __stdcall MapViewOfFile(HANDLE mapping, DWORD access,
                                                      DWORD offset_hi, DWORD offset_lo,
                                                      DWORD size);
@@ -31,8 +35,10 @@ __declspec(dllimport) __attribute__((noreturn)) void __stdcall ExitThread(DWORD 
 #define OPEN_EXISTING 3u
 #define PAGE_READWRITE 4u
 #define FILE_MAP_WRITE 2u
+#define FILE_MAP_READ 4u
 
 static char g_path[] = "C:\\fixture-map.bin";
+static char g_shared_name[] = "-=[fixture-shared]=-";
 static char g_buffer[8];
 static DWORD g_count;
 
@@ -66,5 +72,16 @@ __declspec(noreturn) void entry(void) {
   if (!Check("ZBCD")) ExitThread(11);
   if (!CloseHandle(file)) ExitThread(12);
   if (!DeleteFileA(g_path)) ExitThread(13);
+
+  HANDLE shared = OpenFileMappingA(FILE_MAP_READ, 0, g_shared_name);
+  if (!shared) ExitThread(14);
+  char* shared_view = (char*)MapViewOfFile(shared, FILE_MAP_READ, 0, 0, 4);
+  if (!shared_view) ExitThread(15);
+  if (shared_view[0] != 'S' || shared_view[1] != 'E' ||
+      shared_view[2] != 'E' || shared_view[3] != 'D')
+    ExitThread(16);
+  if (!UnmapViewOfFile(shared_view)) ExitThread(17);
+  if (!CloseHandle(shared)) ExitThread(18);
+
   ExitThread(42);
 }

@@ -252,6 +252,16 @@ struct GameConfig {
     uint32_t base = 0;  // the lifter's --base for it; 0 = preferred base
   };
   std::vector<LiftedDll> lifted_dlls;
+
+  // Named pagefile-backed mappings a companion launcher would create before
+  // the game starts. The runtime seeds them before the guest entry point;
+  // data.size() is the mapping size. A game that only opens a shared block
+  // (and exits if it is missing) can run without its original launcher.
+  struct SharedMemory {
+    std::string name;
+    std::vector<uint8_t> data;
+  };
+  std::vector<SharedMemory> shared_memory;
 };
 
 // The running game's configuration (valid once RunProcess has started).

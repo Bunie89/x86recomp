@@ -41,6 +41,7 @@ gfx::Format FormatFromD3D(uint32_t f) {
     case D3DFMT_X1R5G5B5: return F::X1R5G5B5;
     case D3DFMT_A1R5G5B5: return F::A1R5G5B5;
     case D3DFMT_A4R4G4B4: return F::A4R4G4B4;
+    case D3DFMT_A16B16G16R16: return F::A16B16G16R16;
     case D3DFMT_X4R4G4B4: return F::X4R4G4B4;
     case D3DFMT_R3G3B2: return F::R3G3B2;
     case D3DFMT_A8: return F::A8;
@@ -80,7 +81,8 @@ bool IsBackBufferFormat(uint32_t f) {
 }
 
 bool IsRenderTargetFormat(uint32_t f) {
-  return IsBackBufferFormat(f) || gfx::IsFloat(FormatFromD3D(f));
+  return IsBackBufferFormat(f) || f == D3DFMT_A16B16G16R16 ||
+         gfx::IsFloat(FormatFromD3D(f));
 }
 
 namespace {

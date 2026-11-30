@@ -241,6 +241,12 @@ bool Program::LoadManifest(const std::string& path, std::string* err) {
       names[va] = name;
     } else if (kind == "resume") {
       resume_sites.insert(va);
+    } else if (kind == "returns") {
+      // Ghidra sometimes marks a helper noreturn when its last block ends
+      // in a call whose continuation is a separate function. The call
+      // returns in practice, so lift it and its callers' fallthroughs.
+      roots.insert(va);
+      noreturn.erase(va);
     } else if (kind == "setjmp") {
       roots.insert(va);
       setjmps.insert(va);

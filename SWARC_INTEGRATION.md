@@ -101,7 +101,26 @@ The Windows host is now real, not assumed:
   An indirect jump to the host's return sentinel leaves the lifted
   function (a hand-written handler unwinding its own frame), and a
   delivered `int1`/`int3` falls through to the code after it because a
-  guest handler can continue execution there.
+  guest handler can continue execution there. A manifest `returns VA`
+  clears Ghidra's no-return flag for a helper whose last block reaches a
+  separate continuation function; without it callers stop at the call and
+  a slow path traps after returning.
+- **Shared memory**: `GameConfig::shared_memory` seeds pagefile-backed
+  named mappings before the guest entry point, so a game that only opens
+  a block its separate retail launcher would have created can start from
+  the recompiled launcher.
+- **Filesystem paths**: runtime strings are Windows-1252 while this
+  toolchain's narrow `std::filesystem` paths are UTF-8; directory listing
+  and creation go through the wide form, so a data directory whose names
+  are outside UTF-8 starts instead of aborting on a path conversion.
+- **Guest environment**: a fixed Windows user profile (`USERPROFILE`,
+  `APPDATA`, `LOCALAPPDATA`, `ALLUSERSPROFILE`, ...) is seeded, since
+  save-path discovery begins with those variables.
+- **Direct3D 9**: `A16B16G16R16` render targets, same-format render-target
+  readback (`GetRenderTargetData`), `UpdateSurface` from system memory,
+  and volume textures reported unavailable when the backend has no 3D
+  texture support. `WaitForMultipleObjectsEx` is the non-alertable wait,
+  and the `LockFile` family succeeds for single-process overlay saves.
 - **user32**: class atoms resolve to their registered classes, so an ANSI
   `CreateWindowExA` can create a class registered by `RegisterClassExW`;
   `CREATESTRUCT` strings are converted to the class procedure's encoding;
@@ -111,7 +130,8 @@ The Windows host is now real, not assumed:
 Verification: all 56 tests pass in `build/win64` with
 `ctest -C RelWithDebInfo`, including guest memory, nine 32-bit PIE
 runtime fixtures (entry/ExitThread with the 16-bit PUSHF/POPF word forms
-and KUSER_SHARED_DATA, file and mapping I/O, threads and interlocked
+and KUSER_SHARED_DATA, file and mapping I/O including a launcher-seeded
+named mapping, threads and interlocked
 operations, binary CRLF/INI reads and the global profile flush, code in a
 second executable section, mixed ANSI/Unicode window classes, an `int1`
 handler that continues with an edited CONTEXT, scoped lifting with
@@ -152,8 +172,18 @@ registers its window class, creates and shows its window, removes the
 system menu, registers drag/drop and refreshes its profile cache. It
 then reaches the same game-side boundary as the project's pinned run: a
 null object write after the profile refresh, with the same registers.
-Neither run reaches `Direct3DCreate9`, so the real game does not yet
-exercise the Direct3D 9 path; the fixture above remains its coverage.
+
+Re-lifted at full scope, the same title builds and runs through its own
+Direct3D 9 path on this host: it presents the startup movies' first
+frames, the title screen, offline sign-in and profile/config writes under
+the per-user overlay, character creation, difficulty selection, the first
+level load and its prologue cutscene. The run used the project's own
+offline LIVE handlers; the runtime changes it needed are the generic ones
+listed above (wide directory listing, the Windows user environment block,
+`A16B16G16R16` render targets, render-target readback, `UpdateSurface`,
+`WaitForMultipleObjectsEx` and the byte-range locks). The original game
+and project trees were only read; a file-list, size and timestamp
+snapshot of the game directory is unchanged.
 
 Known gaps, deliberately recorded rather than hidden:
 
@@ -166,13 +196,19 @@ Known gaps, deliberately recorded rather than hidden:
   and D3DX9 HLE through guest COM calls (fixed-function, a compiled
   vs_2_0/ps_2_0 pair, an indexed shader draw from managed vertex and
   index buffers, and a LockRect texture sampled by a pixel shader) up to
-  a presented frame, checked from the BMP PresentFrame saves. Neither is
-  a game's own frame: the real-game run above creates its window and then
-  reaches the title's own startup boundary before `Direct3DCreate9`, so no
-  real-game frame could be compared. The native D3D9 forwarding backend
-  remains outstanding.
+  a presented frame, checked from the BMP PresentFrame saves. The
+  real-game run now produces frames from the title's own Direct3D 9 path
+  (startup, menus and the first level), also captured as BMP; an exact
+  pixel comparison against the title's reference output remains
+  outstanding, and the native D3D9 forwarding backend remains
+  outstanding.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, 32-bit `int1`/`int3` fall through,
   and the 16-bit `pushf`/`popf` forms now lift). Game projects must
   re-lift and diff their `generated/` before updating.
+- A PE whose code sections are encrypted on disk until a vendor loader
+  runs cannot be validated from a static lift: the encrypted bytes decode
+  as garbage and the entry point is the loader stub. Running such an image
+  through the recompiler needs a decrypted image of the same build; the
+  lifter is not meant to execute the vendor's decryptor.
 

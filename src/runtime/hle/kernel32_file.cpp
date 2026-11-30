@@ -166,6 +166,27 @@ std::string AbsGuest(std::string p) {
   return out;
 }
 
+// Entries of a host directory, in the host's narrow (Windows-1252) path
+// encoding. std::filesystem's narrow paths are UTF-8 on this toolchain, and
+// a game data directory may hold names outside it; on Windows the directory
+// is opened through its UTF-16 form and the names are converted back.
+bool ListHostDir(const std::string& dir, std::vector<std::string>* names) {
+  try {
+#if defined(_WIN32)
+    std::filesystem::directory_iterator it{
+        std::filesystem::path(win32::Widen(dir))};
+    for (const auto& e : it)
+      names->push_back(win32::Narrow(e.path().filename().u16string()));
+#else
+    std::filesystem::directory_iterator it{std::filesystem::path(dir)};
+    for (const auto& e : it) names->push_back(e.path().filename().string());
+#endif
+    return true;
+  } catch (const std::filesystem::filesystem_error&) {
+    return false;
+  }
+}
+
 // Case-insensitive resolution of path components `comps` under host dir
 // `root`.
 std::string Resolve(const std::string& root, const std::vector<std::string>& comps) {
@@ -175,12 +196,10 @@ std::string Resolve(const std::string& root, const std::vector<std::string>& com
     std::string next = cur + "/" + want;
     struct stat st;
     if (stat(next.c_str(), &st) != 0) {
-      std::error_code ec;
-      std::filesystem::directory_iterator it{std::filesystem::path(cur), ec};
-      if (!ec) {
+      std::vector<std::string> names;
+      if (ListHostDir(cur, &names)) {
         std::string lw = win32::Lower(want);
-        for (const auto& e : it) {
-          std::string name = e.path().filename().string();
+        for (const std::string& name : names) {
           if (win32::Lower(name) == lw) {
             next = cur + "/" + name;
             break;
@@ -670,6 +689,13 @@ HLE("kernel32.dll", SetEndOfFile, 1) {
   return 1;
 }
 
+// Byte-range locks are advisory bookkeeping for a single process here; the
+// save path only needs the calls to succeed.
+HLE("kernel32.dll", LockFile, 5) { return 1; }
+HLE("kernel32.dll", UnlockFile, 5) { return 1; }
+HLE("kernel32.dll", LockFileEx, 6) { return 1; }
+HLE("kernel32.dll", UnlockFileEx, 5) { return 1; }
+
 HLE("kernel32.dll", GetFileSize, 2) {
   int fd = FdOf(Arg(c, 0));
   struct stat st;
@@ -679,6 +705,17 @@ HLE("kernel32.dll", GetFileSize, 2) {
   }
   if (Arg(c, 1)) Wr32(Arg(c, 1), uint32_t(uint64_t(st.st_size) >> 32));
   return uint32_t(st.st_size);
+}
+
+HLE64("kernel32.dll", GetFileSizeEx, 2) {
+  int fd = FdOf(Arg(c, 0));
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0) {
+    SetLastError(kErrorInvalidHandle);
+    return 0;
+  }
+  Wr64(Arg(c, 1), uint64_t(st.st_size));
+  return 1;
 }
 
 HLE("kernel32.dll", GetFileTime, 4) {
@@ -991,6 +1028,14 @@ HLE("kernel32.dll", GetCurrentDirectoryA, 2) {
   return CopyOut(buf, size, d);
 }
 
+HLE("kernel32.dll", GetCurrentDirectoryW, 2) {
+  uint32_t size = Arg(c, 0), buf = Arg(c, 1);
+  std::string d = GuestCurrentDir();
+  if (d.size() + 1 > size) return uint32_t(d.size() + 1);
+  PutWStr(buf, d);
+  return uint32_t(d.size());
+}
+
 // Relative paths resolve against the new directory from then on; it must
 // exist as a directory.
 uint32_t SetCurrentDirectory(const std::string& path) {
@@ -1018,6 +1063,20 @@ HLE("kernel32.dll", GetFullPathNameA, 4) {
                        : buf + uint32_t(s + 1));
   }
   return r;
+}
+
+HLE("kernel32.dll", GetFullPathNameW, 4) {
+  std::string full = AbsGuest(WidePath(Arg(c, 0)));
+  uint32_t size = Arg(c, 1), buf = Arg(c, 2), filepart = Arg(c, 3);
+  if (full.size() + 1 > size) return uint32_t(full.size() + 1);
+  PutWStr(buf, full);
+  if (filepart) {
+    size_t s = full.find_last_of('\\');
+    Wr32(filepart, s == std::string::npos || s + 1 == full.size()
+                       ? 0
+                       : buf + uint32_t((s + 1) * 2));
+  }
+  return uint32_t(full.size());
 }
 
 HLE("kernel32.dll", GetLongPathNameA, 3) {
@@ -1084,11 +1143,9 @@ uint32_t FindFirstFile(Ctx& c, const std::string& guest_pattern, bool wide) {
   if (lmask == "*.*") lmask = "*";
   std::set<std::string> seen;  // lower case: the overlay hides the install
   for (const std::string& hdir : HostDirs(gdir)) {
-    std::error_code ec;
-    std::filesystem::directory_iterator it{std::filesystem::path(hdir), ec};
-    if (ec) continue;
-    for (const auto& e : it) {
-      const std::string name = e.path().filename().string();
+    std::vector<std::string> names;
+    if (!ListHostDir(hdir, &names)) continue;
+    for (const std::string& name : names) {
       std::string ln = Lower(name);
       if (WildcardMatch(lmask, ln) && seen.insert(ln).second)
         f->entries.push_back({hdir, name});

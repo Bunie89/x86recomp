@@ -117,6 +117,7 @@ struct Movie {
   bool picture_ok = false;
   bool warned = false;  // of a frame without a picture, once a movie
   double fps = 15;
+  bool sound_on = true;
   BinkPace pace;
   bool paused = false;
   double paused_at = 0;
@@ -148,7 +149,7 @@ std::map<uint32_t, std::unique_ptr<Movie>> g_movies;  // by BINK guest ptr
 uint32_t g_sound_track = 0;
 std::vector<uint32_t> g_track_ids;
 // BinkSetSoundSystem: none, Miles or DirectSound.
-enum class SoundSystem { None, Miles, DirectSound } g_sound_system = SoundSystem::None;
+enum class SoundSystem { None, Miles, DirectSound, XAudio2 } g_sound_system = SoundSystem::None;
 
 uint32_t Le32(const uint8_t* p) {
   return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24;
@@ -222,7 +223,7 @@ void QueueAudio(Movie& m, Track& t, AVFrame* f, uint32_t frame) {
     // Under DirectSound, Bink's buffers play at their volume, centred.
     t.voice->dsound = g_sound_system == SoundSystem::DirectSound;
     std::lock_guard<std::mutex> l(audio::GetMixer().mu());
-    t.voice->volume = t.volume;
+    t.voice->volume = m.sound_on ? t.volume : 0.0f;
     t.voice->state = m.paused ? audio::Voice::State::Paused
                               : audio::Voice::State::Playing;
     audio::GetMixer().Add(t.voice.get());
@@ -464,6 +465,8 @@ HLE_NAMED("binkw32.dll", "_BinkSetSoundSystem@8", BinkSetSoundSystem, 2) {
   g_sound_system = !open ? SoundSystem::None
                    : open == ThunkFor("binkw32.dll", "_BinkOpenDirectSound@4")
                        ? SoundSystem::DirectSound
+                   : open == ThunkFor("binkw32.dll", "_BinkOpenXAudio2@4")
+                       ? SoundSystem::XAudio2
                        : SoundSystem::Miles;
   return 1;
 }
@@ -487,13 +490,16 @@ HLE_NAMED("binkw32.dll", "_BinkSetSoundTrack@8", BinkSetSoundTrack8, 2) {
 }
 
 // Games pass these functions' addresses to BinkSetSoundSystem; Bink would
-// call them to attach to Miles or DirectSound. Our Bink talks to the mixer
-// directly, so they are never called.
+// call them to attach to Miles, DirectSound or XAudio2. Our Bink talks to
+// the mixer directly, so they are never called.
 HLE_NAMED("binkw32.dll", "_BinkOpenMiles@4", BinkOpenMiles, 1) {
   FatalF("binkw32: BinkOpenMiles called directly");
 }
 HLE_NAMED("binkw32.dll", "_BinkOpenDirectSound@4", BinkOpenDirectSound, 1) {
   FatalF("binkw32: BinkOpenDirectSound called directly");
+}
+HLE_NAMED("binkw32.dll", "_BinkOpenXAudio2@4", BinkOpenXAudio2, 1) {
+  FatalF("binkw32: BinkOpenXAudio2 called directly");
 }
 
 // The audio track IDs of a Bink file (header: track count at 0x28, from
@@ -516,7 +522,8 @@ void ChooseTracks(Movie& m, uint32_t flags, const std::vector<uint32_t>& ids) {
   {
     std::lock_guard<std::mutex> l(g_mu);
     switch (g_sound_system) {
-      case SoundSystem::None: sound = false; break;
+      case SoundSystem::None:
+      case SoundSystem::XAudio2: sound = false; break;
       case SoundSystem::Miles: sound = MilesDriverOpen(); break;
       default: sound = audio::GetMixer().rate() > 0; break;
     }
@@ -795,8 +802,30 @@ HLE_NAMED("binkw32.dll", "_BinkSetVolume@12", BinkSetVolume, 3) {
   for (Track& t : m->tracks) {
     if (t.id != Arg(c, 1)) continue;
     t.volume = v;
-    if (t.voice) t.voice->volume = v;
+    if (t.voice) t.voice->volume = m->sound_on ? v : 0.0f;
   }
+  return 0;
+}
+
+HLE_NAMED("binkw32.dll", "_BinkSetSoundOnOff@8", BinkSetSoundOnOff, 2) {
+  std::lock_guard<std::mutex> l(g_mu);
+  Movie* m = Find(Arg(c, 0), "BinkSetSoundOnOff");
+  if (!m || m->tracks.empty()) return 0;
+  const bool was_on = m->sound_on;
+  m->sound_on = Arg(c, 1) != 0;
+  std::lock_guard<std::mutex> ml(audio::GetMixer().mu());
+  for (Track& t : m->tracks)
+    if (t.voice) t.voice->volume = m->sound_on ? t.volume : 0.0f;
+  return was_on;
+}
+
+HLE_NAMED("binkw32.dll", "_BinkSetSpeakerVolumes@20", BinkSetSpeakerVolumes, 5) {
+  std::lock_guard<std::mutex> l(g_mu);
+  const Movie* m = Find(Arg(c, 0), "BinkSetSpeakerVolumes");
+  const uint32_t track = Arg(c, 1);
+  if (m && std::any_of(m->tracks.begin(), m->tracks.end(),
+                       [track](const Track& t) { return t.id == track; }))
+    FatalF("binkw32: per-speaker routing for active sound tracks is unsupported");
   return 0;
 }
 

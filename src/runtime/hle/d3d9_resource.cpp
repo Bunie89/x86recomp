@@ -596,6 +596,55 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateTexture", D3DDev9_UpdateTexture, 
   return D3D_OK;
 }
 
+// Copies a system-memory texture level to a default-pool texture level.
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 5) {
+  auto* src = com::As<Surface>(hle::Arg(c, 1));
+  auto* dst = com::As<Surface>(hle::Arg(c, 3));
+  if (!src || !dst || src->device != hle::Arg(c, 0) || dst->device != hle::Arg(c, 0) ||
+      !src->texture || !dst->texture || src->desc.Pool != D3DPOOL_SYSTEMMEM ||
+      dst->desc.Pool != D3DPOOL_DEFAULT || src->desc.Format != dst->desc.Format)
+    return D3DERR_INVALIDCALL;
+
+  Texture::Level& from = src->texture->At(src->face, src->level);
+  Texture::Level& to = dst->texture->At(dst->face, dst->level);
+  if (from.locked || to.locked) return D3DERR_INVALIDCALL;
+  gfx::Rect area{0, 0, int(from.w), int(from.h)};
+  if (const uint32_t rect = hle::Arg(c, 2)) area = *G<gfx::Rect>(rect);
+  if (area.left < 0 || area.top < 0 || area.right <= area.left || area.bottom <= area.top ||
+      uint32_t(area.right) > from.w || uint32_t(area.bottom) > from.h)
+    return D3DERR_INVALIDCALL;
+  const int width = area.right - area.left, height = area.bottom - area.top;
+  const uint32_t point = hle::Arg(c, 4);
+  const int x = point ? int32_t(Rd32(point)) : 0;
+  const int y = point ? int32_t(Rd32(point + 4)) : 0;
+  if (x < 0 || y < 0 || uint64_t(x) + width > to.w || uint64_t(y) + height > to.h)
+    return D3DERR_INVALIDCALL;
+  const gfx::Rect dest{x, y, x + width, y + height};
+
+  const gfx::Format fmt = src->texture->fmt;
+  const uint32_t block = gfx::IsCompressed(fmt) ? 4 : 1;
+  if (block == 4) {
+    const auto block_aligned = [](gfx::Rect r, const Texture::Level& l) {
+      return (r.left % 4 == 0) && (r.top % 4 == 0) &&
+             (r.right % 4 == 0 || uint32_t(r.right) == l.w) &&
+             (r.bottom % 4 == 0 || uint32_t(r.bottom) == l.h);
+    };
+    if (!block_aligned(area, from) || !block_aligned(dest, to)) return D3DERR_INVALIDCALL;
+  }
+  if (!from.mem) from.mem = HeapAllocProcess(from.size, true);
+  if (!to.mem) to.mem = HeapAllocProcess(to.size, true);
+  const uint32_t block_bytes = gfx::RowPitch(fmt, block);
+  const uint8_t* input = GPtr(from.mem + area.top / block * from.pitch +
+                              area.left / block * block_bytes);
+  uint8_t* output = GPtr(to.mem + y / block * to.pitch + x / block * block_bytes);
+  const uint32_t row_bytes = gfx::RowPitch(fmt, width);
+  const uint32_t rows = gfx::RowCount(fmt, height);
+  for (uint32_t row = 0; row < rows; row++)
+    std::memcpy(output + size_t(row) * to.pitch, input + size_t(row) * from.pitch, row_bytes);
+  UploadLevel(*dst->texture, dst->face, dst->level, dest);
+  return D3D_OK;
+}
+
 uint32_t NewSurface(Device& d, uint32_t device, Surface::Kind kind, uint32_t w,
                     uint32_t h, uint32_t fmt, uint32_t usage, uint32_t pool,
                     std::shared_ptr<Surface>* keep) {
@@ -683,6 +732,16 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateCubeTexture", D3DDev9_CreateCubeT
                            Arg(c, 3), Arg(c, 4), Arg(c, 5), &out);
   Wr32(Arg(c, 6), out);
   return hr;
+}
+
+// (Width, Height, Depth, Levels, Usage, Format, Pool, ppVolumeTexture,
+// pSharedHandle). The gfx layer has no 3D textures, so a volume texture
+// cannot be honoured; report the resource as unavailable rather than
+// publishing a partially implemented interface. Callers that can proceed
+// without one handle the failure.
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateVolumeTexture", D3DDev9_CreateVolumeTexture, 10) {
+  Wr32(Arg(c, 8), 0);
+  return D3DERR_NOTAVAILABLE;
 }
 
 uint32_t CreateBuffer(Ctx& c, bool index) {
@@ -903,6 +962,61 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateQuery", D3DDev9_CreateQuery, 3) {
 
 // (RenderTargetIndex, pRenderTarget): setting target 0 also resets the
 // viewport and scissor rectangle to the whole target.
+// Copies a render target into an equally sized system-memory surface.
+// GetRenderTargetData has no source rectangle or scaling: the whole surface
+// is read, in its native D3D9 memory layout.
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetRenderTargetData", D3DDev9_GetRenderTargetData, 3) {
+  Device* d = Dev(c);
+  Surface* src = com::As<Surface>(hle::Arg(c, 1));
+  Surface* dst = com::As<Surface>(hle::Arg(c, 2));
+  if (!src || !dst || src->device != hle::Arg(c, 0) || dst->device != hle::Arg(c, 0) ||
+      src->desc.Format != dst->desc.Format || src->desc.Width != dst->desc.Width ||
+      src->desc.Height != dst->desc.Height || dst->desc.Pool != D3DPOOL_SYSTEMMEM)
+    return D3DERR_INVALIDCALL;
+
+  const gfx::Format fmt = FormatFromD3D(src->desc.Format);
+  if (fmt == gfx::Format::Unknown || IsDepthFormat(fmt) || gfx::IsCompressed(fmt) ||
+      !gfx::BitsPerPixel(fmt))
+    return D3DERR_INVALIDCALL;
+
+  gfx::TextureId source = 0;
+  int level = 0;
+  if (src->kind == Surface::Kind::BackBuffer) {
+    source = 0;
+  } else if (src->kind == Surface::Kind::RenderTarget) {
+    source = src->tex;
+  } else if (src->kind == Surface::Kind::TextureLevel && src->texture &&
+             src->texture->tex && !src->texture->cube &&
+             (src->texture->usage & D3DUSAGE_RENDERTARGET)) {
+    source = src->texture->tex;
+    level = src->level;
+  } else {
+    return D3DERR_INVALIDCALL;
+  }
+
+  uint32_t memory = 0, pitch = 0;
+  if (dst->kind == Surface::Kind::Offscreen) {
+    memory = dst->mem;
+    pitch = dst->pitch;
+  } else if (dst->kind == Surface::Kind::TextureLevel && dst->texture &&
+             dst->texture->pool == D3DPOOL_SYSTEMMEM) {
+    Texture::Level& l = dst->texture->At(dst->face, dst->level);
+    if (l.locked) return D3DERR_INVALIDCALL;
+    if (!l.mem) l.mem = HeapAllocProcess(l.size, true);
+    memory = l.mem;
+    pitch = l.pitch;
+  } else {
+    return D3DERR_INVALIDCALL;
+  }
+  if (!memory || !pitch) return D3DERR_INVALIDCALL;
+
+  const gfx::Rect area{0, 0, int32_t(src->desc.Width), int32_t(src->desc.Height)};
+  d->gfx->ReadBackTexture(source, level, area, GPtr(memory), pitch, fmt);
+  RECOMP_TRACE("  GetRenderTargetData %ux%u fmt %X -> %08X\n", src->desc.Width,
+               src->desc.Height, src->desc.Format, dst->guest);
+  return D3D_OK;
+}
+
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetRenderTarget", D3DDev9_SetRenderTarget, 3) {
   Device* d = Dev(c);
   uint32_t i = Arg(c, 1), surf = Arg(c, 2);

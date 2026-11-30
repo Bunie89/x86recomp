@@ -62,6 +62,7 @@ D3DFORMAT ToD3D(Format f) {
     case Format::R32F: return D3DFMT_R32F;
     case Format::G32R32F: return D3DFMT_G32R32F;
     case Format::A32B32G32R32F: return D3DFMT_A32B32G32R32F;
+    case Format::A16B16G16R16: return D3DFMT_A16B16G16R16;
     default: return D3DFMT_UNKNOWN;
   }
 }
@@ -389,6 +390,20 @@ class D3D9Device final : public Device {
     rt->Release();
   }
 
+  void ReadBackTexture(TextureId id, int level, const Rect& r, void* dst,
+                       uint32_t pitch, Format fmt) override {
+    IDirect3DSurface9* surface = nullptr;
+    if (!id) {
+      surface = backbuffer_;
+    } else {
+      auto it = textures_.find(id);
+      if (it == textures_.end()) return;
+      if (FAILED(it->second->GetSurfaceLevel(UINT(level), &surface))) return;
+    }
+    ReadSurfaceRaw(surface, r, dst, pitch, fmt);
+    if (id && surface) surface->Release();
+  }
+
   // Reads at once (GetRenderTargetData waits anyway) and keeps the
   // pixels for FinishReadBack.
   uint32_t StartReadBack(const Rect& r) override {
@@ -674,6 +689,40 @@ class D3D9Device final : public Device {
     }
   }
 
+  void ReadSurfaceRaw(IDirect3DSurface9* rt, const Rect& r, void* dst, uint32_t pitch,
+                      Format fmt) {
+    if (!rt || !dst) return;
+    D3DSURFACE_DESC d;
+    rt->GetDesc(&d);
+    if (readback_) {
+      D3DSURFACE_DESC rd;
+      readback_->GetDesc(&rd);
+      if (rd.Width != d.Width || rd.Height != d.Height || rd.Format != d.Format) {
+        readback_->Release();
+        readback_ = nullptr;
+      }
+    }
+    if (!readback_ &&
+        FAILED(dev_->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format,
+                                                 D3DPOOL_SYSTEMMEM, &readback_,
+                                                 nullptr))) {
+      readback_ = nullptr;
+      return;
+    }
+    if (FAILED(dev_->GetRenderTargetData(rt, readback_))) return;
+    D3DLOCKED_RECT lr;
+    if (FAILED(readback_->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return;
+    const uint32_t bpp = BitsPerPixel(fmt) / 8;
+    const int w = r.right - r.left;
+    for (int y = r.top; y < r.bottom; y++) {
+      const uint8_t* src = static_cast<const uint8_t*>(lr.pBits) +
+                           size_t(y) * uint32_t(lr.Pitch) + size_t(r.left) * bpp;
+      uint8_t* out = static_cast<uint8_t*>(dst) + size_t(y - r.top) * pitch;
+      std::memcpy(out, src, size_t(w) * bpp);
+    }
+    readback_->UnlockRect();
+  }
+
   void ReadSurface(IDirect3DSurface9* rt, const Rect& r, void* dst, uint32_t pitch,
                    Format fmt) {
     D3DSURFACE_DESC d;
@@ -732,7 +781,7 @@ class D3D9Device final : public Device {
   };
 
   static Format FromD3D(D3DFORMAT f) {
-    for (uint32_t i = 0; i <= uint32_t(Format::A32B32G32R32F); i++)
+    for (uint32_t i = 0; i <= uint32_t(Format::A16B16G16R16); i++)
       if (ToD3D(Format(i)) == f) return Format(i);
     return Format::Unknown;
   }
