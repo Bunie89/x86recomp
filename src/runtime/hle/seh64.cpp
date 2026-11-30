@@ -5,6 +5,7 @@
 #include "runtime/hle/seh64.h"
 
 #include <cstring>
+#include <exception>
 #include <vector>
 
 #include "runtime/hle/hle.h"
@@ -26,6 +27,7 @@ struct Scratch {
   Ctx& c;
   uint64_t saved;
   gaddr base;
+  int unwinding = std::uncaught_exceptions();
   Scratch(Ctx& cc, uint64_t size) : c(cc), saved(cc.rsp) {
     base = (c.rsp - size - 0x100) & ~15ull;
     if (base < CurrentThread()->stack_lo + 0x10000)
@@ -33,7 +35,10 @@ struct Scratch {
              (unsigned long long)c.rsp);
     c.rsp = base - 0x40;
   }
-  ~Scratch() { c.rsp = saved; }
+  ~Scratch() {
+    // GuestResume has already restored the target frame's stack pointer.
+    if (std::uncaught_exceptions() == unwinding) c.rsp = saved;
+  }
 };
 
 bool OnStack(uint64_t a) {

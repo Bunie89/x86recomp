@@ -487,8 +487,12 @@ class InsnEmitter {
   // With an address-size prefix the sum wraps at 32 bits.
   std::string AddrExpr64(int i, bool segment) const {
     const auto& m = Op(i).mem;
-    if (m.base == ZYDIS_REGISTER_RIP)
-      return Hex(in_.next() + uint64_t(m.disp.value));
+    if (m.base == ZYDIS_REGISTER_RIP || m.base == ZYDIS_REGISTER_EIP) {
+      const uint64_t a = in_.next() + uint64_t(m.disp.value);
+      std::string s = Hex(m.base == ZYDIS_REGISTER_EIP || d_.address_width == 32 ? uint32_t(a) : a);
+      if (segment && m.segment == ZYDIS_REGISTER_GS) s = "GS + " + s;
+      return s;
+    }
     std::string s;
     auto add = [&](const std::string& t) {
       if (!s.empty()) s += " + ";
@@ -517,7 +521,7 @@ class InsnEmitter {
         return r == ZYDIS_REGISTER_NONE ||
                Gpr64Name(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r));
       };
-      if (m.base != ZYDIS_REGISTER_RIP && !gpr(m.base)) return false;
+      if (m.base != ZYDIS_REGISTER_RIP && m.base != ZYDIS_REGISTER_EIP && !gpr(m.base)) return false;
       if (!gpr(m.index)) return false;
       return m.segment == ZYDIS_REGISTER_NONE || m.segment == ZYDIS_REGISTER_DS ||
              m.segment == ZYDIS_REGISTER_ES || m.segment == ZYDIS_REGISTER_SS ||
