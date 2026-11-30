@@ -22,6 +22,44 @@ static int CompileVertexShader(const char* source, unsigned int length,
 static int CompilePixelShader(const char* source, unsigned int length,
                               IDirect3DDevice9* device, IDirect3DPixelShader9** out);
 
+// Read back a real alpha-bearing render target and check lock exclusion.
+// Deliberately use offscreen plain surfaces, not texture-level aliases.
+static void TestReadback(IDirect3DDevice9* device) {
+  IDirect3DSurface9 *back = 0, *rt = 0, *sys = 0;
+  D3DLOCKED_RECT lock;
+  if (FAILED(device->lpVtbl->GetRenderTarget(device, 0, &back)) ||
+      FAILED(device->lpVtbl->CreateRenderTarget(device, 4, 4, D3DFMT_A8R8G8B8,
+          D3DMULTISAMPLE_NONE, 0, FALSE, &rt, 0)) ||
+      FAILED(device->lpVtbl->CreateOffscreenPlainSurface(device, 4, 4,
+          D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, 0)))
+    ExitProcess(20);
+  if (FAILED(device->lpVtbl->SetRenderTarget(device, 0, rt)) ||
+      FAILED(device->lpVtbl->Clear(device, 0, 0, D3DCLEAR_TARGET, 0x40203040u, 1.0f, 0)))
+    ExitProcess(21);
+  if (FAILED(sys->lpVtbl->LockRect(sys, &lock, 0, 0))) ExitProcess(22);
+  if (sys->lpVtbl->LockRect(sys, &lock, 0, 0) != D3DERR_INVALIDCALL ||
+      device->lpVtbl->GetRenderTargetData(device, rt, sys) != D3DERR_INVALIDCALL)
+    ExitProcess(23);
+  if (FAILED(sys->lpVtbl->UnlockRect(sys)) ||
+      sys->lpVtbl->UnlockRect(sys) != D3DERR_INVALIDCALL ||
+      FAILED(device->lpVtbl->GetRenderTargetData(device, rt, sys)) ||
+      FAILED(sys->lpVtbl->LockRect(sys, &lock, 0, D3DLOCK_READONLY)))
+    ExitProcess(24);
+  {
+    int x, y;
+    for (y = 0; y < 4; ++y) {
+      const DWORD* row = (const DWORD*)((const char*)lock.pBits + y * lock.Pitch);
+      for (x = 0; x < 4; ++x)
+        if (row[x] != 0x40203040u) ExitProcess(25);
+    }
+  }
+  sys->lpVtbl->UnlockRect(sys);
+  if (FAILED(device->lpVtbl->SetRenderTarget(device, 0, back))) ExitProcess(26);
+  sys->lpVtbl->Release(sys);
+  rt->lpVtbl->Release(rt);
+  back->lpVtbl->Release(back);
+}
+
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
                                 0, 0, 0, 0);
@@ -47,6 +85,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_LIGHTING, FALSE);
   device->lpVtbl->SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+  TestReadback(device);
 
   // The vertex shader reads clip-space POSITION from stream 0, passes it
   // through and takes its colour from c0; the pixel shader scales it by
@@ -167,8 +206,42 @@ void entry(void) {
     }
   }
   tex->lpVtbl->UnlockRect(tex, 0);
+
+  // Exercise a SYSTEMMEM offscreen source and a partial copy to a
+  // DEFAULT texture. The sample at (0.5, 0.5) must see magenta, while
+  // invalid source rectangles and locked surfaces are rejected.
+  IDirect3DSurface9 *sys = 0, *target = 0;
+  IDirect3DTexture9* uploaded = 0;
+  if (FAILED(device->lpVtbl->CreateOffscreenPlainSurface(device, 4, 4,
+          D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, 0)) ||
+      FAILED(device->lpVtbl->CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &uploaded, 0)) ||
+      FAILED(uploaded->lpVtbl->GetSurfaceLevel(uploaded, 0, &target)))
+    ExitProcess(27);
+  if (FAILED(sys->lpVtbl->LockRect(sys, &locked_rect, 0, 0))) ExitProcess(28);
+  {
+    int y, x;
+    for (y = 0; y < 4; y++) {
+      DWORD* row = (DWORD*)((char*)locked_rect.pBits + y * locked_rect.Pitch);
+      for (x = 0; x < 4; x++) row[x] = 0xFFFF00FFu;
+    }
+  }
+  if (device->lpVtbl->UpdateSurface(device, sys, 0, target, 0) != D3DERR_INVALIDCALL ||
+      FAILED(sys->lpVtbl->UnlockRect(sys)))
+    ExitProcess(29);
+  {
+    RECT bad = {-1, 0, 4, 4};
+    RECT part = {0, 0, 3, 3};
+    POINT offset = {1, 1};
+    if (device->lpVtbl->UpdateSurface(device, sys, &bad, target, 0) != D3DERR_INVALIDCALL ||
+        FAILED(device->lpVtbl->UpdateSurface(device, sys, 0, target, 0)) ||
+        FAILED(device->lpVtbl->UpdateSurface(device, sys, &part, target, &offset)))
+      ExitProcess(30);
+  }
+  target->lpVtbl->Release(target);
+  sys->lpVtbl->Release(sys);
   device->lpVtbl->SetPixelShader(device, ps_tex);
-  device->lpVtbl->SetTexture(device, 0, (IDirect3DBaseTexture9*)tex);
+  device->lpVtbl->SetTexture(device, 0, (IDirect3DBaseTexture9*)uploaded);
   static const float tex_tri[9] = {
       0.2f, -0.2f, 0.5f,
       0.9f, -0.2f, 0.5f,
