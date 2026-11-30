@@ -329,6 +329,10 @@ set_tests_properties(hlsl_error PROPERTIES WILL_FAIL TRUE)
 
 # The bytecode translator on hand-assembled shaders (shader models
 # 1.1-3.0); each translation must compile with glslangValidator.
+add_executable(hlsl_frontend_test hlsl_frontend_test.cpp)
+target_link_libraries(hlsl_frontend_test PRIVATE recomp_hlsl)
+add_test(NAME hlsl_frontend COMMAND hlsl_frontend_test)
+
 add_executable(hlsl_bytecode_test hlsl_bytecode_test.cpp)
 target_link_libraries(hlsl_bytecode_test PRIVATE recomp_hlsl)
 add_test(NAME hlsl_bytecode COMMAND hlsl_bytecode_test ${RECOMP_GLSLANG}
