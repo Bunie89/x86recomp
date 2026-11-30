@@ -129,16 +129,18 @@ std::vector<guest::D3DVERTEXELEMENT9> FvfElements(uint32_t fvf) {
   return e;
 }
 
-// Vertices (or indices) a draw of `count` primitives uses.
+// Vertices (or indices) a draw of `count` primitives uses; reject overflow.
 uint32_t VerticesFor(uint32_t prim, uint32_t count) {
+  uint64_t n;
   switch (prim) {
-    case 1: return count;          // POINTLIST
-    case 2: return count * 2;      // LINELIST
-    case 3: return count + 1;      // LINESTRIP
-    case 4: return count * 3;      // TRIANGLELIST
-    case 5: case 6: return count + 2;  // TRIANGLESTRIP, TRIANGLEFAN
+    case 1: n = count; break;
+    case 2: n = uint64_t(count) * 2; break;
+    case 3: n = uint64_t(count) + 1; break;
+    case 4: n = uint64_t(count) * 3; break;
+    case 5: case 6: n = uint64_t(count) + 2; break;
     default: return 0;
   }
+  return n > UINT32_MAX ? 0 : uint32_t(n);
 }
 
 // The fixed-function state in gfx::Device's (D3D7's) terms.
@@ -191,10 +193,12 @@ void DrawFixed(Device& d, gfx::ShaderDraw& sd, const char* what) {
                      st.stride};
   }
   const gfx::VertexStream& vs = sd.streams[0];
-  uint32_t first = uint32_t(std::max(sd.base_vertex, 0));
-  // Vertices from base_vertex; indexed draws index from there.
-  uint32_t nv = sd.indices ? sd.min_index + sd.vertex_count : sd.vertex_count;
-  if (!vs.stride || uint64_t(first + nv) * vs.stride > vs.size)
+  // Rebase indexed draws onto the first declared vertex. The original
+  // base may be negative, but the actual addressed vertices must be valid.
+  const uint32_t from = sd.indices ? sd.min_index : 0;
+  const int64_t first = int64_t(sd.base_vertex) + from;
+  const uint32_t nv = sd.vertex_count;
+  if (!vs.stride || first < 0 || uint64_t(first) + nv > vs.size / vs.stride)
     FatalF("d3d9: fixed-function %s reads past its vertex buffer", what);
   std::vector<uint16_t> idx;
   uint32_t ni = 0;
@@ -204,8 +208,9 @@ void DrawFixed(Device& d, gfx::ShaderDraw& sd, const char* what) {
     for (uint32_t i = 0; i < ni; i++) {
       uint32_t v = sd.index_size == 4 ? static_cast<const uint32_t*>(sd.indices)[i]
                                       : static_cast<const uint16_t*>(sd.indices)[i];
-      if (v > 0xFFFF) FatalF("d3d9: fixed-function %s with an index above 65535", what);
-      idx[i] = uint16_t(v);
+      if (v < from || uint64_t(v) - from >= nv || v - from > 0xFFFF)
+        FatalF("d3d9: fixed-function %s with an invalid or unrepresentable index", what);
+      idx[i] = uint16_t(v - from);
     }
   }
   SyncState(d);
@@ -770,9 +775,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::DrawPrimitiveUP", D3DDev9_DrawPrimitive
   sd.primitives = Arg(c, 2);
   uint32_t stride = Arg(c, 4);
   sd.vertex_count = VerticesFor(sd.prim, sd.primitives);
-  uint32_t bytes = sd.vertex_count * stride;
-  if (!sd.vertex_count || !EnsureReadable(c, Arg(c, 3), bytes)) return D3DERR_INVALIDCALL;
-  sd.streams[0] = {static_cast<const uint8_t*>(GPtr(Arg(c, 3))), bytes, stride};
+  uint64_t bytes = uint64_t(sd.vertex_count) * stride;
+  if (!sd.vertex_count || !stride || bytes > UINT32_MAX || !EnsureReadable(c, Arg(c, 3), uint32_t(bytes)))
+    return D3DERR_INVALIDCALL;
+  sd.streams[0] = {static_cast<const uint8_t*>(GPtr(Arg(c, 3))), uint32_t(bytes), stride};
   Draw(*d, sd, "DrawPrimitiveUP");
   Bind(d->streams[0].buffer, 0);
   d->streams[0].offset = d->streams[0].stride = 0;
@@ -791,9 +797,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::DrawIndexedPrimitiveUP", D3DDev9_DrawIn
   sd.primitives = Arg(c, 4);
   sd.index_size = Arg(c, 6) == D3DFMT_INDEX32 ? 4 : 2;
   uint32_t n = VerticesFor(sd.prim, sd.primitives), stride = Arg(c, 8);
-  uint32_t vbytes = (sd.min_index + sd.vertex_count) * stride;
-  if (!n || !EnsureReadable(c, Arg(c, 5), n * sd.index_size) ||
-      !EnsureReadable(c, Arg(c, 7), vbytes))
+  const uint64_t vertices = uint64_t(sd.min_index) + sd.vertex_count;
+  const uint64_t ibytes = uint64_t(n) * sd.index_size;
+  if (!n || !stride || !sd.vertex_count || vertices > UINT32_MAX / stride || ibytes > UINT32_MAX)
+    return D3DERR_INVALIDCALL;
+  const uint32_t vbytes = uint32_t(vertices * stride);
+  if (!EnsureReadable(c, Arg(c, 5), uint32_t(ibytes)) || !EnsureReadable(c, Arg(c, 7), vbytes))
     return D3DERR_INVALIDCALL;
   sd.indices = GPtr(Arg(c, 5));
   sd.streams[0] = {static_cast<const uint8_t*>(GPtr(Arg(c, 7))), vbytes, stride};
