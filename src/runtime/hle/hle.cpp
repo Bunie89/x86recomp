@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <set>
@@ -18,6 +19,16 @@
 #include "runtime/hle/win32.h"
 #include "runtime/log.h"
 #include "runtime/watchdog.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace recomp::hle {
 
@@ -39,7 +50,9 @@ std::map<std::string, std::set<std::string>>& DeclaredExports() {
 
 struct Slot {
   std::string dll, name;
-  const Def* def;  // nullptr: unimplemented
+  // nullptr: unimplemented. Set atomically: a Windows HLE module may still
+  // be loaded on the first call (LoadCompanion below).
+  std::atomic<const Def*> def{nullptr};
   // DirectDraw/Direct3D 7 entry points run under one process-wide lock,
   // like DirectDraw with DDSCL_MULTITHREADED (which the game requests):
   // its worker thread uploads textures while the main thread renders,
@@ -81,8 +94,13 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
   if (g_slots.size() >= kMaxSlots) FatalF("thunk region exhausted");
   gaddr thunk = ThunkBase() + uint32_t(g_slots.size()) * kThunkStride;
   auto it = Registry().find({dll, name});
-  g_slots.push_back({dll, name, it == Registry().end() ? nullptr : &it->second,
-                     dll == "ddraw.dll"});
+  g_slots.emplace_back();
+  Slot& slot = g_slots.back();
+  slot.dll = dll;
+  slot.name = name;
+  slot.def.store(it == Registry().end() ? nullptr : &it->second,
+                 std::memory_order_relaxed);
+  slot.graphics = dll == "ddraw.dll";
   g_slot_table[g_slots.size() - 1].store(&g_slots.back(),
                                          std::memory_order_release);
   return thunk;
@@ -150,6 +168,58 @@ gaddr ImportThunk(const std::string& dll, const std::string& name) {
   return AddSlot(n, name);
 }
 
+#if defined(_WIN32)
+// The host module that provides a guest DLL's handlers. HLE modules are
+// separate DLLs; nothing in a game refers to their symbols, so the PE
+// loader would not load them. Load one when its first import is called.
+const char* CompanionModule(const std::string& dll) {
+  static const std::map<std::string, const char*> modules = {
+      {"wmvcore.dll", "librecomp_wmvcore.dll"},
+      {"binkw32.dll", "librecomp_bink.dll"},
+      {"mss32.dll", "librecomp_mss32.dll"},
+      {"dsound.dll", "librecomp_dsound.dll"},
+      {"d3d9.dll", "librecomp_d3d9.dll"},
+      {"d3d8.dll", "librecomp_d3d8.dll"},
+      {"ddraw.dll", "librecomp_d3d7.dll"},
+      {"opengl32.dll", "librecomp_opengl.dll"},
+      {"xinput1_3.dll", "librecomp_xinput.dll"},
+      {"xinput1_4.dll", "librecomp_xinput.dll"},
+      {"xinput9_1_0.dll", "librecomp_xinput.dll"},
+      {"dinput8.dll", "librecomp_dinput8.dll"},
+      {"ucrtbase.dll", "librecomp_ucrt.dll"},
+      {"msvcp140.dll", "librecomp_ucrt.dll"},
+      {"vcruntime140.dll", "librecomp_ucrt.dll"},
+      {"dbghelp.dll", "librecomp_dbghelp.dll"},
+      {"xlive.dll", "librecomp_xlive.dll"},
+      {"sdl2.dll", "librecomp_sdl2.dll"},
+      {"galaxy64.dll", "librecomp_online.dll"},
+  };
+  auto it = modules.find(dll);
+  return it == modules.end() ? nullptr : it->second;
+}
+
+// Loads the HLE module beside this executable, once. False if there is no
+// such module, or it is already loaded (its registrations then exist).
+bool LoadCompanion(const std::string& dll) {
+  static std::mutex mu;
+  static std::set<std::string> tried;
+  const char* host = CompanionModule(dll);
+  if (!host) return false;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    if (!tried.insert(dll).second) return false;
+  }
+  wchar_t exe[MAX_PATH] = {};
+  const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (!n || n >= MAX_PATH) return false;
+  std::filesystem::path path(exe);
+  path = path.parent_path() / host;
+  return LoadLibraryW(path.c_str()) != nullptr;
+}
+#else
+bool LoadCompanion(const std::string&) { return false; }
+#endif
+
 void CallThunk(Ctx& c, gaddr thunk) {
   const bool x64 = g_proc->x64;
   const gaddr off = thunk - ThunkBase();
@@ -161,7 +231,15 @@ void CallThunk(Ctx& c, gaddr thunk) {
   if (!s)
     FatalF("call to unknown thunk %08llX (return address %08llX)",
            (unsigned long long)thunk, ret);
-  if (!s->def) {
+  const Def* def = s->def.load(std::memory_order_acquire);
+  if (!def && LoadCompanion(s->dll)) {
+    auto it = Registry().find({s->dll, s->name});
+    if (it != Registry().end()) {
+      const_cast<Slot*>(s)->def.store(&it->second, std::memory_order_release);
+      def = &it->second;
+    }
+  }
+  if (!def) {
     // A COM method ("Iface::Method"): which object the call was made on.
     std::string self;
     if (!x64 && s->name.find("::") != std::string::npos) {
@@ -179,11 +257,11 @@ void CallThunk(Ctx& c, gaddr thunk) {
     FatalF("unimplemented import %s!%s called (return address %08llX)%s",
            s->dll.c_str(), s->name.c_str(), ret, self.c_str());
   }
-  if (x64 && !s->def->x64)
+  if (x64 && !def->x64)
     FatalF("import %s!%s called from x64 code: its handler is not audited for "
            "x64 guests (HLE64) (return address %08llX)",
            s->dll.c_str(), s->name.c_str(), ret);
-  const Def& d = *s->def;
+  const Def& d = *def;
   // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
   static const char* filter = Env("TRACE_FILTER");
   const bool trace = g_trace && (!filter || (s->dll + "!" + s->name).find(filter) !=

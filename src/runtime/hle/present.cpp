@@ -12,7 +12,6 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
-#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

@@ -1,5 +1,6 @@
 #include "runtime/watchdog.h"
 
+#if !defined(_WIN32)
 #include <cxxabi.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -7,6 +8,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -41,7 +44,7 @@ double StallSeconds() {
 }
 
 struct HostThread {
-  pthread_t th;
+  platform::ThreadRef th;
   std::string name;
   unsigned tid;
 };
@@ -51,13 +54,15 @@ std::vector<HostThread> g_threads;
 std::atomic<int64_t> g_beat{0};  // steady-clock ms of the last heartbeat
 std::atomic<int64_t> g_frame{0};  // ... and of the last presented frame
 std::atomic<bool> g_active{true};  // the game presents only while active
+#if !defined(_WIN32)
 std::atomic<int> g_dump_fd{-1};
 std::atomic<bool> g_dump_done{false};
 // <ID>_HITCH_STACKS: one sample of a thread's stack (OnDumpSignal).
 std::atomic<int> g_sample_state{0};  // 1 asked, 2 taken
 void* g_sample_frames[96];
 int g_sample_n = 0;
-std::atomic<pthread_t> g_present_th{};  // the thread that presents frames
+#endif
+std::atomic<platform::ThreadRef> g_present_th{};  // the presenting thread
 
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -65,6 +70,7 @@ int64_t NowMs() {
       .count();
 }
 
+#if !defined(_WIN32)
 void WriteAll(int fd, const char* s) {
   size_t n = std::strlen(s);
   while (n) {
@@ -96,9 +102,26 @@ void OnDumpSignal(int) {
   }
   g_dump_done.store(true);
 }
+#endif
 
 void Dump(const char* what, double stalled) {
   std::string path = ReportPath("hang");
+#if defined(_WIN32)
+  // Windows has no safe cross-thread signal for a backtrace; the
+  // watchdog still records the stall and the registered guest threads.
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return;
+  out << Game().id << " hang dump: " << what << " for " << stalled << " s\n";
+  std::vector<HostThread> threads;
+  {
+    std::lock_guard<std::mutex> l(g_mu);
+    threads = g_threads;
+  }
+  for (const HostThread& t : threads)
+    out << "\n=== thread " << t.name << " (guest tid " << std::hex << t.tid
+        << std::dec << ") ===\n(no Windows host stack dump yet)\n";
+  out.close();
+#else
   int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) return;
   char buf[256];
@@ -116,7 +139,7 @@ void Dump(const char* what, double stalled) {
     WriteAll(fd, buf);
     g_dump_fd.store(fd);
     g_dump_done.store(false);
-    if (pthread_kill(t.th, SIGUSR2) != 0) {
+    if (!platform::InterruptThread(t.th)) {
       WriteAll(fd, "(thread gone)\n");
       continue;
     }
@@ -126,17 +149,21 @@ void Dump(const char* what, double stalled) {
   }
   g_dump_fd.store(-1);
   close(fd);
+#endif
   std::fprintf(stderr,
-               "warning: watchdog: %s for %.1f s; stacks of all guest threads "
-               "written to %s\n",
+               "warning: watchdog: %s for %.1f s; thread report written to %s\n",
                what, stalled, path.c_str());
 }
 
 // A thread's stack now, as the lifted functions and imports on it (the
 // innermost first), "" if it did not answer.
-std::string SampleStack(pthread_t th) {
+std::string SampleStack(platform::ThreadRef th) {
+#if defined(_WIN32)
+  (void)th;
+  return "";  // no safe cross-thread stack walk on Windows yet
+#else
   g_sample_state.store(1);
-  if (pthread_kill(th, SIGUSR2) != 0) {
+  if (!platform::InterruptThread(th)) {
     g_sample_state.store(0);
     return "";
   }
@@ -166,6 +193,7 @@ std::string SampleStack(pthread_t th) {
   }
   g_sample_state.store(0);
   return out;
+#endif
 }
 
 // <ID>_HITCH_STACKS=ms: while a frame takes longer than that, the main
@@ -195,15 +223,15 @@ void HitchMain(double limit_ms) {
     }
     if (now - frame < limit_ms || now - last_sample < 20) continue;
     last_sample = now;
-    pthread_t main_th{};
+    platform::ThreadRef main_th{};
     {
       std::lock_guard<std::mutex> l(g_mu);
       if (g_threads.empty()) continue;
       main_th = g_threads[0].th;
     }
     if (std::string m = SampleStack(main_th); !m.empty()) samples["main: " + m]++;
-    const pthread_t pt = g_present_th.load();
-    if (pt && !pthread_equal(pt, main_th))
+    const platform::ThreadRef pt = g_present_th.load();
+    if (pt && pt != main_th)
       if (std::string r = SampleStack(pt); !r.empty()) samples["present: " + r]++;
   }
 }
@@ -241,6 +269,7 @@ void WatchdogMain() {
 }  // namespace
 
 void StartWatchdog() {
+#if !defined(_WIN32)
   // backtrace() loads libgcc on first use, which must not happen inside
   // the signal handler.
   void* f[2];
@@ -250,6 +279,7 @@ void StartWatchdog() {
   sa.sa_flags = SA_RESTART;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGUSR2, &sa, nullptr);
+#endif
   std::thread(WatchdogMain).detach();
   if (const char* e = Env("HITCH_STACKS"); e && std::atof(e) > 0)
     std::thread(HitchMain, std::atof(e)).detach();
@@ -257,13 +287,13 @@ void StartWatchdog() {
 
 void RegisterGuestHostThread(const char* name, unsigned tid) {
   std::lock_guard<std::mutex> l(g_mu);
-  g_threads.push_back({pthread_self(), name, tid});
+  g_threads.push_back({platform::CurrentThreadRef(), name, tid});
 }
 
 void WatchdogHeartbeat() { g_beat.store(NowMs()); }
 void WatchdogFrame() {
   g_frame.store(NowMs());
-  g_present_th.store(pthread_self());
+  g_present_th.store(platform::CurrentThreadRef());
 }
 void WatchdogAppActive(bool active) {
   g_active.store(active);

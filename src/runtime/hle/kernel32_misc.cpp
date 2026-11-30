@@ -10,6 +10,7 @@
 #include "runtime/hle/kernel32_state.h"
 #include "runtime/hle/win32.h"
 #include "runtime/log.h"
+#include "runtime/platform.h"
 
 namespace recomp::hle {
 namespace {
@@ -176,9 +177,7 @@ HLE("kernel32.dll", CompareFileTime, 2) {
 
 HLE64("kernel32.dll", FileTimeToLocalFileTime, 2) {
   time_t now = time(nullptr);
-  std::tm lt{};
-  localtime_r(&now, &lt);
-  int64_t off = int64_t(lt.tm_gmtoff) * 10000000;
+  const int64_t off = int64_t(platform::LocalUtcOffsetSeconds(now)) * 10000000;
   Wr64(Arg(c, 1), uint64_t(int64_t(Rd64(Arg(c, 0))) + off));
   return 1;
 }
@@ -189,7 +188,7 @@ HLE64("kernel32.dll", FileTimeToDosDateTime, 3) {
   uint64_t ft = Rd64(Arg(c, 0));
   time_t secs = time_t(int64_t(ft - kFileTimeUnixEpoch) / 10000000);
   std::tm t{};
-  if (ft < kFileTimeUnixEpoch || !gmtime_r(&secs, &t) || t.tm_year < 80 || t.tm_year > 207) {
+  if (ft < kFileTimeUnixEpoch || !platform::GmTime(secs, &t) || t.tm_year < 80 || t.tm_year > 207) {
     SetLastError(kErrorInvalidParameter);
     return 0;
   }
@@ -203,7 +202,7 @@ HLE("kernel32.dll", FileTimeToSystemTime, 2) {
   if (ft < kFileTimeUnixEpoch) return 0;
   time_t secs = time_t((ft - kFileTimeUnixEpoch) / 10000000);
   std::tm t{};
-  gmtime_r(&secs, &t);
+  platform::GmTime(secs, &t);
   WriteSystemTime(Arg(c, 1), t, int((ft / 10000) % 1000));
   return 1;
 }
@@ -211,7 +210,7 @@ HLE("kernel32.dll", FileTimeToSystemTime, 2) {
 HLE("kernel32.dll", SystemTimeToFileTime, 2) {
   uint32_t st = Arg(c, 0);
   std::tm t = ReadSystemTime(st);
-  time_t secs = timegm(&t);
+  time_t secs = platform::TimeGm(&t);
   Wr64(Arg(c, 1),
        uint64_t(secs) * 10000000 + uint64_t(Rd16(st + 14)) * 10000 + kFileTimeUnixEpoch);
   return 1;
@@ -222,7 +221,7 @@ std::tm TmFromSystemTime(uint32_t st) {
   if (st) return ReadSystemTime(st);
   std::tm t{};
   time_t now = time(nullptr);
-  localtime_r(&now, &t);
+  platform::LocalTime(now, &t);
   return t;
 }
 

@@ -43,7 +43,10 @@ void Rate(double fps) {
   for (int i = 0; i < n; i++) {
     p.Wait(fps);
     start[i] = recomp::platform::MonotonicNs();
-    std::this_thread::sleep_for(std::chrono::nanoseconds(int64_t(period * 0.1 * (i % 6))));
+    // The work sleep goes through the same precise clock as the pacer:
+    // std::this_thread::sleep_for is millisecond-granular on Windows.
+    const uint64_t work = uint64_t(period * 0.1 * (i % 6));
+    if (work) recomp::platform::SleepUntilNs(start[i] + work);
   }
   const double cpu = double(CpuNs() - cpu0);
   const double wall = double(start[n - 1] - start[0]);
@@ -70,7 +73,8 @@ void Late() {
   recomp::FramePacer p;
   const double fps = 200, period = 1e9 / fps;
   for (int i = 0; i < 5; i++) p.Wait(fps);
-  std::this_thread::sleep_for(std::chrono::nanoseconds(int64_t(period * 3)));
+  recomp::platform::SleepUntilNs(recomp::platform::MonotonicNs() +
+                                 uint64_t(period * 3));
   const uint64_t t0 = recomp::platform::MonotonicNs();
   p.Wait(fps);
   const uint64_t t1 = recomp::platform::MonotonicNs();

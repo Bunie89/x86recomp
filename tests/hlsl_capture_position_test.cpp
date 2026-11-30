@@ -123,6 +123,17 @@ bool Strip(std::string v, std::string* out) {
 
 }  // namespace
 
+// Runs a command through the platform shell. cmd.exe strips the outer
+// quotes of a command line that starts with a quoted program name when
+// more quotes follow; a second pair keeps the command intact.
+int RunShell(const std::string& cmd) {
+#ifdef _WIN32
+  return std::system(("\"" + cmd + "\"").c_str());
+#else
+  return std::system(cmd.c_str());
+#endif
+}
+
 int main(int argc, char** argv) {
   if (argc != 4) {
     std::fprintf(stderr, "usage: hlsl_capture_position_test <glslangValidator> <prelude.glsl> <out dir>\n");
@@ -162,7 +173,7 @@ int main(int argc, char** argv) {
                         << prelude.str() << v;
     const std::string cmd =
         std::string("\"") + argv[1] + "\" -V --quiet -o \"" + path + ".spv\" \"" + path + "\" > \"" + path + ".log\" 2>&1";
-    check(std::system(cmd.c_str()) == 0, std::string(c.name) + ": glslang takes it (" + path + ")");
+    check(RunShell(cmd) == 0, std::string(c.name) + ": glslang takes it (" + path + ")");
   }
 
   // No variant: a pixel shader; two mains; no position; a position line

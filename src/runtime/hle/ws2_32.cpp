@@ -3,6 +3,19 @@
 // values differ, and BSD's have a length byte). Imported by ordinal or by
 // name, so each function is registered under both.
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <cstdint>
+#include <mutex>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -11,6 +24,7 @@
 #include <unistd.h>
 
 #include <sys/select.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -32,16 +46,38 @@ constexpr uint32_t kWsaEInval = 10022, kWsaEWouldBlock = 10035, kWsaEMsgSize = 1
                    kWsaEConnReset = 10054, kWsaENotSock = 10038, kWsaEAcces = 10013,
                    kWsaEConnRefused = 10061, kWsaEHostUnreach = 10065;
 
+#if defined(_WIN32)
+using SocketFdType = SOCKET;
+constexpr SocketFdType kInvalidSocketValue = INVALID_SOCKET;
+
+void EnsureWinsock() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    WSADATA d{};
+    WSAStartup(MAKEWORD(2, 2), &d);
+  });
+}
+uint32_t LastSocketError() { return uint32_t(WSAGetLastError()); }
+#else
+using SocketFdType = int;
+constexpr SocketFdType kInvalidSocketValue = -1;
+#endif
+
 struct SocketObject : KObject {
   SocketObject() : KObject(Type::Socket) {}
   ~SocketObject() override {
+#if defined(_WIN32)
+    if (fd != INVALID_SOCKET) closesocket(fd);
+#else
     if (fd >= 0) close(fd);
+#endif
   }
-  int fd = -1;
+  SocketFdType fd = kInvalidSocketValue;
 };
 
 thread_local uint32_t t_wsa_error = 0;
 
+#if !defined(_WIN32)
 uint32_t WsaError(int e) {
   switch (e) {
     case EAGAIN: return kWsaEWouldBlock;
@@ -59,6 +95,7 @@ uint32_t WsaError(int e) {
     default: return kWsaENetDown;
   }
 }
+#endif
 
 constexpr uint32_t kSocketError = 0xFFFFFFFF;  // SOCKET_ERROR (int -1)
 
@@ -73,13 +110,27 @@ uint64_t Fail(uint32_t wsa) {
   t_wsa_error = wsa;
   return kSocketError;
 }
+#if defined(_WIN32)
+uint64_t FailErrno() { return Fail(LastSocketError()); }
+#else
 uint64_t FailErrno() { return Fail(WsaError(errno)); }
+#endif
+
+uint32_t LastSocketErrorOr(uint32_t fallback) {
+#if defined(_WIN32)
+  const uint32_t e = LastSocketError();
+  return e ? e : fallback;
+#else
+  (void)fallback;
+  return WsaError(errno);
+#endif
+}
 
 uint64_t InvalidSocket() { return g_proc->x64 ? ~0ull : 0xFFFFFFFFu; }
 
-int SocketFd(uint64_t s) {
+SocketFdType SocketFd(uint64_t s) {
   auto o = std::dynamic_pointer_cast<SocketObject>(GetHandle(uint32_t(s)));
-  return o ? o->fd : -1;
+  return o ? o->fd : kInvalidSocketValue;
 }
 
 int HostFamily(uint16_t af) {
@@ -150,6 +201,9 @@ void ToGuest(const sockaddr_storage& in, gaddr sa, gaddr len_va) {
 // Winsock answers; games check it), wHighVersion 2.2. Win64 moves
 // iMaxSockets, iMaxUdpDg and lpVendorInfo before the strings.
 RECOMP_WS2(115, WSAStartup, 2) {
+#if defined(_WIN32)
+  EnsureWinsock();
+#endif
   gaddr d = Arg(c, 1);
   const bool x64 = g_proc->x64;
   const uint16_t req = uint16_t(Arg(c, 0));
@@ -174,6 +228,14 @@ RECOMP_WS2(23, socket, 3) {
     t_wsa_error = kWsaEAfNoSupport;
     return InvalidSocket();
   }
+#if defined(_WIN32)
+  EnsureWinsock();
+  SocketFdType fd = ::socket(af, int(Arg(c, 1)), int(Arg(c, 2)));
+  if (fd == INVALID_SOCKET) {
+    t_wsa_error = LastSocketError();
+    return InvalidSocket();
+  }
+#else
   int fd = ::socket(af, int(Arg(c, 1)), int(Arg(c, 2)));
   if (fd < 0) {
     t_wsa_error = WsaError(errno);
@@ -184,20 +246,21 @@ RECOMP_WS2(23, socket, 3) {
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+#endif
   auto o = std::make_shared<SocketObject>();
   o->fd = fd;
   return NewHandle(o);
 }
 
 RECOMP_WS2(3, closesocket, 1) {
-  if (SocketFd(Arg(c, 0)) < 0) return Fail(kWsaENotSock);
+  if (SocketFd(Arg(c, 0)) == kInvalidSocketValue) return Fail(kWsaENotSock);
   CloseHandleValue(uint32_t(Arg(c, 0)));
   return 0;
 }
 
 RECOMP_WS2(2, bind, 3) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   sockaddr_storage sa;
   socklen_t len;
   if (!ToHost(Arg(c, 1), uint32_t(Arg(c, 2)), &sa, &len)) return Fail(kWsaEAfNoSupport);
@@ -206,10 +269,22 @@ RECOMP_WS2(2, bind, 3) {
 
 // ioctlsocket: FIONBIO (non-blocking on/off) and FIONREAD.
 RECOMP_WS2(10, ioctlsocket, 3) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   uint32_t cmd = uint32_t(Arg(c, 1));
   gaddr argp = Arg(c, 2);
+#if defined(_WIN32)
+  if (cmd == 0x8004667E) {  // FIONBIO
+    u_long mode = Rd32(argp) ? 1 : 0;
+    return ::ioctlsocket(fd, FIONBIO, &mode) == 0 ? 0 : FailErrno();
+  }
+  if (cmd == 0x4004667F) {  // FIONREAD
+    u_long n = 0;
+    if (::ioctlsocket(fd, FIONREAD, &n) != 0) return FailErrno();
+    Wr32(argp, uint32_t(n));
+    return 0;
+  }
+#else
   if (cmd == 0x8004667E) {  // FIONBIO
     int fl = fcntl(fd, F_GETFL);
     fl = Rd32(argp) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK;
@@ -221,30 +296,33 @@ RECOMP_WS2(10, ioctlsocket, 3) {
     Wr32(argp, uint32_t(n));
     return 0;
   }
+#endif
   WarnF("ioctlsocket(%08X): not supported\n", cmd);
   return Fail(kWsaEInval);
 }
 
 RECOMP_WS2(20, sendto, 6) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   sockaddr_storage sa;
   socklen_t len = 0;
   gaddr to = Arg(c, 4);
   if (to && !ToHost(to, uint32_t(Arg(c, 5)), &sa, &len)) return Fail(kWsaEAfNoSupport);
-  ssize_t n = ::sendto(fd, GPtr(Arg(c, 1)), size_t(uint32_t(Arg(c, 2))),
-                       int(Arg(c, 3)) | kNoSignal,
-                       to ? reinterpret_cast<sockaddr*>(&sa) : nullptr, len);
+  auto n = ::sendto(fd, reinterpret_cast<const char*>(GPtr(Arg(c, 1))),
+                    int(uint32_t(Arg(c, 2))),
+                    int(Arg(c, 3)) | kNoSignal,
+                    to ? reinterpret_cast<sockaddr*>(&sa) : nullptr, len);
   return n < 0 ? FailErrno() : uint64_t(uint32_t(n));
 }
 
 RECOMP_WS2(17, recvfrom, 6) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   sockaddr_storage sa{};
   socklen_t len = sizeof sa;
-  ssize_t n = ::recvfrom(fd, GPtr(Arg(c, 1)), size_t(uint32_t(Arg(c, 2))), int(Arg(c, 3)),
-                         reinterpret_cast<sockaddr*>(&sa), &len);
+  auto n = ::recvfrom(fd, reinterpret_cast<char*>(GPtr(Arg(c, 1))),
+                      int(uint32_t(Arg(c, 2))), int(Arg(c, 3)),
+                      reinterpret_cast<sockaddr*>(&sa), &len);
   if (n < 0) return FailErrno();
   ToGuest(sa, Arg(c, 4), Arg(c, 5));
   return uint32_t(n);
@@ -273,7 +351,7 @@ HLE64("ws2_32.dll", inet_ntop, 4) {
   }
   char buf[64];
   if (!::inet_ntop(af, GPtr(Arg(c, 1)), buf, sizeof buf)) {
-    t_wsa_error = WsaError(errno);
+    t_wsa_error = LastSocketErrorOr(kWsaENetDown);
     return 0;
   }
   uint64_t cap = Arg(c, 3);
@@ -296,18 +374,23 @@ HLE64("ws2_32.dll", inet_ntop, 4) {
   static uint64_t ws_##name([[maybe_unused]] ::recomp::Ctx& c)
 
 RECOMP_WS2_32(4, connect, 3) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   sockaddr_storage sa;
   socklen_t len;
   if (!ToHost(Arg(c, 1), uint32_t(Arg(c, 2)), &sa, &len)) return Fail(kWsaEAfNoSupport);
   if (::connect(fd, reinterpret_cast<sockaddr*>(&sa), len) == 0) return 0;
+#if defined(_WIN32)
+  const uint32_t error = LastSocketError();
+  return Fail(error == WSAEWOULDBLOCK ? kWsaEWouldBlock : error);
+#else
   return Fail(errno == EINPROGRESS ? kWsaEWouldBlock : WsaError(errno));
+#endif
 }
 
 RECOMP_WS2_32(6, getsockname, 3) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   sockaddr_storage sa{};
   socklen_t len = sizeof sa;
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &len) != 0) return FailErrno();
@@ -316,25 +399,27 @@ RECOMP_WS2_32(6, getsockname, 3) {
 }
 
 RECOMP_WS2_32(13, listen, 2) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   return ::listen(fd, int(Arg(c, 1))) == 0 ? 0 : FailErrno();
 }
 
 RECOMP_WS2_32(1, accept, 3) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) {
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) {
     t_wsa_error = kWsaENotSock;
     return InvalidSocket();
   }
   sockaddr_storage sa{};
   socklen_t len = sizeof sa;
-  int nfd = ::accept(fd, reinterpret_cast<sockaddr*>(&sa), &len);
-  if (nfd < 0) {
-    t_wsa_error = WsaError(errno);
+  auto nfd = ::accept(fd, reinterpret_cast<sockaddr*>(&sa), &len);
+  if (nfd == kInvalidSocketValue) {
+    t_wsa_error = LastSocketErrorOr(kWsaENetDown);
     return InvalidSocket();
   }
+#if !defined(_WIN32)
   fcntl(nfd, F_SETFD, FD_CLOEXEC);
+#endif
   ToGuest(sa, Arg(c, 1), Arg(c, 2));
   auto o = std::make_shared<SocketObject>();
   o->fd = nfd;
@@ -342,23 +427,25 @@ RECOMP_WS2_32(1, accept, 3) {
 }
 
 RECOMP_WS2_32(19, send, 4) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
-  ssize_t n = ::send(fd, GPtr(Arg(c, 1)), size_t(uint32_t(Arg(c, 2))), int(Arg(c, 3)) | kNoSignal);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
+  auto n = ::send(fd, reinterpret_cast<const char*>(GPtr(Arg(c, 1))),
+                  int(uint32_t(Arg(c, 2))), int(Arg(c, 3)) | kNoSignal);
   return n < 0 ? FailErrno() : uint64_t(uint32_t(n));
 }
 
 RECOMP_WS2_32(16, recv, 4) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
-  ssize_t n = ::recv(fd, GPtr(Arg(c, 1)), size_t(uint32_t(Arg(c, 2))), int(Arg(c, 3)));
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
+  auto n = ::recv(fd, reinterpret_cast<char*>(GPtr(Arg(c, 1))),
+                  int(uint32_t(Arg(c, 2))), int(Arg(c, 3)));
   return n < 0 ? FailErrno() : uint64_t(uint32_t(n));
 }
 
 // shutdown: SD_RECEIVE/SD_SEND/SD_BOTH are SHUT_RD/WR/RDWR's values.
 RECOMP_WS2_32(22, shutdown, 2) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   return ::shutdown(fd, int(Arg(c, 1))) == 0 ? 0 : FailErrno();
 }
 
@@ -379,23 +466,29 @@ int HostSockOpt(uint32_t level, uint32_t name, int* host_level) {
 }
 
 RECOMP_WS2_32(21, setsockopt, 5) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   int level;
   const int name = HostSockOpt(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), &level);
   if (name < 0) return 0;
   int v = Arg(c, 3) && Arg(c, 4) >= 4 ? int(Rd32(Arg(c, 3))) : 0;
-  return ::setsockopt(fd, level, name, &v, sizeof v) == 0 ? 0 : FailErrno();
+  return ::setsockopt(fd, level, name, reinterpret_cast<const char*>(&v),
+                      sizeof v) == 0 ? 0 : FailErrno();
 }
 
 RECOMP_WS2_32(7, getsockopt, 5) {
-  int fd = SocketFd(Arg(c, 0));
-  if (fd < 0) return Fail(kWsaENotSock);
+  SocketFdType fd = SocketFd(Arg(c, 0));
+  if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
   int level;
   const int name = HostSockOpt(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), &level);
   int v = 0;
+#if defined(_WIN32)
+  int len = sizeof v;
+#else
   socklen_t len = sizeof v;
-  if (name >= 0 && ::getsockopt(fd, level, name, &v, &len) != 0) return FailErrno();
+#endif
+  if (name >= 0 && ::getsockopt(fd, level, name, reinterpret_cast<char*>(&v), &len) != 0)
+    return FailErrno();
   if (Arg(c, 3)) Wr32(Arg(c, 3), uint32_t(v));
   if (Arg(c, 4)) Wr32(Arg(c, 4), 4);
   return 0;
@@ -406,16 +499,14 @@ RECOMP_WS2_32(7, getsockopt, 5) {
 RECOMP_WS2_32(18, select, 5) {
   const gaddr sets[3] = {gaddr(Arg(c, 1)), gaddr(Arg(c, 2)), gaddr(Arg(c, 3))};
   fd_set host[3];
-  int maxfd = -1;
   for (int k = 0; k < 3; k++) {
     FD_ZERO(&host[k]);
     if (!sets[k]) continue;
     const uint32_t n = std::min<uint32_t>(Rd32(sets[k]), 64);
     for (uint32_t i = 0; i < n; i++) {
-      int fd = SocketFd(Rd32(sets[k] + 4 + 4 * i));
-      if (fd < 0) return Fail(kWsaENotSock);
+      SocketFdType fd = SocketFd(Rd32(sets[k] + 4 + 4 * i));
+      if (fd == kInvalidSocketValue) return Fail(kWsaENotSock);
       FD_SET(fd, &host[k]);
-      maxfd = std::max(maxfd, fd);
     }
   }
   timeval tv{}, *ptv = nullptr;
@@ -424,7 +515,20 @@ RECOMP_WS2_32(18, select, 5) {
     tv.tv_usec = int32_t(Rd32(t + 4));
     ptv = &tv;
   }
+#if defined(_WIN32)
+  int r = ::select(0, &host[0], &host[1], &host[2], ptv);
+#else
+  int maxfd = -1;
+  for (int k = 0; k < 3; k++) {
+    if (!sets[k]) continue;
+    const uint32_t n = std::min<uint32_t>(Rd32(sets[k]), 64);
+    for (uint32_t i = 0; i < n; i++) {
+      const int fd = SocketFd(Rd32(sets[k] + 4 + 4 * i));
+      if (fd > maxfd) maxfd = fd;
+    }
+  }
   int r = ::select(maxfd + 1, &host[0], &host[1], &host[2], ptv);
+#endif
   if (r < 0) return FailErrno();
   for (int k = 0; k < 3; k++) {
     if (!sets[k]) continue;
@@ -449,8 +553,9 @@ RECOMP_WS2_32(151, __WSAFDIsSet, 2) {
 }
 
 RECOMP_WS2_32(11, inet_addr, 1) {
-  in_addr a;
-  return ::inet_aton(GStr(Arg(c, 0)).c_str(), &a) ? a.s_addr : 0xFFFFFFFFu;  // INADDR_NONE
+  in_addr a{};
+  return ::inet_pton(AF_INET, GStr(Arg(c, 0)).c_str(), &a) == 1 ? a.s_addr
+                                                                : 0xFFFFFFFFu;  // INADDR_NONE
 }
 
 // inet_ntoa: a per-thread buffer, as Winsock's.

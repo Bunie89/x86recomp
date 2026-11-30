@@ -149,7 +149,9 @@ int main(int argc, char** argv) {
   recomp::g_guest_base = mem.base();
   mem.Commit(kBuf, kBufSize, recomp::Prot::RW);
   mem.Commit(kStack, kStackSize, recomp::Prot::RW);
+#if !defined(_WIN32)
   signal(SIGALRM, OnAlarm);
+#endif
   std::mt19937_64 g(4242);
   long runs = 0;
   for (int pi = 0; pi < kFlagsProgramCount; pi++) {
@@ -188,9 +190,13 @@ int main(int argc, char** argv) {
         Load(s, c);
         recomp::g_fns = p.opt;
         g_running = m.name;
+#if !defined(_WIN32)
         alarm(10);
+#endif
         p.opt[fi].fn(c);
+#if !defined(_WIN32)
         alarm(0);
+#endif
         const State got = Save(c);
         runs++;
         std::string why;

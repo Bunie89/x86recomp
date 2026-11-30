@@ -1,8 +1,57 @@
 #include "runtime/hle/bink_source.h"
 
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/stat.h>
+
+#include <cstdint>
+#include <cstdlib>
+
+#define lseek _lseeki64
+#define fstat _fstat64
+#define read _read
+#define PROT_READ 0
+#define MAP_PRIVATE 0
+#define MAP_FAILED nullptr
+constexpr long _SC_PAGESIZE = 0;
+inline long sysconf(long) { return 4096; }
+
+// POSIX positional reads and mapping on the CRT descriptors. The mapping
+// is a read into malloc'd memory (the movie is consumed whole anyway);
+// munmap frees it.
+inline recomp::hle::BinkSsize BinkPread(int fd, void* buf, size_t n, recomp::hle::BinkOffset at) {
+  const int64_t cur = _lseeki64(fd, 0, SEEK_CUR);
+  if (_lseeki64(fd, at, SEEK_SET) < 0) return -1;
+  const int r = _read(fd, buf, static_cast<unsigned>(n));
+  if (cur >= 0) _lseeki64(fd, cur, SEEK_SET);
+  return r;
+}
+inline void* BinkMmap(void*, size_t n, int, int, int fd, recomp::hle::BinkOffset at) {
+  auto* p = static_cast<uint8_t*>(std::malloc(n));
+  if (!p) return MAP_FAILED;
+  size_t got = 0;
+  while (got < n) {
+    const recomp::hle::BinkSsize r = BinkPread(fd, p + got, n - got,
+                                               at + recomp::hle::BinkOffset(got));
+    if (r < 0) {
+      std::free(p);
+      return MAP_FAILED;
+    }
+    if (r == 0) break;  // the file ends early: the rest reads as zero
+    got += size_t(r);
+  }
+  if (got < n) std::memset(p + got, 0, n - got);
+  return p;
+}
+inline int BinkMunmap(void* p, size_t) {
+  std::free(p);
+  return 0;
+}
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -58,10 +107,10 @@ bool FromName(const std::string& name, BinkBytes* bytes) {
 
 // All of [at, at + n) of the file into p, in as many reads as it takes.
 // Null, or why not: a read failed, or the file ended before `n` bytes.
-const char* ReadAt(int fd, uint8_t* p, size_t n, off_t at) {
+const char* ReadAt(int fd, uint8_t* p, size_t n, BinkOffset at) {
   size_t got = 0;
   while (got < n) {
-    const ssize_t r = g_bink_file.pread(fd, p + got, n - got, at + off_t(got));
+    const BinkSsize r = g_bink_file.pread(fd, p + got, n - got, at + BinkOffset(got));
     if (r < 0 && errno == EINTR) continue;
     if (r < 0) return std::strerror(errno);
     if (r == 0) return "the file ends there";
@@ -78,8 +127,12 @@ const char* ReadAt(int fd, uint8_t* p, size_t n, off_t at) {
 bool FromHandle(uint32_t handle, BinkBytes* bytes) {
   const std::shared_ptr<KObject> file = GetHandle(handle);
   const int fd = file && file->type == KObject::Type::File ? FileFd(file.get()) : -1;
-  const off_t at = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : -1;
+  const BinkOffset at = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : -1;
+#if defined(_WIN32)
+  struct _stat64 st;
+#else
   struct stat st;
+#endif
   if (at < 0 || fstat(fd, &st) != 0) {
     WarnF("binkw32: BinkOpen: %08X is not an open file handle\n", handle);
     return false;
@@ -105,9 +158,9 @@ bool FromHandle(uint32_t handle, BinkBytes* bytes) {
   // is not covered: reading a page it no longer has is a fault.)
   const size_t size = size_t(std::min(FileSize(head), left));
   // A mapping starts at a page of the file; the movie starts `delta` in.
-  const size_t delta = size_t(at % off_t(sysconf(_SC_PAGESIZE)));
+  const size_t delta = size_t(at % BinkOffset(sysconf(_SC_PAGESIZE)));
   void* map = g_bink_file.mmap(nullptr, delta + size, PROT_READ, MAP_PRIVATE, fd,
-                               at - off_t(delta));
+                               at - BinkOffset(delta));
   if (map == MAP_FAILED) {
     WarnF("binkw32: BinkOpen: cannot map %zu bytes at offset %lld of file handle %08X: %s\n",
           size, static_cast<long long>(at), handle, std::strerror(errno));
@@ -119,7 +172,11 @@ bool FromHandle(uint32_t handle, BinkBytes* bytes) {
 
 }  // namespace
 
+#if defined(_WIN32)
+BinkFileCalls g_bink_file = {BinkPread, BinkMmap, BinkMunmap};
+#else
 BinkFileCalls g_bink_file = {pread, mmap, munmap};
+#endif
 
 void BinkBytes::Clear() {
   if (map_) g_bink_file.munmap(map_, map_size_);

@@ -6,7 +6,8 @@
 #include <future>
 #include <string>
 #include <vector>
-#include <unistd.h>
+
+#include "test_platform.h"
 
 #include "runtime/runtime.h"
 #include "runtime/hle/hle.h"
@@ -16,11 +17,10 @@ using namespace recomp;
 
 int main() {
   namespace fs = std::filesystem;
-  char temporary[] = "/tmp/recomp-file-paths-XXXXXX";
-  if (!mkdtemp(temporary)) return 2;
-  const fs::path root(temporary), install = root / "game";
+  const fs::path root = fs::temp_directory_path() / TestUniqueName("recomp-file-paths");
+  const fs::path install = root / "game";
   fs::create_directories(install / "pc/data");
-  setenv("XDG_DATA_HOME", temporary, 1);
+  TestSetDataDir(TestPath(root));
   g_proc = new Process;
   g_proc->game.id = "file_paths_test";
   g_proc->game.guest_dir = "C:\\Games\\Test";
@@ -46,14 +46,14 @@ int main() {
     int failures = 0;
     auto check = [&](const char* path, const fs::path& expected) {
       const std::string actual = HostPath(path);
-      if (actual != expected.string()) {
+      if (fs::path(actual).lexically_normal() != expected.lexically_normal()) {
         std::fprintf(stderr, "FAIL: %s resolved to %s, expected %s\n",
-                     path, actual.c_str(), expected.c_str());
+                     path, actual.c_str(), TestPath(expected).c_str());
         ++failures;
       }
     };
     const fs::path recording = install / "pc/data/Benchmark.cli";
-    if (FILE* f = std::fopen(recording.c_str(), "wb")) {
+    if (FILE* f = std::fopen(TestPath(recording).c_str(), "wb")) {
       std::fputs("replay fixture", f);
       std::fclose(f);
     } else { done.set_value(2); return; }

@@ -53,7 +53,7 @@ gaddr GuestStrings(const std::vector<std::string>& v) {
 // The CRT's process-wide variables, in guest memory (their addresses are
 // what __p___argc and friends return).
 struct Globals {
-  gaddr argc, argv, environ, fmode, commode, app_type;
+  gaddr argc, argv, env_block, fmode, commode, app_type;
 };
 Globals& G() {
   static Globals g = [] {
@@ -61,7 +61,7 @@ Globals& G() {
     gaddr b = HeapAllocProcess(0x40, true);
     r.argc = b;            // int
     r.argv = b + 0x08;     // char**
-    r.environ = b + 0x10;  // char**
+    r.env_block = b + 0x10;  // char**
     r.fmode = b + 0x18;    // int
     r.commode = b + 0x1C;  // int
     r.app_type = b + 0x20;  // int
@@ -175,11 +175,11 @@ HLE64("ucrtbase.dll", __p___argc, kCdecl) { return G().argc; }
 HLE64("ucrtbase.dll", __p___argv, kCdecl) { return G().argv; }
 
 HLE64("ucrtbase.dll", _initialize_narrow_environment, kCdecl) {
-  Wr64(G().environ, GuestStrings(EnvironmentVars()));
+  Wr64(G().env_block, GuestStrings(EnvironmentVars()));
   return 0;
 }
 HLE64("ucrtbase.dll", _get_initial_narrow_environment, kCdecl) {
-  return Rd64(G().environ);
+  return Rd64(G().env_block);
 }
 
 // The command line after the program name (WinMain's lpCmdLine).
@@ -613,10 +613,10 @@ HLE64("ucrtbase.dll", qsort, kCdecl) {
 
 HLE64("ucrtbase.dll", getenv, kCdecl) {
   std::string name = S(Arg(c, 0));
-  gaddr env = Rd64(G().environ);
+  gaddr env = Rd64(G().env_block);
   if (!env) {
-    Wr64(G().environ, GuestStrings(EnvironmentVars()));
-    env = Rd64(G().environ);
+    Wr64(G().env_block, GuestStrings(EnvironmentVars()));
+    env = Rd64(G().env_block);
   }
   for (gaddr e; (e = Rd64(env)); env += 8) {
     const char* v = S(e);

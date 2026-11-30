@@ -141,9 +141,9 @@ class Json {
 };
 
 bool WriteFile(const fs::path& p, const void* data, size_t n) {
-  FILE* f = std::fopen(p.c_str(), "wb");
+  FILE* f = std::fopen(p.string().c_str(), "wb");
   if (!f) {
-    std::fprintf(stderr, "error: cannot write %s\n", p.c_str());
+    std::fprintf(stderr, "error: cannot write %s\n", p.string().c_str());
     return false;
   }
   bool ok = std::fwrite(data, 1, n, f) == n;

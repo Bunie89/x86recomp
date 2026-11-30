@@ -1,41 +1,51 @@
 #pragma once
-// Host platform specifics (Linux, macOS) that the runtime cannot express
-// in plain POSIX: signal contexts, stack switching, stat's time fields,
-// precise sleeps.
+// Host platform specifics (Linux, macOS, Windows) that the runtime cannot
+// express portably: file timestamps, per-user data, precise sleeps, stack
+// switching, fault contexts, host backtraces and thread handles.
 // Everything here is behind one interface so the rest of the runtime has
-// no #ifdef __linux__ / __APPLE__.
+// no #ifdef __linux__ / __APPLE__ / _WIN32.
 
 #include <sys/stat.h>
 
 #include <cfenv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
+#include <string>
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#include <xmmintrin.h>
+#endif
 
 namespace recomp::platform {
 
 // ---- files
 inline timespec StatAccessTime(const struct stat& st) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  return timespec{st.st_atime, 0};
+#elif defined(__APPLE__)
   return st.st_atimespec;
 #else
   return st.st_atim;
 #endif
 }
 inline timespec StatModifyTime(const struct stat& st) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  return timespec{st.st_mtime, 0};
+#elif defined(__APPLE__)
   return st.st_mtimespec;
 #else
   return st.st_mtim;
 #endif
 }
 
-// Per-user data under $HOME (without XDG_DATA_HOME), with a trailing '/'.
-#if defined(__APPLE__)
-inline constexpr const char* kUserDataDir = "/Library/Application Support/";
-#else
-inline constexpr const char* kUserDataDir = "/.local/share/";
-#endif
+// The per-user data directory, with a trailing separator: $XDG_DATA_HOME,
+// $HOME/.local/share (Linux) or $HOME/Library/Application Support (macOS),
+// or %LOCALAPPDATA%/%APPDATA% (Windows).
+std::string UserDataDir();
+// This process's id, for report file names.
+unsigned long ProcessId();
 
 // ---- floating point
 // Why this thread's floating-point environment is not the default one the
@@ -44,6 +54,13 @@ inline constexpr const char* kUserDataDir = "/.local/share/";
 // register (MXCSR on x86-64, FPCR on arm64) and the behaviour itself.
 inline const char* HostFpProblem() {
   if (std::fegetround() != FE_TONEAREST) return "rounding mode is not to nearest";
+#if defined(_WIN32)
+  // The CRT's fenv_t does not expose the MXCSR on Windows; reading it is
+  // part of checking that the host FP environment is the default one.
+#if defined(_M_X64) || defined(__x86_64__)
+  if ((_mm_getcsr() & 0xFFC0u) != 0x1F80u) return "MXCSR is not the default";
+#endif
+#else
   std::fenv_t env;
   if (std::fegetenv(&env)) return "fegetenv failed";
 #if defined(__x86_64__)
@@ -54,6 +71,7 @@ inline const char* HostFpProblem() {
   // (8-12), and FEAT_AFP's NEP, AH and FIZ (0-2).
   if (env.__fpcr & 0x01C09F07u) return "FPCR is not the default";
 #endif
+#endif
   volatile double one = 1.0, tiny = 0x1p-1022, denormal = 0x1p-1060;
   if (one + 0x1p-53 != 1.0 || one + 0x1.8p-53 == 1.0 || -one - 0x1.8p-53 == -1.0)
     return "rounding is not to nearest even";
@@ -63,12 +81,23 @@ inline const char* HostFpProblem() {
 }
 
 // ---- time
+// Thread-safe broken-down time (POSIX *_r, Windows *_s); false if the
+// time is outside the host's representable range.
+bool GmTime(time_t t, struct tm* out);
+bool LocalTime(time_t t, struct tm* out);
+// struct tm (UTC) -> time_t (POSIX timegm, Windows _mkgmtime).
+time_t TimeGm(struct tm* t);
+// The local UTC offset in seconds at time t and the current zone name.
+long LocalUtcOffsetSeconds(time_t t);
+std::string LocalTimeZoneName();
+
 // The host's monotonic clock in nanoseconds (not a guest tick counter).
 uint64_t MonotonicNs();
 // Sleeps until MonotonicNs() reaches t, without spinning. On an idle
-// host it wakes within some tens of microseconds of t (Linux: absolute
-// clock_nanosleep with the thread's timer slack at 1 us; macOS:
-// mach_wait_until with the thread real-time while it waits).
+// host it wakes within some tens of microseconds of t (POSIX: absolute
+// clock_nanosleep with the thread's timer slack at 1 us; Windows: a
+// high-resolution waitable timer; macOS: mach_wait_until with the thread
+// real-time while it waits).
 void SleepUntilNs(uint64_t t);
 // The same absolute deadline, but without changing this thread's
 // scheduling class: for a thread that called SetThreadRealTime, whose own
@@ -111,12 +140,34 @@ void SetThreadName(const char* name);
 bool SetThreadRealTime(uint64_t period_ns, uint64_t computation_ns, uint64_t constraint_ns);
 
 // ---- stacks
-// Runs fn() on [stack, stack + size) on the calling thread and returns
-// when it does (the process main thread must stay the UI thread, but the
-// guest needs a bigger stack than the OS gives it).
-void RunOnStack(void* stack, size_t size, void (*fn)());
+// Runs fn() on a new stack of `size` bytes on the calling thread and
+// returns when it does (the process main thread must stay the UI thread,
+// but the guest needs a bigger stack than the OS gives it). On Windows
+// this uses a fiber; elsewhere an anonymous mapping switched to with
+// getcontext/makecontext.
+void RunOnStack(size_t size, void (*fn)());
 
-// ---- faults (SIGSEGV/SIGBUS handlers; `uc` is the handler's ucontext)
+// Starts fn(arg) on a detached host thread with the given stack reserve.
+// Returns false if the thread could not be created.
+bool StartHostThread(size_t stack_size, void* (*fn)(void*), void* arg);
+
+// ---- threads (watchdog reporting)
+using ThreadRef = uintptr_t;
+ThreadRef CurrentThreadRef();
+// Asks another host thread to write its backtrace (POSIX: SIGUSR2);
+// false when the platform has no such mechanism.
+bool InterruptThread(ThreadRef ref);
+// The current thread's host name, for fault and hang reports.
+void ThreadName(char* buf, size_t size);
+
+// ---- host reports
+// Writes the current thread's host call chain to `out` (lifted functions
+// appear as addresses; symbolise offline).
+void PrintHostBacktrace(FILE* out);
+
+// ---- faults
+// The `uc` passed to ReadFaultContext/RedirectToCall is a signal context
+// on POSIX and an EXCEPTION_POINTERS* on Windows.
 struct FaultContext {
   bool write_known = false;  // whether `write` comes from the CPU
   bool write = false;
@@ -131,10 +182,10 @@ struct FaultContext {
 };
 FaultContext ReadFaultContext(const void* uc);
 
-// Whether a C++ exception thrown inside a signal handler unwinds through
+// Whether a C++ exception thrown inside a fault handler unwinds through
 // the signal frame into the interrupted code. glibc's unwinder steps
-// through the kernel's signal trampoline; Darwin's does not.
-#if defined(__APPLE__)
+// through the kernel's signal trampoline; Darwin's and Windows' do not.
+#if defined(_WIN32) || defined(__APPLE__)
 inline constexpr bool kThrowThroughSignalFrames = false;
 #else
 inline constexpr bool kThrowThroughSignalFrames = true;
@@ -143,10 +194,8 @@ inline constexpr bool kThrowThroughSignalFrames = true;
 // Where kThrowThroughSignalFrames is false: makes the interrupted thread
 // resume, when the handler returns, in fn() as if the faulting instruction
 // had called it. An exception fn() throws then unwinds through the
-// faulting function like one thrown by a call made there. The faulting
-// function must have a frame record (lifted code is built with
-// -mno-omit-leaf-frame-pointer on such hosts: the link register is
-// overwritten). False if this host has no implementation.
+// faulting function like one thrown by a call made there. False if this
+// host has no implementation.
 bool RedirectToCall(void* uc, void (*fn)());
 
 }  // namespace recomp::platform

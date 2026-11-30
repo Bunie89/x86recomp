@@ -1383,7 +1383,7 @@ HLE("kernel32.dll", GetSystemTime, 1) {
   auto now = system_clock::now();
   std::time_t tt = system_clock::to_time_t(now);
   std::tm t{};
-  gmtime_r(&tt, &t);
+  platform::GmTime(tt, &t);
   int ms = int(duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000);
   WriteSystemTime(Arg(c, 0), t, ms);
   return 0;
@@ -1394,7 +1394,7 @@ HLE("kernel32.dll", GetLocalTime, 1) {
   auto now = system_clock::now();
   std::time_t tt = system_clock::to_time_t(now);
   std::tm t{};
-  localtime_r(&tt, &t);
+  platform::LocalTime(tt, &t);
   int ms = int(duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000);
   WriteSystemTime(Arg(c, 0), t, ms);
   return 0;
@@ -1406,11 +1406,10 @@ HLE("kernel32.dll", GetLocalTime, 1) {
 HLE("kernel32.dll", GetTimeZoneInformation, 1) {
   uint32_t tzi = Arg(c, 0);
   std::time_t now = std::time(nullptr);
-  std::tm t{};
-  localtime_r(&now, &t);
   std::memset(GPtr(tzi), 0, 172);
-  Wr32(tzi + 0, uint32_t(int32_t(-t.tm_gmtoff / 60)));  // Bias, minutes
-  std::u16string name = Widen(t.tm_zone ? t.tm_zone : "UTC").substr(0, 31);
+  const long off = platform::LocalUtcOffsetSeconds(now);
+  Wr32(tzi + 0, uint32_t(int32_t(-off / 60)));  // Bias, minutes
+  std::u16string name = Widen(platform::LocalTimeZoneName()).substr(0, 31);
   std::memcpy(GPtr(tzi + 4), name.data(), name.size() * 2);    // StandardName
   std::memcpy(GPtr(tzi + 88), name.data(), name.size() * 2);   // DaylightName
   return 0;

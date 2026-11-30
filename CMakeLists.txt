@@ -11,6 +11,19 @@ endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Windows has no --no-as-needed and needs explicit export tables for the
+# shared runtime modules. CMake derives a .def from the objects; one copy
+# of each library's state stays in its DLL.
+if(WIN32)
+  set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  # One directory for executables and DLLs: the lifter and the tests load
+  # the shared runtime modules by name, and Windows does not search a
+  # parent directory for them.
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+endif()
+
 # iOS / tvOS: the runtime and the game only (the lifter and the tests run on
 # the Mac that builds them); dependencies come from an iOS prefix
 # (RECOMP_IOS_PREFIX: SDL3 as a dylib, FFmpeg, glslang, SPIRV-Cross), the
@@ -81,8 +94,8 @@ set(RECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "")
 # initial-exec model: the fault handler reads them, and a general-dynamic
 # access can allocate. --no-undefined holds Linux to what macOS requires
 # of a dylib: everything it uses comes from the libraries it links.
-add_compile_options(-ftls-model=initial-exec)
-if(NOT APPLE)
+add_compile_options($<$<NOT:$<PLATFORM_ID:Windows>>:-ftls-model=initial-exec>)
+if(NOT APPLE AND NOT WIN32 AND NOT MSVC)
   string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--no-undefined")
 endif()
 
@@ -99,7 +112,8 @@ target_compile_features(recomp_image PUBLIC cxx_std_20)
 # --- x87 and SSE models (SoftFloat 3e) ---------------------------------
 include(cmake/softfloat.cmake)  # defines target `softfloat`
 include(cmake/coremath.cmake)  # defines target `coremath`
-add_library(recomp_x87 SHARED src/runtime/x87.cpp src/runtime/sse.cpp)
+add_library(recomp_x87 SHARED src/runtime/x87.cpp src/runtime/sse.cpp
+            "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/roundeven.c>")
 target_include_directories(recomp_x87 PUBLIC src)
 target_compile_features(recomp_x87 PUBLIC cxx_std_20)
 target_link_libraries(recomp_x87 PRIVATE softfloat recomp_image)
@@ -153,8 +167,12 @@ target_link_libraries(recomp_runtime PUBLIC recomp_image recomp_x87
                       PRIVATE recomp_gfx)  # presentation (hle/present.cpp)
 # Nothing in a game refers to an HLE module's symbols: keep the linker
 # from dropping them where it links --as-needed (ld64 keeps every dylib).
-if(NOT APPLE)
+if(NOT APPLE AND NOT MSVC)
   target_link_options(recomp_runtime INTERFACE "LINKER:--no-as-needed")
+endif()
+if(WIN32)
+  # Winsock (hle/ws2_32.cpp).
+  target_link_libraries(recomp_runtime PRIVATE ws2_32)
 endif()
 
 if(FFMPEG_FOUND)
@@ -238,7 +256,8 @@ add_library(recomp_gfx SHARED
   src/runtime/gfx/gpu_device.cpp
   src/runtime/gfx/shader_compile.cpp
   src/runtime/gfx/target_size.cpp
-  src/runtime/gfx/frame_log.cpp)
+  src/runtime/gfx/frame_log.cpp
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/gfx/flight_recorder_stub.cpp>")
 target_include_directories(recomp_gfx PUBLIC src)
 target_compile_features(recomp_gfx PUBLIC cxx_std_20)
 # Shaders translated at run time (Direct3D 9) are compiled then: glslang

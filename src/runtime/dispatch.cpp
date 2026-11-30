@@ -5,21 +5,34 @@
 // for thunk addresses. Anything else is fatal: there is no interpreter
 // fallback (CLAUDE.md).
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <execinfo.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
-#include <unistd.h>
 
 #include <chrono>
 #include <cstdarg>
+#if !defined(_WIN32)
 #include <fcntl.h>
+#endif
 #include <string>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <set>
@@ -31,6 +44,7 @@
 #include "runtime/log.h"
 #include "runtime/platform.h"
 #include "runtime/runtime.h"
+#include "runtime/watchdog.h"
 
 namespace recomp {
 
@@ -145,12 +159,15 @@ namespace {
     }
     std::fprintf(stderr, "  host backtrace:\n");
     std::fflush(stderr);
-    void* frames[64];
-    int nf = backtrace(frames, 64);
-    backtrace_symbols_fd(frames, nf, 2);
+    platform::PrintHostBacktrace(stderr);
   };
   report();
   std::string path = ReportPath("crash");
+#if defined(_WIN32)
+  std::fprintf(stderr, "  (report saved to %s)\n", path.c_str());
+  std::fflush(stderr);
+  if (std::freopen(path.c_str(), "w", stderr)) report();
+#else
   int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd >= 0) {
     std::fprintf(stderr, "  (report saved to %s)\n", path.c_str());
@@ -158,6 +175,7 @@ namespace {
     dup2(fd, 2);
     report();
   }
+#endif
   std::_Exit(3);
 }
 
@@ -196,15 +214,34 @@ thread_local std::exception_ptr t_fault_exception;
   std::rethrow_exception(e);
 }
 
+#if !defined(_WIN32)
 // A pipe the fault report copies memory through: write() fails (EFAULT)
 // on memory that cannot be read, where a load would fault again.
 int g_probe_pipe[2] = {-1, -1};
+#endif
 
-// `n` bytes at `p` copied to `out`, if they can be read; signal-safe.
+// `n` bytes at `p` copied to `out`, if they can be read. The Windows
+// kernel call also handles guard pages and an unusable address without
+// raising a second exception.
 bool SafeRead(uintptr_t p, void* out, size_t n) {
+#if defined(_WIN32)
+  SIZE_T got = 0;
+  return p && ReadProcessMemory(GetCurrentProcess(),
+                                reinterpret_cast<const void*>(p), out, n,
+                                &got) && got == n;
+#else
   if (g_probe_pipe[1] < 0 || !p) return false;
   if (write(g_probe_pipe[1], reinterpret_cast<const void*>(p), n) != ssize_t(n)) return false;
   return read(g_probe_pipe[0], out, n) == ssize_t(n);
+#endif
+}
+
+void FaultWrite(const char* s) {
+#if defined(_WIN32)
+  std::fputs(s, stderr);
+#else
+  (void)!write(2, s, std::strlen(s));
+#endif
 }
 
 // The interrupted thread's frames, from its frame pointer then (the
@@ -225,20 +262,30 @@ void WriteInterruptedFrames(const platform::FaultContext& fc) {
     fp = rec[0];
   }
   const char head[] = "  the interrupted thread's frames (from its frame pointer):\n";
-  (void)!write(2, head, sizeof head - 1);
+  FaultWrite(head);
+#if defined(_WIN32)
+  for (int i = 0; i < n; i++) {
+    char line[48];
+    std::snprintf(line, sizeof line, "  %p\n", rets[i]);
+    FaultWrite(line);
+  }
+#else
   backtrace_symbols_fd(rets, n, 2);
+#endif
 }
 
-void FaultHandler(int sig, siginfo_t* si, void* uc) {
+// Handles a fault: fills lazily backed guest memory, dispatches a guest
+// exception, or reports and exits. True if the faulting instruction
+// should be retried.
+bool HandleFault(uintptr_t a, void* context, const char* kind) {
   char buf[256];
-  uintptr_t a = reinterpret_cast<uintptr_t>(si->si_addr);
   uintptr_t base = reinterpret_cast<uintptr_t>(g_guest_base);
   // x64 guests: no guest exception dispatch yet (ARCHITECTURE.md, "64-bit
   // guests"), so their faults are reported below.
   const bool guest32 = a - base < (1ull << 32) && g_proc && !g_proc->x64;
   if (guest32 && lazy::HandleFault(uint32_t(a - base)))
-    return;  // filled: retry the faulting instruction
-  platform::FaultContext fc = platform::ReadFaultContext(uc);
+    return true;  // filled: retry the faulting instruction
+  platform::FaultContext fc = platform::ReadFaultContext(context);
   if (guest32 && CurrentThread() &&
       t_fault_depth < kMaxFaultDepth && hle::t_hle_depth == 0) {
     ++t_fault_depth;
@@ -253,32 +300,49 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
       } catch (...) {
         --t_fault_depth;
         t_fault_exception = std::current_exception();
-        if (platform::RedirectToCall(uc, RethrowFaultException)) return;
-        const char m[] = "FATAL: cannot resume after a guest exception "
-                         "from a fault on this host\n";
-        (void)!write(2, m, sizeof m - 1);
-        _exit(4);
+        if (platform::RedirectToCall(context, RethrowFaultException)) return true;
+        FaultWrite("FATAL: cannot resume after a guest exception from a "
+                   "fault on this host\n");
+        std::_Exit(4);
       }
     }
     --t_fault_depth;
-    if (cont) return;  // retry the faulting instruction
+    if (cont) return true;  // retry the faulting instruction
   }
-  int n;
   if (g_proc && a - base < g_proc->mem.size() * (g_proc->x64 ? 2 : 1))
-    n = std::snprintf(buf, sizeof buf,
-                      "FATAL: %s: guest memory fault at guest %08lX\n",
-                      sig == SIGSEGV ? "SIGSEGV" : "SIGBUS",
-                      static_cast<unsigned long>(a - base));
+    std::snprintf(buf, sizeof buf,
+                  "FATAL: %s: guest memory fault at guest %08lX\n", kind,
+                  static_cast<unsigned long>(a - base));
   else
-    n = std::snprintf(buf, sizeof buf,
-                      "FATAL: %s: host fault at %p (runtime bug)\n",
-                      sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", si->si_addr);
-  (void)!write(2, buf, size_t(n));
+    std::snprintf(buf, sizeof buf,
+                  "FATAL: %s: host fault at %p (runtime bug)\n", kind,
+                  reinterpret_cast<void*>(a));
+  FaultWrite(buf);
+  if (t_wd_hle_name) {
+    std::snprintf(buf, sizeof buf,
+                  "  in import %s, called from guest %08llX\n", t_wd_hle_name,
+                  static_cast<unsigned long long>(t_wd_hle_ret));
+    FaultWrite(buf);
+  }
   char name[32] = "?";
-  pthread_getname_np(pthread_self(), name, sizeof name);
-  n = std::snprintf(buf, sizeof buf, "  thread '%s', pc %p, caller:\n", name,
-                    reinterpret_cast<void*>(fc.pc));
-  (void)!write(2, buf, size_t(n));
+  platform::ThreadName(name, sizeof name);
+  std::snprintf(buf, sizeof buf, "  thread '%s', pc %p, caller:\n", name,
+                reinterpret_cast<void*>(fc.pc));
+  FaultWrite(buf);
+#if defined(_WIN32)
+  HMODULE module = nullptr;
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCSTR>(fc.pc), &module)) {
+    char module_name[MAX_PATH]{};
+    GetModuleFileNameA(module, module_name, MAX_PATH);
+    std::snprintf(buf, sizeof buf, "  host module %s base %p rva %p\n",
+                  module_name, reinterpret_cast<void*>(module),
+                  reinterpret_cast<void*>(uintptr_t(fc.pc) - uintptr_t(module)));
+    FaultWrite(buf);
+  }
+#endif
+  if (Thread* t = CurrentThread()) DumpGuestState(t->ctx);
   // Which thread: a guest one (its id), the main one, or another; where
   // its stack pointer was, and the stack the system has for it.
   {
@@ -292,27 +356,64 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
 #if defined(__APPLE__)
     const uintptr_t top = uintptr_t(pthread_get_stackaddr_np(pthread_self()));
     const uintptr_t bottom = top - pthread_get_stacksize_np(pthread_self());
-    n = std::snprintf(buf, sizeof buf, "  %s, sp %p fp %p, its stack %p-%p\n", who,
-                      reinterpret_cast<void*>(fc.sp), reinterpret_cast<void*>(fc.fp),
-                      reinterpret_cast<void*>(bottom), reinterpret_cast<void*>(top));
+    std::snprintf(buf, sizeof buf, "  %s, sp %p fp %p, its stack %p-%p\n", who,
+                  reinterpret_cast<void*>(fc.sp), reinterpret_cast<void*>(fc.fp),
+                  reinterpret_cast<void*>(bottom), reinterpret_cast<void*>(top));
 #else
-    n = std::snprintf(buf, sizeof buf, "  %s, sp %p fp %p\n", who, reinterpret_cast<void*>(fc.sp),
-                      reinterpret_cast<void*>(fc.fp));
+    std::snprintf(buf, sizeof buf, "  %s, sp %p fp %p\n", who,
+                  reinterpret_cast<void*>(fc.sp),
+                  reinterpret_cast<void*>(fc.fp));
 #endif
-    (void)!write(2, buf, size_t(n));
+    FaultWrite(buf);
   }
   // A call through a null pointer leaves pc 0: the caller (the return
   // address in [sp] or the link register) still shows where it was.
   if (fc.caller) {
+#if defined(_WIN32)
+    std::snprintf(buf, sizeof buf, "  %p\n",
+                  reinterpret_cast<void*>(fc.caller));
+    FaultWrite(buf);
+#else
     void* caller = reinterpret_cast<void*>(fc.caller);
     backtrace_symbols_fd(&caller, 1, 2);
+#endif
   }
+#if defined(_WIN32)
+  platform::PrintHostBacktrace(stderr);
+  std::fflush(stderr);
+#else
   void* frames[48];
   int nf = backtrace(frames, 48);
   backtrace_symbols_fd(frames, nf, 2);
+#endif
   WriteInterruptedFrames(fc);
-  _exit(4);
+  std::_Exit(4);
 }
+
+#if defined(_WIN32)
+LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
+  const EXCEPTION_RECORD* er = info->ExceptionRecord;
+  if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
+      er->ExceptionCode != EXCEPTION_IN_PAGE_ERROR &&
+      er->ExceptionCode != EXCEPTION_STACK_OVERFLOW)
+    return EXCEPTION_CONTINUE_SEARCH;
+  uintptr_t a = 0;
+  if (er->ExceptionCode != EXCEPTION_STACK_OVERFLOW && er->NumberParameters >= 2)
+    a = uintptr_t(er->ExceptionInformation[1]);
+  else if (info->ContextRecord)
+    a = uintptr_t(info->ContextRecord->Rip);
+  if (HandleFault(a, info, er->ExceptionCode == EXCEPTION_STACK_OVERFLOW
+                                ? "stack overflow"
+                                : "access violation"))
+    return EXCEPTION_CONTINUE_EXECUTION;
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+void FaultHandler(int sig, siginfo_t* si, void* uc) {
+  HandleFault(reinterpret_cast<uintptr_t>(si->si_addr), uc,
+              sig == SIGSEGV ? "SIGSEGV" : "SIGBUS");
+}
+#endif
 }  // namespace
 
 #if defined(__APPLE__) && TARGET_OS_TV
@@ -325,7 +426,9 @@ extern "C" int SystemSigaltstack(const stack_t*, stack_t*) __asm__("_sigaltstack
 
 // Each host thread running guest code needs its own signal stack: SEH
 // handlers for guest faults run lifted code on it, so it is large.
+// Windows vectored handlers run on the faulting thread's own stack.
 void InstallSignalStack() {
+#if !defined(_WIN32)
   constexpr size_t kSize = 16u << 20;
   void* p = mmap(nullptr, kSize, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -333,10 +436,14 @@ void InstallSignalStack() {
   ss.ss_sp = p;
   ss.ss_size = kSize;
   sigaltstack(&ss, nullptr);
+#endif
 }
 
 namespace {
 void InstallFaultHandler() {
+#if defined(_WIN32)
+  AddVectoredExceptionHandler(1, VectoredHandler);
+#else
   InstallSignalStack();
   if (g_probe_pipe[0] < 0 && pipe(g_probe_pipe) != 0) g_probe_pipe[0] = g_probe_pipe[1] = -1;
   struct sigaction sa{};
@@ -346,6 +453,7 @@ void InstallFaultHandler() {
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
+#endif
 }
 }  // namespace
 

@@ -1,22 +1,19 @@
 // Process and thread bring-up: arena, image, PEB/TEB, TLS, stacks, and the
 // host threads that run guest code.
 
-#include <pthread.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include <thread>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <system_error>
+#include <thread>
 
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
@@ -75,26 +72,22 @@ const char* Env(const char* name) {
 }
 
 std::string DataDir() {
-  const std::string& id = g_proc->game.id;
-  if (const char* x = std::getenv("XDG_DATA_HOME"); x && *x)
-    return std::string(x) + "/" + id;
-  if (const char* h = std::getenv("HOME"); h && *h)
-    return std::string(h) + platform::kUserDataDir + id;
-  return "/tmp/" + id;
+  return platform::UserDataDir() + g_proc->game.id;
 }
 
 void MakeDirs(const std::string& path) {
-  for (size_t i = 1; i <= path.size(); i++)
-    if (i == path.size() || path[i] == '/') mkdir(path.substr(0, i).c_str(), 0755);
+  if (path.empty()) return;
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path), ec);
 }
 
 std::string ReportPath(const char* kind) {
   std::string k = kind;  // crash -> crashes, hang -> hangs
   std::string dir = DataDir() + "/" + k + (k.ends_with("sh") ? "es" : "s");
   MakeDirs(dir);
-  char name[64];
-  std::snprintf(name, sizeof name, "/%s-%ld-%d.txt", kind, long(std::time(nullptr)),
-                int(getpid()));
+  char name[96];
+  std::snprintf(name, sizeof name, "/%s-%ld-%lu.txt", kind,
+                long(std::time(nullptr)), platform::ProcessId());
   return dir + name;
 }
 
@@ -300,13 +293,8 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
 
 // Starts fn(arg) on a new detached host thread with the big guest stack.
 static void SpawnHostThread(void* (*fn)(void*), void* arg) {
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, kHostStack);
-  pthread_t th;
-  if (pthread_create(&th, &attr, fn, arg) != 0) FatalF("pthread_create failed");
-  pthread_attr_destroy(&attr);
-  pthread_detach(th);
+  if (!platform::StartHostThread(kHostStack, fn, arg))
+    FatalF("cannot create a host thread");
 }
 
 struct ThreadStart {
@@ -362,13 +350,9 @@ void GuestMainTrampoline() {
 }  // namespace
 
 static uint32_t RunOnMainThread(Thread* t, gaddr entry) {
-  void* stack = mmap(nullptr, kHostStack, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (stack == MAP_FAILED) FatalF("cannot allocate the main guest stack");
   g_main_thread = t;
   g_main_entry = entry;
-  platform::RunOnStack(stack, kHostStack, GuestMainTrampoline);
-  munmap(stack, kHostStack);
+  platform::RunOnStack(kHostStack, GuestMainTrampoline);
   return g_main_exit;
 }
 

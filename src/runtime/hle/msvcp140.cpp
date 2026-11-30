@@ -6,8 +6,6 @@
 // _Thrd_sleep and _Cnd_timedwait take an absolute xtime {__time64_t sec;
 // long nsec;}.
 
-#include <sched.h>
-
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -265,7 +263,7 @@ HLE64(kDll, _Thrd_id, kCdecl) { return CurrentThread()->tid; }
 HLE64(kDll, _Thrd_hardware_concurrency, kCdecl) { return GuestProcessorCount(); }
 HLE64(kDll, _Thrd_yield, kCdecl) {
   GuestSyncPoint sync;
-  sched_yield();
+  std::this_thread::yield();
   return 0;
 }
 // _Thrd_join(_Thrd_t, int* result) and _Thrd_detach(_Thrd_t): the 16-byte

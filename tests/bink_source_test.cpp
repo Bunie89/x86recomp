@@ -42,12 +42,66 @@
 #include <future>
 #include <chrono>
 #include <string>
+#include <sys/stat.h>
+#include <vector>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+
+#include <cstdint>
+#define open _open
+#define close _close
+#define fstat _fstat64
+#define stat _stat64
+#define ftruncate(fd, len) _chsize_s(fd, len)
+using ssize_t = intptr_t;
+inline ssize_t pread(int fd, void* buf, size_t n, int64_t at) {
+  const int64_t cur = _lseeki64(fd, 0, SEEK_CUR);
+  if (_lseeki64(fd, at, SEEK_SET) < 0) return -1;
+  const int r = _read(fd, buf, static_cast<unsigned>(n));
+  if (cur >= 0) _lseeki64(fd, cur, SEEK_SET);
+  return r;
+}
+inline ssize_t pwrite(int fd, const void* buf, size_t n, int64_t at) {
+  const int64_t cur = _lseeki64(fd, 0, SEEK_CUR);
+  if (_lseeki64(fd, at, SEEK_SET) < 0) return -1;
+  const int r = _write(fd, buf, static_cast<unsigned>(n));
+  if (cur >= 0) _lseeki64(fd, cur, SEEK_SET);
+  return r;
+}
+constexpr long _SC_PAGESIZE = 0;
+inline long sysconf(long) { return 4096; }
+#define MAP_FAILED nullptr
+// The Windows Bink source reads a movie into memory; the test's mapping
+// follows that path so the functional checks mean the same thing.
+inline void* mmap(void*, size_t n, int, int, int fd, int64_t at) {
+  auto* p = static_cast<uint8_t*>(std::malloc(n));
+  if (!p) return MAP_FAILED;
+  size_t got = 0;
+  while (got < n) {
+    const ssize_t r = pread(fd, p + got, n - got, at + int64_t(got));
+    if (r < 0) {
+      std::free(p);
+      return MAP_FAILED;
+    }
+    if (r == 0) break;
+    got += size_t(r);
+  }
+  if (got < n) std::memset(p + got, 0, n - got);
+  return p;
+}
+inline int munmap(void* p, size_t) {
+  std::free(p);
+  return 0;
+}
+#else
 #include <sys/mman.h>
 #include <sys/resource.h>
-#include <sys/stat.h>
-#include <fcntl.h>
 #include <unistd.h>
-#include <vector>
+#endif
+
+#include "test_platform.h"
 
 #include "runtime/hle/bink_source.h"
 #include "runtime/hle/hle.h"
@@ -173,7 +227,7 @@ uint32_t Height(uint32_t bink) { return Rd32(bink + 4); }
 uint32_t Frames(uint32_t bink) { return Rd32(bink + 8); }
 
 void WriteFile(const std::filesystem::path& path, const Bytes& b) {
-  FILE* f = std::fopen(path.c_str(), "wb");
+  FILE* f = std::fopen(TestPath(path).c_str(), "wb");
   if (!f || std::fwrite(b.data(), 1, b.size(), f) != b.size()) std::abort();
   std::fclose(f);
 }
@@ -245,6 +299,12 @@ Bytes LargeHead() {
 
 // False where files are not sparse: the file is not left there.
 bool WriteLargeFile(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  // The Windows source copies a movie out of its handle; a 512 MB sparse
+  // file is the POSIX mapping path's test.
+  (void)path;
+  return false;
+#else
   const Bytes head = LargeHead();
   const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
   if (fd < 0 || ftruncate(fd, off_t(kLargeAt) + kLargeSize + kGap) != 0 ||
@@ -256,16 +316,21 @@ bool WriteLargeFile(const std::filesystem::path& path) {
   if (uint64_t(st.st_blocks) * 512 <= (4u << 20)) return true;
   std::filesystem::remove(path);
   return false;
+#endif
 }
 
 // The process's peak resident memory, in bytes.
 uint64_t PeakMemory() {
+#if defined(_WIN32)
+  return 0;  // not measured on Windows; the large movie is skipped there
+#else
   struct rusage u;
   getrusage(RUSAGE_SELF, &u);
 #ifdef __APPLE__
   return uint64_t(u.ru_maxrss);
 #else
   return uint64_t(u.ru_maxrss) * 1024;
+#endif
 #endif
 }
 
@@ -280,7 +345,7 @@ uint64_t g_read_bytes = 0;
 bool g_fail_map = false;
 void* g_map = nullptr;  // the last mapping
 size_t g_map_size = 0;
-ssize_t CountedPread(int fd, void* buf, size_t n, off_t at) {
+ssize_t CountedPread(int fd, void* buf, size_t n, int64_t at) {
   if (g_reads++ == g_bad_read_at) {
     switch (g_bad_read) {
       case BadRead::None: break;
@@ -293,7 +358,7 @@ ssize_t CountedPread(int fd, void* buf, size_t n, off_t at) {
   if (r > 0) g_read_bytes += uint64_t(r);
   return r;
 }
-void* CountedMmap(void* addr, size_t n, int prot, int flags, int fd, off_t at) {
+void* CountedMmap(void* addr, size_t n, int prot, int flags, int fd, int64_t at) {
   if (g_fail_map) {
     errno = ENODEV;
     return MAP_FAILED;
@@ -327,7 +392,9 @@ void WriteFiles(const std::filesystem::path& dir) {
 }
 
 void RunChecks(const std::filesystem::path& dir) {
-  hle::g_bink_file = {CountedPread, CountedMmap, CountedMunmap};
+  hle::g_bink_file = {reinterpret_cast<hle::BinkSsize (*)(int, void*, size_t, hle::BinkOffset)>(CountedPread),
+                      reinterpret_cast<void* (*)(void*, size_t, int, int, int, hle::BinkOffset)>(CountedMmap),
+                      CountedMunmap};
   const size_t page = size_t(sysconf(_SC_PAGESIZE));
 
   // The kinds of source by open flags; the other flags do not matter.
@@ -423,7 +490,7 @@ void RunChecks(const std::filesystem::path& dir) {
   // soon as the guest has it open.
   if (!WriteLargeFile(dir / "large.dat")) {
     std::fprintf(stderr, "bink_source_test: no sparse files in %s: the large movie is skipped\n",
-                 dir.c_str());
+                 TestPath(dir).c_str());
   } else {
     const uint32_t h = Open("C:\\Test\\large.dat");
     CHECK(h != 0 && h != 0xFFFFFFFF);
@@ -597,9 +664,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: bink_source_test <directory for its files>\n");
     return 2;
   }
-  const fs::path dir = fs::path(argv[1]) / ("bink_source_test_" + std::to_string(::getpid()));
+  const fs::path dir = fs::path(argv[1]) / TestUniqueName("bink_source_test");
   fs::create_directories(dir / "data");
-  ::setenv("XDG_DATA_HOME", (dir / "data").c_str(), 1);
+  TestSetDataDir(TestPath(dir / "data"));
 
   WriteFiles(dir);
 

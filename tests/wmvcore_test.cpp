@@ -26,8 +26,9 @@
 #include <initializer_list>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+
+#include "test_platform.h"
 
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
@@ -285,13 +286,13 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: wmvcore_test <tests/wmvcore>\n");
     return 2;
   }
-  fs::path dir = fs::temp_directory_path() / ("wmvcore_test_" + std::to_string(::getpid()));
+  fs::path dir = fs::temp_directory_path() / TestUniqueName("wmvcore_test");
   fs::create_directories(dir / "data");
-  ::setenv("XDG_DATA_HOME", (dir / "data").c_str(), 1);
+  TestSetDataDir(TestPath(dir / "data"));
   for (const char* f : {"stereo.mp3", "mono.mp3", "vbr.mp3"})
     fs::copy_file(fs::path(argv[1]) / f, dir / f);
   {
-    FILE* f = std::fopen((dir / "notes.mp3").c_str(), "wb");
+    FILE* f = std::fopen(TestPath(dir / "notes.mp3").c_str(), "wb");
     std::fputs("not an audio file\n", f);
     std::fclose(f);
   }

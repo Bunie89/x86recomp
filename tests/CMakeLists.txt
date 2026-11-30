@@ -235,15 +235,19 @@ target_link_libraries(buffer_contents_test PRIVATE Threads::Threads)
 add_test(NAME buffer_contents COMMAND buffer_contents_test)
 
 # lazy_mem_test: lazily read-back images (DirectDraw Lock of GPU
-# surfaces) through real page faults; portable.
-add_executable(lazy_mem_test lazy_mem_test.cpp
-               ${PROJECT_SOURCE_DIR}/src/runtime/lazy_mem.cpp
-               ${PROJECT_SOURCE_DIR}/src/runtime/guest_memory.cpp
-               ${PROJECT_SOURCE_DIR}/src/runtime/guest_alloc.cpp)
-target_include_directories(lazy_mem_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_compile_features(lazy_mem_test PRIVATE cxx_std_20)
-target_link_libraries(lazy_mem_test PRIVATE Threads::Threads)
-add_test(NAME lazy_mem COMMAND lazy_mem_test)
+# surfaces) through real page faults. Its fixture installs POSIX signal
+# handlers, so it is POSIX-only; Windows lazy pages are exercised by the
+# runtime fixture instead.
+if(NOT WIN32)
+  add_executable(lazy_mem_test lazy_mem_test.cpp
+                 ${PROJECT_SOURCE_DIR}/src/runtime/lazy_mem.cpp
+                 ${PROJECT_SOURCE_DIR}/src/runtime/guest_memory.cpp
+                 ${PROJECT_SOURCE_DIR}/src/runtime/guest_alloc.cpp)
+  target_include_directories(lazy_mem_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_compile_features(lazy_mem_test PRIVATE cxx_std_20)
+  target_link_libraries(lazy_mem_test PRIVATE Threads::Threads)
+  add_test(NAME lazy_mem COMMAND lazy_mem_test)
+endif()
 
 # wmvcore_test: the Windows Media synchronous reader (hle/wmvcore.cpp)
 # called through its import thunk and COM vtables in a guest arena, on the

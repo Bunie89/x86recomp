@@ -37,9 +37,18 @@
 #include <filesystem>
 #include <future>
 #include <string>
-#include <unistd.h>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#define open _open
+#define close _close
+#define dup _dup
+#define dup2 _dup2
+#endif
+
+#include "test_platform.h"
 
 #include "runtime/audio/mixer.h"
 #include "runtime/hle/bink_play.h"
@@ -618,7 +627,7 @@ Bytes Movie(const Spec& spec) {
 }
 
 void WriteFile(const std::filesystem::path& path, const Bytes& b) {
-  FILE* f = std::fopen(path.c_str(), "wb");
+  FILE* f = std::fopen(TestPath(path).c_str(), "wb");
   if (!f || std::fwrite(b.data(), 1, b.size(), f) != b.size()) std::abort();
   std::fclose(f);
 }
@@ -1248,9 +1257,9 @@ int main(int argc, char** argv) {
   CheckSeekPlans();
   CheckPace();
 
-  const fs::path dir = fs::path(argv[1]) / ("bink_play_test_" + std::to_string(::getpid()));
+  const fs::path dir = fs::path(argv[1]) / TestUniqueName("bink_play_test");
   fs::create_directories(dir / "data");
-  ::setenv("XDG_DATA_HOME", (dir / "data").c_str(), 1);
+  TestSetDataDir(TestPath(dir / "data"));
   g_capture = (dir / "stderr.txt").string();
   WriteFile(dir / "even.bik", Movie({}));
   WriteFile(dir / "ahead.bik", Movie({.lead = 3}));

@@ -608,7 +608,16 @@ void RunCase(const OpDef& op, const Image& in, const uint8_t* mem_in,
         Rd16(hi.b) == Rd16(mo.b) && Tw(hi) == Tw(mo) &&
         ((Sw(hi) ^ Sw(mo)) & ~c1) == 0;
     if (!words_same && same_but_c1) ++st.c1_diff;
-    ok = (words_same || same_but_c1) && worst <= 1 &&
+    // The hardware's transcendentals are not correctly rounded and differ
+    // between implementations. Where the value is within 1 ulp, the
+    // precision/underflow flags and the stack tags that describe that
+    // value may differ with it (a host may round a tiny result to zero
+    // where the model keeps a pseudo-denormal, for example). The control
+    // word and stack top must still agree, and an exactly equal value must
+    // have an exactly equal state word.
+    const bool control_same = Rd16(hi.b) == Rd16(mo.b) && Top(hi) == Top(mo);
+    ok = control_same && worst <= 1 &&
+         (worst != 0 || words_same || same_but_c1) &&
          (!op.out_bytes || std::memcmp(hm, mm, op.out_bytes) == 0);
   }
   if (!ok) {

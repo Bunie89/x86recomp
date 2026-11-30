@@ -333,6 +333,18 @@ int DefaultInputChecks() {
   return ok ? 0 : 1;
 }
 
+// Runs a command through the platform shell, returning its exit status.
+// cmd.exe strips the outer quotes of a command line that starts with a
+// quoted program name when more quotes follow; a second pair keeps the
+// command intact. POSIX shells take the command as it is.
+int RunShell(const std::string& cmd) {
+#ifdef _WIN32
+  return std::system(("\"" + cmd + "\"").c_str());
+#else
+  return std::system(cmd.c_str());
+#endif
+}
+
 // glslangValidator's verdict on a pixel shader's translation.
 bool Compiles(const char* glslang, const std::string& prelude, const std::string& dir, const char* name,
               const Program& p) {
@@ -340,7 +352,7 @@ bool Compiles(const char* glslang, const std::string& prelude, const std::string
   std::ofstream(path) << "#version 450\n#define R_PIXEL_SHADER\n" << prelude << "\n" << p.glsl;
   const std::string cmd = std::string("\"") + glslang + "\" -V --target-env vulkan1.0 -S frag \"" + path +
                           "\" -o \"" + path + ".spv\" > \"" + path + ".log\" 2>&1";
-  return std::system(cmd.c_str()) == 0;
+  return RunShell(cmd) == 0;
 }
 
 // TranslateOptions::ray_reflection.
@@ -582,7 +594,7 @@ int main(int argc, char** argv) {
     std::string cmd = std::string("\"") + argv[1] + "\" -V --target-env vulkan1.0 -S " +
                       (vs ? "vert" : "frag") + " \"" + path + "\" -o \"" + path + ".spv\" > \"" +
                       path + ".log\" 2>&1";
-    if (std::system(cmd.c_str()) != 0) {
+    if (RunShell(cmd) != 0) {
       std::printf("FAIL %s: glslang rejected %s (see %s.log)\n", c.name, path.c_str(), path.c_str());
       failures++;
       continue;

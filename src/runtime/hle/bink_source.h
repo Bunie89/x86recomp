@@ -67,9 +67,16 @@ bool OpenBinkSource(Ctx& c, uint32_t src, uint32_t open_flags, BinkBytes* bytes,
 // The system calls made on a handle's file: pread for the 8 bytes of the
 // Bink header, mmap and munmap for the movie. A test puts its own here to
 // count them and to make them fail.
+#if defined(_WIN32)
+using BinkOffset = int64_t;
+using BinkSsize = intptr_t;
+#else
+using BinkOffset = off_t;
+using BinkSsize = ssize_t;
+#endif
 struct BinkFileCalls {
-  ssize_t (*pread)(int fd, void* buf, size_t n, off_t at);
-  void* (*mmap)(void* addr, size_t n, int prot, int flags, int fd, off_t at);
+  BinkSsize (*pread)(int fd, void* buf, size_t n, BinkOffset at);
+  void* (*mmap)(void* addr, size_t n, int prot, int flags, int fd, BinkOffset at);
   int (*munmap)(void* addr, size_t n);
 };
 extern BinkFileCalls g_bink_file;

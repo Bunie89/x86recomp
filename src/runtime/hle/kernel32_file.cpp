@@ -6,17 +6,71 @@
 // ($XDG_DATA_HOME/<id>/drive_c/...), where saves and
 // settings end up. Lookups are case-insensitive like NTFS.
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+
+#include <cstdint>
+#include <cstdio>
+
+// The CRT's file descriptors and POSIX names are close enough for this
+// layer; offsets are kept 64-bit for large game archives.
+#define open _open
+#define read _read
+#define write _write
+#define close _close
+#define lseek _lseeki64
+#define fstat _fstat64
+#define stat _stat64
+#define unlink _unlink
+#define access _access
+#define dup _dup
+#define mkdir(p, m) _mkdir(p)
+#define rmdir _rmdir
+#define fsync _commit
+#define ftruncate(fd, len) _chsize_s(fd, len)
+#ifndef O_CLOEXEC
+#define O_CLOEXEC _O_BINARY
+#endif
+#ifndef O_BINARY
+#define O_BINARY _O_BINARY
+#endif
+using ssize_t = intptr_t;
+// POSIX positional I/O has no CRT equivalent; a seek and a transfer is
+// enough for the overlapped path (one file position per descriptor, as in
+// Windows' own ReadFile/WriteFile).
+inline ssize_t pread(int fd, void* buf, size_t n, int64_t off) {
+  if (lseek(fd, off, SEEK_SET) < 0) return -1;
+  return read(fd, buf, static_cast<unsigned>(n));
+}
+inline ssize_t pwrite(int fd, const void* buf, size_t n, int64_t off) {
+  if (lseek(fd, off, SEEK_SET) < 0) return -1;
+  return write(fd, buf, static_cast<unsigned>(n));
+}
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#endif
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <mutex>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "runtime/hle/hle.h"
@@ -118,20 +172,43 @@ std::string Resolve(const std::string& root, const std::vector<std::string>& com
     std::string next = cur + "/" + want;
     struct stat st;
     if (stat(next.c_str(), &st) != 0) {
-      if (DIR* d = opendir(cur.c_str())) {
+      std::error_code ec;
+      std::filesystem::directory_iterator it{std::filesystem::path(cur), ec};
+      if (!ec) {
         std::string lw = win32::Lower(want);
-        while (dirent* e = readdir(d)) {
-          if (win32::Lower(e->d_name) == lw) {
-            next = cur + "/" + e->d_name;
+        for (const auto& e : it) {
+          std::string name = e.path().filename().string();
+          if (win32::Lower(name) == lw) {
+            next = cur + "/" + name;
             break;
           }
         }
-        closedir(d);
       }
     }
     cur = next;
   }
   return cur;
+}
+
+// FindFirstFile's mask: '*' and '?' (patterns here are already lower-cased).
+bool WildcardMatch(const std::string& pat, const std::string& name) {
+  size_t p = 0, n = 0, star = std::string::npos, mark = 0;
+  while (n < name.size()) {
+    if (p < pat.size() && (pat[p] == '?' || pat[p] == name[n])) {
+      p++;
+      n++;
+    } else if (p < pat.size() && pat[p] == '*') {
+      star = p++;
+      mark = n;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      n = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (p < pat.size() && pat[p] == '*') p++;
+  return p == pat.size();
 }
 
 }  // namespace
@@ -403,7 +480,7 @@ int FdOf(uint64_t h) {
 // the transfer, as for a handle opened without FILE_FLAG_OVERLAPPED.
 constexpr uint32_t kErrorHandleEof = 38, kStatusEndOfFile = 0xC0000011;
 uint64_t OverlappedTransfer(int fd, gaddr buf, uint32_t n, gaddr out, gaddr ovl, bool write) {
-  const off_t at = off_t(uint64_t(Rd32(ovl + 8)) | uint64_t(Rd32(ovl + 12)) << 32);
+  const int64_t at = int64_t(uint64_t(Rd32(ovl + 8)) | uint64_t(Rd32(ovl + 12)) << 32);
   lazy::Touch(buf, n);
   ssize_t r = n ? (write ? pwrite(fd, GPtr(buf), n, at) : pread(fd, GPtr(buf), n, at)) : 0;
   if (r < 0) {
@@ -483,7 +560,7 @@ HLE("kernel32.dll", ReadFileEx, 5) {
     SetLastError(kErrorInvalidHandle);
     return 0;
   }
-  off_t at = off_t(uint64_t(Rd32(ovl + 8)) | uint64_t(Rd32(ovl + 12)) << 32);
+  int64_t at = int64_t(uint64_t(Rd32(ovl + 8)) | uint64_t(Rd32(ovl + 12)) << 32);
   lazy::Touch(buf, n);
   ssize_t r = n ? pread(fd, GPtr(buf), n, at) : 0;
   if (r < 0) {
@@ -544,7 +621,7 @@ HLE64("kernel32.dll", SetFilePointer, 4) {
     SetLastError(kErrorInvalidHandle);
     return 0xFFFFFFFF;
   }
-  off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+  int64_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
   if (r < 0) {
     SetLastError(kErrorInvalidParameter);
     return 0xFFFFFFFF;
@@ -568,7 +645,7 @@ HLE64("kernel32.dll", SetFilePointerEx, 5) {
     SetLastError(kErrorInvalidHandle);
     return 0;
   }
-  off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+  int64_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
   if (r < 0) {
     SetLastError(kErrorInvalidParameter);
     return 0;
@@ -582,7 +659,7 @@ HLE64("kernel32.dll", SetFilePointerEx, 5) {
 
 HLE("kernel32.dll", SetEndOfFile, 1) {
   int fd = FdOf(Arg(c, 0));
-  off_t pos = fd < 0 ? -1 : lseek(fd, 0, SEEK_CUR);
+  int64_t pos = fd < 0 ? -1 : lseek(fd, 0, SEEK_CUR);
   if (pos < 0 || ftruncate(fd, pos) != 0) {
     SetLastError(fd < 0 ? kErrorInvalidHandle : ErrnoToWin(errno));
     return 0;
@@ -911,14 +988,15 @@ uint32_t FindFirstFile(Ctx& c, const std::string& guest_pattern, bool wide) {
   if (lmask == "*.*") lmask = "*";
   std::set<std::string> seen;  // lower case: the overlay hides the install
   for (const std::string& hdir : HostDirs(gdir)) {
-    DIR* d = opendir(hdir.c_str());
-    if (!d) continue;
-    while (dirent* e = readdir(d)) {
-      std::string ln = Lower(e->d_name);
-      if (fnmatch(lmask.c_str(), ln.c_str(), 0) == 0 && seen.insert(ln).second)
-        f->entries.push_back({hdir, e->d_name});
+    std::error_code ec;
+    std::filesystem::directory_iterator it{std::filesystem::path(hdir), ec};
+    if (ec) continue;
+    for (const auto& e : it) {
+      const std::string name = e.path().filename().string();
+      std::string ln = Lower(name);
+      if (WildcardMatch(lmask, ln) && seen.insert(ln).second)
+        f->entries.push_back({hdir, name});
     }
-    closedir(d);
   }
   if (f->entries.empty()) {
     SetLastError(kErrorFileNotFound);

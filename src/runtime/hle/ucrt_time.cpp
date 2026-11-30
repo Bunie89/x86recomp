@@ -15,6 +15,7 @@
 #include "runtime/hle/kernel32_state.h"
 #include "runtime/hle/ucrt.h"
 #include "runtime/log.h"
+#include "runtime/platform.h"
 #include "runtime/runtime.h"
 
 namespace recomp::hle {
@@ -32,9 +33,7 @@ void Fail(int e) { Wr32(GuestErrno(), uint32_t(e)); }
 
 int64_t LocalOffset() {
   std::time_t now = std::time(nullptr);
-  std::tm t{};
-  localtime_r(&now, &t);
-  return t.tm_gmtoff;
+  return platform::LocalUtcOffsetSeconds(now);
 }
 
 void PutTm(gaddr p, const std::tm& t) {
@@ -55,7 +54,7 @@ std::tm GetTm(gaddr p) {
 std::tm Utc(int64_t t) {
   std::time_t h = std::time_t(t);
   std::tm r{};
-  gmtime_r(&h, &r);
+  platform::GmTime(h, &r);
   return r;
 }
 
@@ -129,7 +128,7 @@ HLE64("ucrtbase.dll", _gmtime64_s, kCdecl) {
 HLE64("ucrtbase.dll", _mkgmtime64, kCdecl) {
   gaddr p = Arg(c, 0);
   std::tm t = GetTm(p);
-  int64_t r = int64_t(timegm(&t));
+  int64_t r = int64_t(platform::TimeGm(&t));
   if (r < 0 || r > kMaxTime64) {
     Fail(EINVAL);
     return uint64_t(-1);

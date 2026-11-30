@@ -12,13 +12,28 @@
 // synchronises opens a GuestSyncPoint, which makes the call a full
 // barrier as on Windows (see kernel32_state.h).
 
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/stat.h>
+
+#include <cstdint>
+#define close _close
+#define dup _dup
+#define fstat _fstat64
+#define stat _stat64
+#define read _read
+#define write _write
+#define lseek _lseeki64
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <typeinfo>
@@ -777,8 +792,11 @@ HLE("kernel32.dll", Process32First, 2) { return 0; }
 HLE("kernel32.dll", Process32Next, 2) { return 0; }
 
 // ---- file mappings ------------------------------------------------------------
-// Views are mapped straight into the guest arena with mmap(MAP_FIXED), so a
-// view of a large archive costs address space, not memory.
+// POSIX maps views straight into the guest arena with mmap(MAP_FIXED), so a
+// view of a large archive costs address space, not memory. Windows has no
+// equivalent for a subrange of a VirtualAlloc reservation without
+// placeholder reservations, so a view is read into the arena and written
+// back on unmap for the writable case (single-process semantics).
 
 struct MappingObject : KObject {
   MappingObject() : KObject(Type::Mapping) {}
@@ -791,8 +809,14 @@ struct MappingObject : KObject {
   }
 };
 
+struct ViewInfo {
+  int fd = -1;       // Windows writable views: duplicate for write-back
+  uint64_t offset = 0;
+  uint32_t size = 0;
+};
+
 std::mutex g_views_mu;
-std::set<uint32_t> g_views;  // guest bases of file views
+std::map<uint32_t, ViewInfo> g_views;  // guest bases of file views
 
 HLE("kernel32.dll", CreateFileMappingA, 6) {
   uint32_t file = Arg(c, 0), prot = Arg(c, 2), size_hi = Arg(c, 3),
@@ -845,17 +869,60 @@ uint32_t MapView(uint32_t h, uint32_t access, uint32_t off_hi, uint32_t off_lo,
     if (want_base) return 0;
     return m->anon_base + uint32_t(off);
   }
-  if (!size) size = uint32_t(m->size - off);
+  if (off > m->size) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  if (!size) {
+    const uint64_t left = m->size - off;
+    if (left > UINT32_MAX) {
+      SetLastError(kErrorInvalidParameter);
+      return 0;
+    }
+    size = uint32_t(left);
+  }
+  if (uint64_t(off) + size > m->size) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
   uint32_t base = g_proc->vm.Reserve(want_base, size);
   if (!base) {
     SetLastError(kErrorNotEnoughMemory);
     return 0;
   }
   bool write = (access & 0x2) && m->writable;  // FILE_MAP_WRITE
+  ViewInfo v{};
+  v.offset = off;
+  v.size = size;
+#if defined(_WIN32)
+  // Read the file into the arena; writable views are written back on
+  // unmap. Copy-on-write and read views are private.
+  g_proc->mem.Commit(base, size, write ? Prot::RW : Prot::R);
+  if (lseek(m->fd, int64_t(off), SEEK_SET) < 0) {
+    g_proc->vm.Release(base, false);
+    SetLastError(kErrorAccessDenied);
+    return 0;
+  }
+  uint8_t* dst = GPtr(base);
+  uint32_t left = size;
+  while (left) {
+    const unsigned chunk = left < (1u << 20) ? left : (1u << 20);
+    const int r = read(m->fd, dst, chunk);
+    if (r < 0) {
+      g_proc->vm.Release(base, false);
+      SetLastError(kErrorAccessDenied);
+      return 0;
+    }
+    if (r == 0) break;  // EOF: the rest stays zero
+    dst += r;
+    left -= uint32_t(r);
+  }
+  if (write) v.fd = dup(m->fd);
+#else
   // Copy-on-write (FILE_MAP_COPY) and read views are private; write views
   // are shared with the file.
   int flags = MAP_FIXED | (write ? MAP_SHARED : MAP_PRIVATE);
-  void* p = mmap(GPtr(base), size, PROT_READ | PROT_WRITE, flags, m->fd, off_t(off));
+  void* p = mmap(GPtr(base), size, PROT_READ | PROT_WRITE, flags, m->fd, int64_t(off));
   if (p == MAP_FAILED) {
     g_proc->vm.Release(base);
     SetLastError(kErrorAccessDenied);
@@ -864,8 +931,9 @@ uint32_t MapView(uint32_t h, uint32_t access, uint32_t off_hi, uint32_t off_lo,
   // Tell the page table these guest pages are committed (the host pages
   // are already accessible through the file mapping).
   g_proc->mem.Commit(base, size, write ? Prot::RW : Prot::R);
+#endif
   std::lock_guard<std::mutex> l(g_views_mu);
-  g_views.insert(base);
+  g_views[base] = v;
   return base;
 }
 
@@ -880,12 +948,32 @@ HLE("kernel32.dll", MapViewOfFileEx, 6) {
 
 HLE("kernel32.dll", UnmapViewOfFile, 1) {
   uint32_t base = Arg(c, 0);
+  ViewInfo v{};
   {
     std::lock_guard<std::mutex> l(g_views_mu);
-    if (!g_views.erase(base)) return 1;  // pagefile views: nothing to do
+    auto it = g_views.find(base);
+    if (it == g_views.end()) return 1;  // pagefile views: nothing to do
+    v = it->second;
+    g_views.erase(it);
   }
-  // Release replaces the file mapping with an inaccessible anonymous one.
-  // Don't zero first: the pages are discarded and may be read-only.
+#if defined(_WIN32)
+  if (v.fd >= 0) {
+    if (lseek(v.fd, int64_t(v.offset), SEEK_SET) >= 0) {
+      const uint8_t* src = GPtr(base);
+      uint32_t left = v.size;
+      while (left) {
+        const unsigned chunk = left < (1u << 20) ? left : (1u << 20);
+        const int w = write(v.fd, src, chunk);
+        if (w <= 0) break;
+        src += w;
+        left -= uint32_t(w);
+      }
+    }
+    close(v.fd);
+  }
+#endif
+  // Release replaces the view with inaccessible anonymous pages. Don't
+  // zero first: the pages are discarded (and were written back above).
   g_proc->vm.Release(base, false);
   return 1;
 }

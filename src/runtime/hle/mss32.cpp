@@ -28,7 +28,23 @@
 
 #include "runtime/hle/mss32.h"
 
+#if defined(_WIN32)
+#include <io.h>
+
+#include <cstdint>
+#include <cstdio>
+#define lseek _lseeki64
+using ssize_t = intptr_t;
+inline ssize_t pread(int fd, void* buf, size_t n, int64_t off) {
+  const int64_t cur = _lseeki64(fd, 0, SEEK_CUR);
+  if (_lseeki64(fd, off, SEEK_SET) < 0) return -1;
+  const int r = _read(fd, buf, static_cast<unsigned>(n));
+  if (cur >= 0) _lseeki64(fd, cur, SEEK_SET);
+  return r;
+}
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -1479,7 +1495,7 @@ HLE_NAMED("mss32.dll", "_AIL_open_stream@12", AIL_open_stream, 3) {
   if (skip >= 2 && skip != std::string::npos &&
       std::sscanf(name.c_str() + skip, "%u,%u", &fh, &len) == 2) {
     int fd = HostFileFd(fh);
-    off_t at = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : -1;
+    int64_t at = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : -1;
     if (at >= 0) {
       bytes->resize(len);
       ssize_t got = pread(fd, bytes->data(), len, at);

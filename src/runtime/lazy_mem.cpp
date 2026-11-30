@@ -1,6 +1,16 @@
 #include "runtime/lazy_mem.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -42,10 +52,20 @@ Region::~Region() = default;
 
 void Region::SetAccess(gaddr lo, gaddr hi, bool accessible) {
   if (hi <= lo) return;
+#if defined(_WIN32)
+  DWORD old = 0;
+  if (!VirtualProtect(mem_.ptr(lo), SIZE_T(hi - lo),
+                      accessible ? PAGE_READWRITE : PAGE_NOACCESS, &old)) {
+    std::fprintf(stderr, "lazy::Region VirtualProtect failed (%lu)\n",
+                 static_cast<unsigned long>(GetLastError()));
+    std::abort();
+  }
+#else
   if (mprotect(mem_.ptr(lo), hi - lo, accessible ? PROT_READ | PROT_WRITE : PROT_NONE)) {
     std::perror("lazy::Region mprotect");
     std::abort();
   }
+#endif
 }
 
 void Register(Region* r) {
