@@ -427,7 +427,7 @@ std::shared_ptr<const hlsl::Program> ReadTranslated(const std::vector<uint32_t>&
 
 // Replaces a whole level's pixels (rows of `pitch` bytes, in the
 // texture's format) and uploads them: D3DX loaders.
-void FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
+bool FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
                uint32_t pitch);
 
 }  // namespace recomp::d3d9

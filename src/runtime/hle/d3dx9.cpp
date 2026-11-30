@@ -249,7 +249,11 @@ uint32_t CreateFromMemory(Ctx& c, bool cube, uint32_t device, uint32_t src, uint
     std::vector<uint8_t> generated;
     for (uint32_t i = 0; i < img.levels; i++) {
       uint32_t lw = std::max(1u, w >> i), lh = std::max(1u, h >> i);
-      if (i < want) FillLevel(*t, face, i, q, gfx::RowPitch(f, lw));
+      if (i < want && !FillLevel(*t, face, i, q, gfx::RowPitch(f, lw))) {
+        com::Release(tex);
+        Wr32(out, 0);
+        return E_OUTOFMEMORY;
+      }
       if (i + 1 == img.levels && want > img.levels)
         generated.assign(q, q + LevelSize(f, lw, lh));
       q += LevelSize(f, lw, lh);
@@ -257,7 +261,11 @@ uint32_t CreateFromMemory(Ctx& c, bool cube, uint32_t device, uint32_t src, uint
     for (uint32_t i = img.levels; i < want; i++) {
       uint32_t pw = std::max(1u, w >> (i - 1)), ph = std::max(1u, h >> (i - 1));
       generated = Downsample(generated.data(), pw, ph, f);
-      FillLevel(*t, face, i, generated.data(), gfx::RowPitch(f, std::max(1u, w >> i)));
+      if (!FillLevel(*t, face, i, generated.data(), gfx::RowPitch(f, std::max(1u, w >> i)))) {
+        com::Release(tex);
+        Wr32(out, 0);
+        return E_OUTOFMEMORY;
+      }
     }
   }
   Wr32(out, tex);

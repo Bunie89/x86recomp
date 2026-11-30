@@ -549,59 +549,70 @@ uint32_t NewTexture(Device& d, uint32_t device, bool cube, uint32_t w, uint32_t 
   return D3D_OK;
 }
 
-void FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
+bool FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
                uint32_t pitch) {
   Texture::Level& l = t.At(face, level);
-  if (!LevelMem(t, l)) {
-    // No guest memory for the lock shadow: the GPU side straight from
-    // `src` (a lock later tries for a shadow again). A known limit under
-    // memory pressure: that shadow starts zeroed, not with these texels,
-    // so unlocking the whole rect uploads zeros where the game did not
-    // write.
-    if (t.tex) {
-      gfx::Device* g = DeviceOf(t.device)->gfx.get();
-      const gfx::Rect r{0, 0, int32_t(l.w), int32_t(l.h)};
-      if (t.cube)
-        g->UpdateCubeTexture(t.tex, int(face), int(level), r, src, pitch);
-      else
-        g->UpdateTexture(t.tex, int(level), r, src, pitch);
-    }
-    return;
-  }
-  RenameLevelIfInUse(t, l);
+  if (!LevelMem(t, l) || !RenameLevelIfInUse(t, l)) return false;
   uint32_t row = gfx::RowPitch(t.fmt, l.w), rows = gfx::RowCount(t.fmt, l.h);
   for (uint32_t y = 0; y < rows; y++)
     std::memcpy(GPtr(l.mem + y * l.pitch), src + size_t(y) * pitch, row);
   if (t.tex) UploadLevel(t, face, level, {0, 0, int32_t(l.w), int32_t(l.h)});
+  return true;
 }
 
-// IDirect3DDevice9::UpdateTexture(src, dst): every level of a SYSTEMMEM
-// texture to the matching level of a DEFAULT one (a source with more levels
-// gives its smaller ones: level i of the destination is level i + extra of
-// the source). Uploaded from the source's memory directly, without a lock
-// shadow on the destination (texture streaming would keep a second copy of
-// everything in the guest's address space). Dirty regions are not tracked:
-// whole levels are sent.
+// UpdateTexture: matching SYSTEMMEM levels to DEFAULT levels. Dirty
+// rectangles are not tracked yet; upload complete initialized levels.
+// Keep existing destination shadows coherent and allocate shadows for
+// dynamic textures, which may be locked after the upload.
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateTexture", D3DDev9_UpdateTexture, 3) {
   Texture* src = com::As<Texture>(hle::Arg(c, 1));
   Texture* dst = com::As<Texture>(hle::Arg(c, 2));
-  if (!src || !dst || src->cube != dst->cube || src->fmt != dst->fmt ||
+  if (!src || !dst || src->device != hle::Arg(c, 0) || dst->device != hle::Arg(c, 0) ||
+      src->cube != dst->cube || src->format != dst->format || !dst->tex ||
       src->pool != D3DPOOL_SYSTEMMEM || dst->pool != D3DPOOL_DEFAULT ||
-      src->levels < dst->levels)
+      (dst->usage & D3DUSAGE_DEPTHSTENCIL) || src->levels < dst->levels ||
+      (src->usage & D3DUSAGE_AUTOGENMIPMAP))
     return D3DERR_INVALIDCALL;
-  const uint32_t extra = src->levels - dst->levels;
-  const uint32_t levels = (dst->usage & D3DUSAGE_AUTOGENMIPMAP) ? 1 : dst->levels;
+  // Match the destination top-level dimensions, not just the number
+  // of levels: truncated chains can have the same top-level size.
+  uint32_t extra = 0;
+  while (extra < src->levels &&
+         (src->At(0, extra).w != dst->width || src->At(0, extra).h != dst->height))
+    ++extra;
+  const uint32_t levels = dst->levels;
+  if (extra >= src->levels || levels > src->levels - extra) return D3DERR_INVALIDCALL;
+  for (uint32_t face = 0; face < dst->Faces(); ++face)
+    for (uint32_t level = 0; level < levels; ++level) {
+      const auto& s = src->At(face, level + extra);
+      const auto& d = dst->At(face, level);
+      if (s.locked || d.locked || s.w != d.w || s.h != d.h) return D3DERR_INVALIDCALL;
+    }
+  // Allocate/rename all required shadows before any GPU uploads.
+  for (uint32_t face = 0; face < dst->Faces(); ++face)
+    for (uint32_t level = 0; level < levels; ++level) {
+      auto& d = dst->At(face, level);
+      const auto& s = src->At(face, level + extra);
+      if (!s.mem) continue;  // no initialized source pixels
+      if ((d.mem || (dst->usage & D3DUSAGE_DYNAMIC)) &&
+          (!LevelMem(*dst, d) || !RenameLevelIfInUse(*dst, d))) return E_OUTOFMEMORY;
+    }
   gfx::Device* g = DeviceOf(dst->device)->gfx.get();
-  for (uint32_t face = 0; face < dst->Faces(); face++)
-    for (uint32_t level = 0; level < levels; level++) {
-      const Texture::Level& s = src->At(face, level + extra);
-      const Texture::Level& d = dst->At(face, level);
-      if (!s.mem || s.w != d.w || s.h != d.h) continue;  // never written
+  for (uint32_t face = 0; face < dst->Faces(); ++face)
+    for (uint32_t level = 0; level < levels; ++level) {
+      const auto& s = src->At(face, level + extra);
+      auto& d = dst->At(face, level);
+      if (!s.mem) continue;
       const gfx::Rect r{0, 0, int32_t(d.w), int32_t(d.h)};
-      if (dst->cube)
+      if (d.mem) {
+        const uint32_t row = gfx::RowPitch(dst->fmt, d.w);
+        for (uint32_t y = 0; y < gfx::RowCount(dst->fmt, d.h); ++y)
+          std::memcpy(GPtr(d.mem + y * d.pitch), GPtr(s.mem + y * s.pitch), row);
+        UploadLevel(*dst, face, level, r);
+      } else if (dst->cube) {
         g->UpdateCubeTexture(dst->tex, int(face), int(level), r, GPtr(s.mem), s.pitch);
-      else
+      } else {
         g->UpdateTexture(dst->tex, int(level), r, GPtr(s.mem), s.pitch);
+      }
     }
   return D3D_OK;
 }
@@ -644,6 +655,8 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
   const uint32_t block_bytes = gfx::RowPitch(fmt, block);
   const uint8_t* input = GPtr(memory + area.top / block * pitch +
                               area.left / block * block_bytes);
+  if (!to.mem && (dst->texture->usage & D3DUSAGE_DYNAMIC) &&
+      !LevelMem(*dst->texture, to)) return E_OUTOFMEMORY;
   if (!to.mem) {
     // As in UpdateTexture, do not allocate a shadow for a GPU-only upload.
     // The backend consumes/copies SYSTEMMEM input during the call.
