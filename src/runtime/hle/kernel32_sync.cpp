@@ -699,6 +699,8 @@ HLE("kernel32.dll", SetThreadPriority, 2) {
   return 1;
 }
 HLE("kernel32.dll", SetThreadPriorityBoost, 2) { return 1; }
+// The host scheduler picks the ideal processor; report the previous one.
+HLE("kernel32.dll", SetThreadIdealProcessor, 2) { return 0; }
 
 HLE("kernel32.dll", SwitchToThread, 0) {
   if (perf::On()) perf::CountPoll(perf::Poll::kSwitchToThread, Caller(c));

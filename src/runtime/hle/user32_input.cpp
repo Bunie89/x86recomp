@@ -406,6 +406,7 @@ HLE("user32.dll", RegisterWindowMessageA, 1) {
 // Cursors and icons: opaque handles; the visible cursor is SDL's.
 HLE("user32.dll", LoadCursorA, 2) { return 0x00010000u | (Arg(c, 1) & 0xFFFF); }
 HLE("user32.dll", LoadIconA, 2) { return 0x00020000u | (Arg(c, 1) & 0xFFFF); }
+HLE("user32.dll", LoadIconW, 2) { return 0x00020000u | (Arg(c, 1) & 0xFFFF); }
 
 // Images are opaque handles too: nothing is drawn through GDI. A file
 // (LR_LOADFROMFILE) must exist, as the game may check for the splash

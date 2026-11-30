@@ -3131,6 +3131,16 @@ void InsnEmitter::Emit() {
       L("{ const uint32_t v = ::recomp::lift::Rd<uint32_t>(B, esp); esp += 4;");
       L("  ::recomp::UnpackEFlags(F, v); c.eflags = (c.eflags & ~0x240400u) | (v & 0x240400u); }");
       return;
+    // 66 9C / 66 9D: a word push moves ESP by two and the word pop writes
+    // only the low 16 EFLAGS bits, so AC and ID (bits 18 and 21) survive.
+    case ZYDIS_MNEMONIC_PUSHF:
+      L("{ const uint16_t v = uint16_t(::recomp::lift::MergeEFlags(c.eflags, F, 0x8D5u));");
+      L("  esp -= 2; ::recomp::lift::Wr<uint16_t>(B, esp, v); }");
+      return;
+    case ZYDIS_MNEMONIC_POPF:
+      L("{ const uint32_t v = ::recomp::lift::Rd<uint16_t>(B, esp); esp += 2;");
+      L("  ::recomp::UnpackEFlags(F, v); c.eflags = (c.eflags & ~0x400u) | (v & 0x400u); }");
+      return;
     case ZYDIS_MNEMONIC_XCHG:
       if (IsMem(0) || IsMem(1)) {
         int mi = IsMem(0) ? 0 : 1, ri = 1 - mi;

@@ -2183,10 +2183,26 @@ HLE("user32.dll", SendMessageA, 4) {
   return Send(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3));
 }
 
+HLE("user32.dll", SendMessageW, 4) {
+  uint32_t r;
+  if (Game().send_message && Game().send_message(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3), &r))
+    return r;
+  return Send(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3));
+}
+
 HLE("user32.dll", DispatchMessageA, 1) {
   uint32_t m = Arg(c, 0);
   uint32_t hwnd = Rd32(m), msg = Rd32(m + 4);
   // WM_TIMER from a timer with a TIMERPROC goes to the procedure.
+  if (msg == WM_TIMER && Rd32(m + 12))
+    return CallGuest(c, Rd32(m + 12), {hwnd, msg, Rd32(m + 8), Rd32(m + 16)});
+  if (!hwnd) return 0;
+  return Send(hwnd, msg, Rd32(m + 8), Rd32(m + 12));
+}
+
+HLE("user32.dll", DispatchMessageW, 1) {
+  uint32_t m = Arg(c, 0);
+  uint32_t hwnd = Rd32(m), msg = Rd32(m + 4);
   if (msg == WM_TIMER && Rd32(m + 12))
     return CallGuest(c, Rd32(m + 12), {hwnd, msg, Rd32(m + 8), Rd32(m + 16)});
   if (!hwnd) return 0;
@@ -2741,6 +2757,50 @@ HLE("user32.dll", EndPaint, 2) { return 1; }
 HLE("user32.dll", FillRect, 3) { return 1; }
 HLE("user32.dll", DrawTextA, 5) { return 16; }
 HLE("user32.dll", DrawFrameControl, 4) { return 1; }
+
+// ---- menus (contents are not modeled; a window without a system menu) ------
+// A window created without WS_SYSMENU has no system menu, so GetSystemMenu
+// returns NULL; callers accept that, as they do on Windows.
+HLE("user32.dll", GetSystemMenu, 2) { return 0; }
+HLE("user32.dll", GetMenu, 1) { return 0; }
+HLE("user32.dll", SetMenu, 2) { return 1; }
+HLE("user32.dll", DeleteMenu, 3) { return 0; }
+HLE("user32.dll", EnableMenuItem, 3) { return 0; }
+HLE("user32.dll", CheckMenuItem, 3) { return 0; }
+HLE("user32.dll", ModifyMenuA, 5) { return 0; }
+HLE("user32.dll", ModifyMenuW, 5) { return 0; }
+HLE("user32.dll", AppendMenuA, 4) { return 0; }
+HLE("user32.dll", AppendMenuW, 4) { return 0; }
+HLE("user32.dll", InsertMenuA, 5) { return 0; }
+HLE("user32.dll", InsertMenuW, 5) { return 0; }
+HLE("user32.dll", RemoveMenu, 3) { return 0; }
+HLE("user32.dll", DestroyMenu, 1) { return 1; }
+HLE("user32.dll", CreatePopupMenu, 0) { return 0; }
+HLE("user32.dll", GetSubMenu, 2) { return 0; }
+HLE("user32.dll", TrackPopupMenu, 7) { return 0; }
+HLE("user32.dll", DrawMenuBar, 1) { return 1; }
+HLE("user32.dll", SetMenuDefaultItem, 3) { return 0; }
+HLE("user32.dll", LoadAcceleratorsA, 2) { return 0; }
+HLE("user32.dll", LoadAcceleratorsW, 2) { return 0; }
+
+// ---- IMM32 (no input method; every context is absent) ----------------------
+HLE("imm32.dll", ImmGetDefaultIMEWnd, 1) { return 0; }
+HLE("imm32.dll", ImmGetContext, 1) { return 0; }
+HLE("imm32.dll", ImmReleaseContext, 2) { return 1; }
+HLE("imm32.dll", ImmAssociateContext, 2) { return 0; }
+HLE("imm32.dll", ImmAssociateContextEx, 3) { return 1; }
+HLE("imm32.dll", ImmGetConversionStatus, 3) {
+  if (Arg(c, 1)) Wr32(Arg(c, 1), 0);
+  if (Arg(c, 2)) Wr32(Arg(c, 2), 0);
+  return 0;
+}
+HLE("imm32.dll", ImmNotifyIME, 4) { return 0; }
+HLE("imm32.dll", ImmSetOpenStatus, 2) { return 0; }
+HLE("imm32.dll", ImmGetOpenStatus, 1) { return 0; }
+HLE("imm32.dll", ImmSetCompositionStringA, 6) { return 0; }
+HLE("imm32.dll", ImmGetCompositionStringA, 4) { return 0; }
+HLE("imm32.dll", ImmGetCompositionStringW, 4) { return 0; }
+HLE("imm32.dll", ImmGetCandidateListW, 4) { return 0; }
 
 // ---- clipboard (not wired to the host yet) --------------------------------------------
 

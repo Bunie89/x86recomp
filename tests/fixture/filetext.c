@@ -22,6 +22,8 @@ __declspec(dllimport) int __stdcall DeleteFileA(const char* path);
 __declspec(dllimport) DWORD __stdcall GetPrivateProfileStringA(
     const char* section, const char* key, const char* fallback, char* destination,
     DWORD capacity, const char* path);
+__declspec(dllimport) int __stdcall WritePrivateProfileStringA(
+    const char* section, const char* key, const char* value, const char* path);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) __attribute__((noreturn)) void __stdcall ExitThread(DWORD code);
 
@@ -67,6 +69,13 @@ __attribute__((always_inline)) static inline void check_profile(void) {
       GetLastError() != 2 || g_profile_value[0] != 'o' ||
       g_profile_value[1] != 'n' || g_profile_value[2] != '\0')
     ExitThread(18);
+
+  // A global flush (every name null) succeeds; a named refresh of a file
+  // with no profile mapping reports that the file is missing.
+  if (!WritePrivateProfileStringA(0, 0, 0, 0)) ExitThread(19);
+  if (WritePrivateProfileStringA(0, 0, 0, g_profile_path) != 0 ||
+      GetLastError() != 2)
+    ExitThread(20);
 }
 
 __declspec(noreturn) void entry(void) {

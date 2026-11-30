@@ -790,8 +790,8 @@ HLE64("kernel32.dll", GetFileInformationByHandle, 2) {
 // GetPrivateProfileStringA reads the guest's .ini files (Windows'
 // GetPrivateProfileString): sections and keys compare case-insensitively
 // (ASCII), surrounding spaces and tabs are trimmed, a value may be quoted.
-// Writing (WritePrivateProfileStringA) and enumeration (null section or
-// key) are not implemented.
+// Writing is limited to the global flush used to refresh a profile cache;
+// profile edits and enumeration (null section or key) are unsupported.
 std::string_view TrimProfile(std::string_view s) {
   const size_t first = s.find_first_not_of(" \t");
   if (first == std::string_view::npos) return {};
@@ -867,6 +867,16 @@ HLE64("kernel32.dll", GetPrivateProfileStringA, 6) {
   if (copied) std::memcpy(GPtr(buffer), value.data(), copied);
   *GPtr(buffer + copied) = 0;
   return uint32_t(copied);
+}
+
+HLE64("kernel32.dll", WritePrivateProfileStringA, 4) {
+  if (Arg(c, 0) || Arg(c, 1) || Arg(c, 2))
+    FatalF("WritePrivateProfileStringA profile edits are unsupported");
+  // The guest profile mapping cache is empty. A named refresh reports a
+  // missing mapping, while a global flush succeeds.
+  if (!Arg(c, 3)) return 1;
+  SetLastError(kErrorFileNotFound);
+  return 0;
 }
 
 HLE("kernel32.dll", SetFileAttributesA, 2) { return 1; }

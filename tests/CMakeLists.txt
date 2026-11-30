@@ -255,10 +255,12 @@ add_test(NAME guest_memory COMMAND guest_memory_test)
 # runtime_fixture: self-contained 32-bit PEs (built with an i686 MinGW
 # cross compiler) lifted at build time and run through the Windows x64
 # host runtime. Each reaches the entry point, calls HLE imports, and exits
-# with 42. `exit` calls ExitThread; `mapping` exercises file I/O and an
-# in-arena file-mapping view; `filetext` checks binary CRLF reads and seeks;
-# `sections` places its entry in a second executable section and jumps
-# indirectly into .text.
+# with 42. `exit` checks the 16-bit PUSHF/POPF forms and the
+# KUSER_SHARED_DATA page, then calls ExitThread; `mapping` exercises file
+# I/O and an in-arena file-mapping view; `filetext` checks binary CRLF
+# reads and seeks, INI reads and the global profile flush; `sections`
+# places its entry in a second executable section and jumps indirectly
+# into .text.
 #
 # ONLY lists the addresses to lift (default: the usual .text entry at
 # 0x401000); LDFLAGS are extra linker options for fixtures with a custom

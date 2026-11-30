@@ -270,6 +270,9 @@ uint32_t GuestProcessorCount();
 inline constexpr uint32_t kPebVa = 0x7FFDF000;
 inline constexpr uint32_t kTebTop = 0x7FFDE000;
 inline constexpr uint32_t kTebStride = 0x1000;
+// The read-only page every 32-bit Windows process sees at the top of the
+// address space (interrupt time, system time, version fields).
+inline constexpr uint32_t kUserSharedData = 0x7FFE0000;
 
 // x64 guests (ARCHITECTURE.md, "64-bit guests"): a 64 GiB arena with
 // nothing below 4 GiB. From the top: the thunks (pe_image.h), the pseudo

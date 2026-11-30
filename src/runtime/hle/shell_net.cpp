@@ -70,6 +70,8 @@ HLE("shell32.dll", ShellExecuteExA, 1) {
   SetLastError(2);
   return 0;
 }
+// DragAcceptFiles(hwnd, accept): file drops are not forwarded to the guest.
+HLE("shell32.dll", DragAcceptFiles, 2) { return 0; }
 
 // ---- shlwapi path helpers -------------------------------------------------------
 

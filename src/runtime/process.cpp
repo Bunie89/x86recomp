@@ -410,6 +410,7 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
   Process& p = *g_proc;
   p.game = game;
   p.game_dir = game_dir;
+  g_trace = Env("TRACE") != nullptr;
   const char* runs = Env("X87_RUNS");
   x87::run::g_enabled = !(runs && runs[0] == '0');
   const char* doubles = Env("X87_DOUBLE");
@@ -488,6 +489,13 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
     Wr32(kPebVa + 0xA8, 1);      // OSMinorVersion
     Wr16(kPebVa + 0xAC, 2600);   // OSBuildNumber
     Wr32(kPebVa + 0xB0, 2);      // OSPlatformId: VER_PLATFORM_WIN32_NT
+    // KUSER_SHARED_DATA: code that samples the interrupt/system time reads
+    // this page even when it never calls an API. A fixed base keeps the
+    // guest deterministic.
+    p.mem.Commit(kUserSharedData, 0x1000, Prot::RW);
+    Wr32(kUserSharedData + 0x08, 0x12345678);  // InterruptTime.LowPart
+    Wr32(kUserSharedData + 0x14, 0x12345678);  // SystemTime.LowPart
+    p.mem.Protect(kUserSharedData, 0x1000, Prot::R);
   }
 
   // The image's TLS index: slot 0 (lifted DLLs have theirs, MapModule).
