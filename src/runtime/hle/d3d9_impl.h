@@ -108,6 +108,7 @@ struct Surface final : com::Tagged<com::TagOf("d3d9.Surface")> {
   int face = 0, level = 0;
   uint32_t mem = 0;  // Offscreen: its pixels
   uint32_t pitch = 0;
+  bool locked = false;  // Offscreen LockRect state
   ~Surface() override;
 };
 

@@ -275,11 +275,11 @@ uint32_t LevelMem(Texture& t, Texture::Level& l) {
 // an upload from it: a new block with the same contents, the old one freed
 // once that frame has finished (as BufferLock renames buffers); in the
 // process heap if the shared one is full.
-void RenameLevelIfInUse(Texture& t, Texture::Level& l) {
+bool RenameLevelIfInUse(Texture& t, Texture::Level& l) {
   Device* d = com::As<Device>(t.device);
-  if (!l.shared || !d || !d->gfx || l.gpu_use <= d->gfx->CompletedSerial()) return;
+  if (!l.shared || !d || !d->gfx || l.gpu_use <= d->gfx->CompletedSerial()) return true;
   const SharedHeap::Renamed n = RenameShared(d, l.mem, l.size, l.gpu_use, true);
-  if (!n.mem) return;
+  if (!n.mem) return false;
   if (!n.shared) {  // the process heap from now on
     CountLevel(t.pool, true, -int64_t(l.size));
     CountLevel(t.pool, false, l.size);
@@ -287,6 +287,7 @@ void RenameLevelIfInUse(Texture& t, Texture::Level& l) {
   }
   l.mem = uint32_t(n.mem);
   l.gpu_use = 0;
+  return true;
 }
 
 // Uploads `r` of a level from its lock shadow.
@@ -322,7 +323,7 @@ bool LockRectValid(const gfx::Rect& r, uint32_t w, uint32_t h, gfx::Format f) {
 // Locks a level of texture memory: rect (null = all), pitch and pointer.
 uint32_t LockLevel(Texture& t, uint32_t face, uint32_t level, uint32_t out, uint32_t rect,
                    uint32_t flags) {
-  if (level >= t.levels || face >= t.Faces()) return D3DERR_INVALIDCALL;
+  if (!out || level >= t.levels || face >= t.Faces()) return D3DERR_INVALIDCALL;
   Texture::Level& l = t.At(face, level);
   if (l.locked) return D3DERR_INVALIDCALL;
   if ((t.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) && t.pool == D3DPOOL_DEFAULT)
@@ -337,7 +338,11 @@ uint32_t LockLevel(Texture& t, uint32_t face, uint32_t level, uint32_t out, uint
     *G<D3DLOCKED_RECT>(out) = {0, 0};
     return E_OUTOFMEMORY;
   }
-  if (!(flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE))) RenameLevelIfInUse(t, l);
+  // NO_DIRTY_UPDATE suppresses dirty-region tracking, not writes to memory.
+  if (!(flags & D3DLOCK_READONLY) && !RenameLevelIfInUse(t, l)) {
+    *G<D3DLOCKED_RECT>(out) = {0, 0};
+    return E_OUTOFMEMORY;
+  }
   uint32_t off;
   if (gfx::IsCompressed(t.fmt))
     off = uint32_t(r.top / 4) * l.pitch + uint32_t(r.left / 4) * gfx::RowPitch(t.fmt, 4);
@@ -345,7 +350,7 @@ uint32_t LockLevel(Texture& t, uint32_t face, uint32_t level, uint32_t out, uint
     off = uint32_t(r.top) * l.pitch + uint32_t(r.left) * gfx::BitsPerPixel(t.fmt) / 8;
   l.locked = true;
   l.locked_rect = r;
-  l.lock_readonly = (flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)) != 0;
+  l.lock_readonly = (flags & D3DLOCK_READONLY) != 0;
   *G<D3DLOCKED_RECT>(out) = {INT(l.pitch), l.mem + off};
   return D3D_OK;
 }
@@ -596,51 +601,60 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateTexture", D3DDev9_UpdateTexture, 
   return D3D_OK;
 }
 
-// Copies a system-memory texture level to a default-pool texture level.
+// Copies a SYSTEMMEM texture level or offscreen surface to a DEFAULT
+// texture level. Preserve existing lock shadows and rename in-flight
+// shared storage before modifying it.
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 5) {
   auto* src = com::As<Surface>(hle::Arg(c, 1));
   auto* dst = com::As<Surface>(hle::Arg(c, 3));
   if (!src || !dst || src->device != hle::Arg(c, 0) || dst->device != hle::Arg(c, 0) ||
-      !src->texture || !dst->texture || src->desc.Pool != D3DPOOL_SYSTEMMEM ||
-      dst->desc.Pool != D3DPOOL_DEFAULT || src->desc.Format != dst->desc.Format)
+      src->desc.Pool != D3DPOOL_SYSTEMMEM || dst->desc.Pool != D3DPOOL_DEFAULT ||
+      src->desc.Format != dst->desc.Format || !dst->texture || !dst->texture->tex ||
+      (dst->desc.Usage & D3DUSAGE_DEPTHSTENCIL) ||
+      (src->kind != Surface::Kind::Offscreen && !src->texture))
     return D3DERR_INVALIDCALL;
 
-  Texture::Level& from = src->texture->At(src->face, src->level);
+  Texture::Level* from = src->texture ? &src->texture->At(src->face, src->level) : nullptr;
   Texture::Level& to = dst->texture->At(dst->face, dst->level);
-  if (from.locked || to.locked) return D3DERR_INVALIDCALL;
-  gfx::Rect area{0, 0, int(from.w), int(from.h)};
+  if ((from ? from->locked : src->locked) || to.locked) return D3DERR_INVALIDCALL;
+  const gfx::Format fmt = dst->texture->fmt;
+  gfx::Rect area{0, 0, int32_t(src->desc.Width), int32_t(src->desc.Height)};
   if (const uint32_t rect = hle::Arg(c, 2)) area = *G<gfx::Rect>(rect);
-  if (area.left < 0 || area.top < 0 || area.right <= area.left || area.bottom <= area.top ||
-      uint32_t(area.right) > from.w || uint32_t(area.bottom) > from.h)
+  if (!LockRectValid(area, src->desc.Width, src->desc.Height, fmt))
     return D3DERR_INVALIDCALL;
   const int width = area.right - area.left, height = area.bottom - area.top;
   const uint32_t point = hle::Arg(c, 4);
   const int x = point ? int32_t(Rd32(point)) : 0;
   const int y = point ? int32_t(Rd32(point + 4)) : 0;
-  if (x < 0 || y < 0 || uint64_t(x) + width > to.w || uint64_t(y) + height > to.h)
+  if (x < 0 || y < 0 || uint64_t(x) + width > to.w || uint64_t(y) + height > to.h ||
+      uint64_t(x) + width > INT32_MAX || uint64_t(y) + height > INT32_MAX)
     return D3DERR_INVALIDCALL;
   const gfx::Rect dest{x, y, x + width, y + height};
+  if (!LockRectValid(dest, to.w, to.h, fmt)) return D3DERR_INVALIDCALL;
 
-  const gfx::Format fmt = src->texture->fmt;
+  const uint32_t memory = from ? LevelMem(*src->texture, *from) : src->mem;
+  if (!memory) return E_OUTOFMEMORY;
+  const uint32_t pitch = from ? from->pitch : src->pitch;
   const uint32_t block = gfx::IsCompressed(fmt) ? 4 : 1;
-  if (block == 4) {
-    const auto block_aligned = [](gfx::Rect r, const Texture::Level& l) {
-      return (r.left % 4 == 0) && (r.top % 4 == 0) &&
-             (r.right % 4 == 0 || uint32_t(r.right) == l.w) &&
-             (r.bottom % 4 == 0 || uint32_t(r.bottom) == l.h);
-    };
-    if (!block_aligned(area, from) || !block_aligned(dest, to)) return D3DERR_INVALIDCALL;
-  }
-  if (!from.mem) from.mem = HeapAllocProcess(from.size, true);
-  if (!to.mem) to.mem = HeapAllocProcess(to.size, true);
   const uint32_t block_bytes = gfx::RowPitch(fmt, block);
-  const uint8_t* input = GPtr(from.mem + area.top / block * from.pitch +
+  const uint8_t* input = GPtr(memory + area.top / block * pitch +
                               area.left / block * block_bytes);
+  if (!to.mem) {
+    // As in UpdateTexture, do not allocate a shadow for a GPU-only upload.
+    // The backend consumes/copies SYSTEMMEM input during the call.
+    auto* g = DeviceOf(dst->device)->gfx.get();
+    if (dst->texture->cube)
+      g->UpdateCubeTexture(dst->texture->tex, dst->face, dst->level, dest, input, pitch);
+    else
+      g->UpdateTexture(dst->texture->tex, dst->level, dest, input, pitch);
+    return D3D_OK;
+  }
+  if (!RenameLevelIfInUse(*dst->texture, to)) return E_OUTOFMEMORY;
   uint8_t* output = GPtr(to.mem + y / block * to.pitch + x / block * block_bytes);
   const uint32_t row_bytes = gfx::RowPitch(fmt, width);
   const uint32_t rows = gfx::RowCount(fmt, height);
   for (uint32_t row = 0; row < rows; row++)
-    std::memcpy(output + size_t(row) * to.pitch, input + size_t(row) * from.pitch, row_bytes);
+    std::memcpy(output + size_t(row) * to.pitch, input + size_t(row) * pitch, row_bytes);
   UploadLevel(*dst->texture, dst->face, dst->level, dest);
   return D3D_OK;
 }
@@ -996,13 +1010,14 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetRenderTargetData", D3DDev9_GetRender
 
   uint32_t memory = 0, pitch = 0;
   if (dst->kind == Surface::Kind::Offscreen) {
+    if (dst->locked) return D3DERR_INVALIDCALL;
     memory = dst->mem;
     pitch = dst->pitch;
   } else if (dst->kind == Surface::Kind::TextureLevel && dst->texture &&
              dst->texture->pool == D3DPOOL_SYSTEMMEM) {
     Texture::Level& l = dst->texture->At(dst->face, dst->level);
     if (l.locked) return D3DERR_INVALIDCALL;
-    if (!l.mem) l.mem = HeapAllocProcess(l.size, true);
+    if (!LevelMem(*dst->texture, l)) return E_OUTOFMEMORY;
     memory = l.mem;
     pitch = l.pitch;
   } else {
@@ -1271,6 +1286,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DSurface9::LockRect", D3DSurf9_LockRect, 4) {
     FatalF("d3d9: LockRect of a %s surface not supported",
            s->kind == Surface::Kind::BackBuffer ? "back buffer" :
            s->kind == Surface::Kind::DepthStencil ? "depth stencil" : "render target");
+  if (s->locked || !s->mem || !Arg(c, 1)) return D3DERR_INVALIDCALL;
   gfx::Format f = FormatFromD3D(s->desc.Format);
   gfx::Rect r{0, 0, int32_t(s->desc.Width), int32_t(s->desc.Height)};
   if (Arg(c, 2)) r = *G<gfx::Rect>(Arg(c, 2));
@@ -1278,6 +1294,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DSurface9::LockRect", D3DSurf9_LockRect, 4) {
   uint32_t off = gfx::IsCompressed(f)
                      ? uint32_t(r.top / 4) * s->pitch + uint32_t(r.left / 4) * gfx::RowPitch(f, 4)
                      : uint32_t(r.top) * s->pitch + uint32_t(r.left) * gfx::BitsPerPixel(f) / 8;
+  s->locked = true;
   *G<D3DLOCKED_RECT>(Arg(c, 1)) = {INT(s->pitch), s->mem + off};
   return D3D_OK;
 }
@@ -1286,6 +1303,8 @@ HLE_NAMED("d3d9.dll", "IDirect3DSurface9::UnlockRect", D3DSurf9_UnlockRect, 1) {
   Surface* s = Surf(c);
   if (s->kind == Surface::Kind::TextureLevel)
     return UnlockLevel(*s->texture, uint32_t(s->face), uint32_t(s->level));
+  if (s->kind != Surface::Kind::Offscreen || !s->locked) return D3DERR_INVALIDCALL;
+  s->locked = false;
   return D3D_OK;
 }
 
