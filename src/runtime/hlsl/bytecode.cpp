@@ -114,6 +114,7 @@ class Translator {
     out_->major = major_;
     out_->minor = minor_;
     Decode();
+    ValidateControlFlow();
     Declare();
     if (!pixel_) out_->position_matrix = PositionMatrix(&out_->position_note);
     if (coverage_ && ins_.size() <= kCoverageInstructions) {
@@ -236,6 +237,46 @@ class Translator {
       ins_.push_back(std::move(in));
     }
     Fail("shader without END");
+  }
+
+  // Validate structure before recursive coverage analysis or GLSL emission.
+  // A block must not cross a subroutine boundary. Limit nesting even for
+  // shaders which the coverage analyzer otherwise elects not to inspect.
+  void ValidateControlFlow() const {
+    struct Block { uint32_t op; bool seen_else; };
+    std::vector<Block> blocks;
+    for (const Ins& in : ins_) {
+      switch (in.op) {
+        case IF: case IFC: case LOOP_: case REP:
+          if (blocks.size() >= 128) Fail("shader control flow nested too deeply");
+          blocks.push_back({in.op, false});
+          break;
+        case ELSE:
+          if (blocks.empty() || (blocks.back().op != IF && blocks.back().op != IFC) ||
+              blocks.back().seen_else) Fail("misplaced or duplicate else");
+          blocks.back().seen_else = true;
+          break;
+        case ENDIF: case ENDLOOP: case ENDREP: {
+          if (blocks.empty()) Fail("unmatched block terminator");
+          const uint32_t op = blocks.back().op;
+          if ((in.op == ENDIF && op != IF && op != IFC) ||
+              (in.op == ENDLOOP && op != LOOP_) ||
+              (in.op == ENDREP && op != REP)) Fail("mismatched block terminator");
+          blocks.pop_back();
+          break;
+        }
+        case BREAK: case BREAKC: case BREAKP:
+          if (std::none_of(blocks.begin(), blocks.end(), [](const Block& b) {
+                return b.op == LOOP_ || b.op == REP;
+              })) Fail("break outside a loop");
+          break;
+        case RET: case LABEL_:
+          if (!blocks.empty()) Fail("control block crosses subroutine boundary");
+          break;
+        default: break;
+      }
+    }
+    if (!blocks.empty()) Fail("unterminated control block");
   }
 
   // ---- the position's matrix (Program::position_matrix)

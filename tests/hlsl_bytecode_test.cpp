@@ -257,6 +257,10 @@ int BadChecks() {
       {0xFFFF0300u, IFC | (1u << 24), Src(C, 0), 0xFFFFu},
       {0xFFFE0200u, LOOP | (1u << 24), Src(AL, 0), 0xFFFFu},
       {0xFFFE0200u, REP, 0xFFFFu},
+      {0xFFFF0300u, IF | (1u << 24), Src(B, 0), ELSE, ELSE, ENDIF, 0xFFFFu},
+      {0xFFFF0300u, REP | (1u << 24), Src(I, 0), ENDLOOP, 0xFFFFu},
+      {0xFFFF0300u, BREAK, 0xFFFFu},
+      {0xFFFF0300u, IF | (1u << 24), Src(B, 0), RET, ENDIF, 0xFFFFu},
       {0xFFFE0200u, M4X4 | (2u << 24), Dst(R, 0), Src(V, 0), 0xFFFFu}};
   int failures = 0;
   for (size_t i = 0; i < bad.size(); ++i) {
