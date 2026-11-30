@@ -9,6 +9,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -204,6 +205,55 @@ int main() {
     return Fail("a clear did not reach the target");
   }
 
+  // The R16G16B16A16 UNORM upload must retain all 16 bits of each
+  // channel, not take the 8-bit BGRA conversion path.
+  using recomp::gfx::Format;
+  const auto wide = dev->CreateTexture(2, 2, 1, Format::A16B16G16R16, true);
+  if (!wide) return Fail("RGBA16 render target");
+  const uint16_t rgba[16] = {0x1234, 0x5678, 0x9abc, 0xdef0,
+                            0x0123, 0x4567, 0x89ab, 0xcdef,
+                            0x1357, 0x2468, 0xaaaa, 0x5555,
+                            0x0000, 0xffff, 0x8001, 0x0001};
+  uint16_t actual[16] = {};
+  dev->UpdateTexture(wide, 0, {0, 0, 2, 2}, rgba, 16);
+  dev->ReadBackTexture(wide, 0, {0, 0, 2, 2}, actual, 16, Format::A16B16G16R16);
+  for (int i = 0; i < 16; ++i)
+    if (actual[i] != rgba[i]) return Fail("RGBA16 upload/readback lost precision");
+  dev->FillTexture(wide, {0, 0, 2, 2}, 0x40718293u);
+  dev->ReadBackTexture(wide, 0, {0, 0, 2, 2}, actual, 16, Format::A16B16G16R16);
+  const uint16_t fill[4] = {0x7171, 0x8282, 0x9393, 0x4040};
+  for (int i = 0; i < 16; ++i)
+    if (actual[i] != fill[i % 4]) return Fail("RGBA16 fill lost channels");
+  dev->DestroyTexture(wide);
+
+  // Repeated upload/draw/target switches cross the staging ring's initial
+  // 32 MiB capacity. No CPU readback until all draws have been recorded.
+  const auto streaming = dev->CreateTexture(1024, 1024, 1, Format::A8R8G8B8, false);
+  if (!streaming) return Fail("streaming texture");
+  constexpr int kUploads = 10;
+  recomp::gfx::TextureId targets[kUploads] = {};
+  std::vector<uint32_t> pixels(1024 * 1024);
+  dev->SetTexture(0, streaming);
+  for (int i = 0; i < kUploads; ++i) {
+    targets[i] = dev->CreateTexture(64, 64, 1, Format::A8R8G8B8, true);
+    if (!targets[i]) return Fail("streaming target");
+    const uint32_t value = 0xFF000000u | uint32_t(i + 1) * 0x000b0703u;
+    std::fill(pixels.begin(), pixels.end(), value);
+    dev->UpdateTexture(streaming, 0, {0, 0, 1024, 1024}, pixels.data(), 4096);
+    dev->SetRenderTarget(targets[i], 0);
+    dev->SetViewport({0, 0, 64, 64, 0.0f, 1.0f});
+    dev->Draw(D3DPT_TRIANGLELIST, kFvf, quad, 6, sizeof(Vertex), nullptr, 0);
+  }
+  dev->SetRenderTarget(0, 0);
+  for (int i = 0; i < kUploads; ++i) {
+    uint32_t pixel = 0;
+    dev->ReadBackTexture(targets[i], 0, {32, 32, 33, 33}, &pixel, 4, Format::A8R8G8B8);
+    if (pixel != (0xFF000000u | uint32_t(i + 1) * 0x000b0703u))
+      return Fail("staging ring overwrite or upload ordering");
+    dev->DestroyTexture(targets[i]);
+  }
+  dev->SetTexture(0, 0);
+  dev->DestroyTexture(streaming);
   dev->DestroyTexture(tex);
   std::printf("gpu_frame: rendered and presented %ux%u frames\n", kWidth, kHeight);
   return 0;

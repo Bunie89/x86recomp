@@ -60,6 +60,52 @@ static void TestReadback(IDirect3DDevice9* device) {
   back->lpVtbl->Release(back);
 }
 
+// A system-memory chain's smaller mip must update a matching dynamic
+// destination, including the destination's CPU lock shadow.
+static void TestUpdateTexture(IDirect3DDevice9* device) {
+  IDirect3DTexture9 *src = 0, *dst = 0, *wrong = 0;
+  D3DLOCKED_RECT lock;
+  if (FAILED(device->lpVtbl->CreateTexture(device, 4, 4, 2, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &src, 0)) ||
+      FAILED(device->lpVtbl->CreateTexture(device, 2, 2, 1, D3DUSAGE_DYNAMIC,
+          D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dst, 0)) ||
+      FAILED(device->lpVtbl->CreateTexture(device, 3, 3, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &wrong, 0)))
+    ExitProcess(31);
+  if (FAILED(dst->lpVtbl->LockRect(dst, 0, &lock, 0, 0))) ExitProcess(32);
+  if (device->lpVtbl->UpdateTexture(device, (IDirect3DBaseTexture9*)src,
+          (IDirect3DBaseTexture9*)dst) != D3DERR_INVALIDCALL ||
+      FAILED(dst->lpVtbl->UnlockRect(dst, 0))) ExitProcess(33);
+  if (FAILED(src->lpVtbl->LockRect(src, 1, &lock, 0, 0))) ExitProcess(34);
+  {
+    int x, y;
+    for (y = 0; y < 2; ++y) {
+      DWORD* row = (DWORD*)((char*)lock.pBits + y * lock.Pitch);
+      for (x = 0; x < 2; ++x) row[x] = 0x40718293u;
+    }
+  }
+  if (device->lpVtbl->UpdateTexture(device, (IDirect3DBaseTexture9*)src,
+          (IDirect3DBaseTexture9*)dst) != D3DERR_INVALIDCALL ||
+      FAILED(src->lpVtbl->UnlockRect(src, 1))) ExitProcess(35);
+  if (device->lpVtbl->UpdateTexture(device, (IDirect3DBaseTexture9*)src,
+          (IDirect3DBaseTexture9*)wrong) != D3DERR_INVALIDCALL ||
+      FAILED(device->lpVtbl->UpdateTexture(device, (IDirect3DBaseTexture9*)src,
+          (IDirect3DBaseTexture9*)dst)) ||
+      FAILED(dst->lpVtbl->LockRect(dst, 0, &lock, 0, D3DLOCK_READONLY)))
+    ExitProcess(36);
+  {
+    int x, y;
+    for (y = 0; y < 2; ++y) {
+      const DWORD* row = (const DWORD*)((const char*)lock.pBits + y * lock.Pitch);
+      for (x = 0; x < 2; ++x) if (row[x] != 0x40718293u) ExitProcess(37);
+    }
+  }
+  dst->lpVtbl->UnlockRect(dst, 0);
+  wrong->lpVtbl->Release(wrong);
+  dst->lpVtbl->Release(dst);
+  src->lpVtbl->Release(src);
+}
+
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
                                 0, 0, 0, 0);
@@ -86,6 +132,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
   TestReadback(device);
+  TestUpdateTexture(device);
 
   // The vertex shader reads clip-space POSITION from stream 0, passes it
   // through and takes its colour from c0; the pixel shader scales it by
