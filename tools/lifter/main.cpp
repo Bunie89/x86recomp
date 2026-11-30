@@ -8,7 +8,8 @@
 //            [--flags-test OUT.cpp] (programs for tests/lift_flags_test.cpp)
 //            [--module <game.dll> --symbols DIR [--manifest FILE]
 //             [--base HEX]]...
-//            [--only VA[,VA...]]   (just these functions and their callees)
+//            [--only VA[,VA...]]   (just these functions and their callees;
+//                                   "entry" is the image's entry point)
 //            [--all-flags]   (spill every flag at calls and returns)
 //            [--flags-check] (spill every flag, report reads the analysis
 //                             would not have spilled; see lifted.h)
@@ -108,6 +109,7 @@ int main(int argc, char** argv) {
   uint64_t dump = 0;
   std::string x87_test, int_test, sse_test, flags_test;
   std::set<uint64_t> only;
+  bool only_entry = false;
   bool all_flags = false, flags_check = false, flags_table = false;
   std::set<uint64_t> flags_dump;
   for (int i = 1; i < argc; i++) {
@@ -142,7 +144,11 @@ int main(int argc, char** argv) {
       for (size_t pos = 0; pos < list.size();) {
         size_t end = list.find(',', pos);
         if (end == std::string::npos) end = list.size();
-        only.insert(std::stoull(list.substr(pos, end - pos), nullptr, 16));
+        const std::string t = list.substr(pos, end - pos);
+        if (t == "entry")
+          only_entry = true;
+        else
+          only.insert(std::stoull(t, nullptr, 16));
         pos = end + 1;
       }
     }
@@ -179,6 +185,7 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  if (only_entry) only.insert(p.modules[0].img.entry);
   if (!only.empty()) {
     for (const auto& m : p.modules)
       if (m.scoped) {
