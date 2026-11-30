@@ -229,6 +229,34 @@ std::vector<Case> Cases() {
   return cs;
 }
 
+// Malformed operand streams must fail in both translation modes. Keep this
+// test free of POSIX guard-page APIs so it can also run on Windows.
+int BadChecks() {
+  const std::vector<Tokens> bad = {
+      {0xFFFE0200u, 81u | (1u << 24), Dst(C, 0)},
+      {0xFFFF0300u, 31u},
+      {0xFFFF0300u, ELSE, 0xFFFFu},
+      {0xFFFF0300u, ENDIF, 0xFFFFu},
+      {0xFFFF0300u, IFC | (1u << 24), Src(C, 0), 0xFFFFu},
+      {0xFFFE0200u, LOOP | (1u << 24), Src(AL, 0), 0xFFFFu},
+      {0xFFFE0200u, REP, 0xFFFFu},
+      {0xFFFE0200u, M4X4 | (2u << 24), Dst(R, 0), Src(V, 0), 0xFFFFu}};
+  int failures = 0;
+  for (size_t i = 0; i < bad.size(); ++i) {
+    for (bool coverage : {false, true}) {
+      Program p;
+      std::string err;
+      recomp::hlsl::TranslateOptions o;
+      o.coverage = coverage;
+      if (recomp::hlsl::TranslateBytecode(bad[i].data(), bad[i].size(), &p, &err, o)) {
+        std::printf("FAIL malformed shader %zu (coverage %d)\n", i, int(coverage));
+        ++failures;
+      }
+    }
+  }
+  return failures;
+}
+
 // ReadBytecode finds END by stepping over instructions: def values that
 // look like a comment (low half 0xFFFE) or END must not stop it.
 int ReadChecks() {
@@ -540,7 +568,7 @@ int main(int argc, char** argv) {
     }
     std::printf("ok %s\n", c.name);
   }
-  failures += ReadChecks() + DefaultInputChecks() + RayReflectionChecks(argv[1], pre.str(), argv[3]) +
+  failures += BadChecks() + ReadChecks() + DefaultInputChecks() + RayReflectionChecks(argv[1], pre.str(), argv[3]) +
               RayShadowChecks(argv[1], pre.str(), argv[3]);
   return failures ? 1 : 0;
 }

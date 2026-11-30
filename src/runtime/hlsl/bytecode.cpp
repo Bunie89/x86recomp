@@ -130,8 +130,14 @@ class Translator {
  private:
   // ---- decoding
 
+  // Bound every operand read to the current instruction, before analysis.
+  uint32_t Next(size_t& i) {
+    if (i >= end_) Fail("bad instruction length");
+    return t_[i++];
+  }
+
   Param Dst(size_t& i) {
-    uint32_t tok = t_[i++];
+    uint32_t tok = Next(i);
     Param p;
     p.type = RegTypeOf(tok);
     p.num = tok & 0x7FF;
@@ -145,7 +151,7 @@ class Translator {
   }
 
   Param Src(size_t& i) {
-    uint32_t tok = t_[i++];
+    uint32_t tok = Next(i);
     Param p;
     p.type = RegTypeOf(tok);
     p.num = tok & 0x7FF;
@@ -165,8 +171,7 @@ class Translator {
   }
 
   void RelToken(size_t& i, Param* p) {
-    if (i >= n_) Fail("truncated relative address");
-    uint32_t tok = t_[i++];
+    uint32_t tok = Next(i);
     p->rel_type = RegTypeOf(tok);
     p->rel_num = tok & 0x7FF;
     p->rel_comp = (tok >> 16) & 3;
@@ -199,12 +204,13 @@ class Translator {
         while (end < n_ && (t_[end] & 0x80000000)) end++;
       }
       if (end > n_) Fail("truncated instruction");
+      end_ = end;
       if (op == DEF || op == DEFI || op == DEFB) {
         in.has_dst = true;
         in.dst = Dst(i);
-        for (int k = 0; k < (op == DEFB ? 1 : 4); k++) in.raw[k] = t_[i++];
+        for (int k = 0; k < (op == DEFB ? 1 : 4); k++) in.raw[k] = Next(i);
       } else if (op == DCL) {
-        in.raw[0] = t_[i++];
+        in.raw[0] = Next(i);
         in.has_dst = true;
         in.dst = Dst(i);
       } else {
@@ -216,6 +222,16 @@ class Translator {
         while (i < end) in.src.push_back(Src(i));
       }
       if (i != end) Fail("bad instruction length for opcode " + std::to_string(op));
+      // Reject malformed control instructions before the coverage analysis
+      // or emitter can index missing operands.
+      size_t need = 0;
+      switch (op) {
+        case REP: case IF: case BREAKP: case CALL: case LABEL_: need = 1; break;
+        case LOOP_: case IFC: case BREAKC: case CALLNZ: case SETP:
+        case M4X4: case M4X3: case M3X4: case M3X3: case M3X2: need = 2; break;
+        default: break;
+      }
+      if (in.src.size() < need) Fail("opcode " + std::to_string(op) + " with too few sources");
       ins_.push_back(std::move(in));
     }
     Fail("shader without END");
@@ -1538,6 +1554,7 @@ class Translator {
         return;
       }
       case IF:
+        ++ifs_;
         if (in.src[0].type == PREDICATE) {
           std::string p = "r_p0" + Swizzle(in.src[0].swz) + ".x";
           Line(std::string("if (") + (in.src[0].mod == 13 ? "!" : "") + p + ") {");
@@ -1547,15 +1564,19 @@ class Translator {
         indent_++;
         return;
       case IFC:
+        ++ifs_;
         Line("if (" + S1(in.src[0]) + " " + Cmp(in.ctl) + " " + S1(in.src[1]) + ") {");
         indent_++;
         return;
       case ELSE:
+        if (!ifs_) Fail("else outside an if");
         indent_--;
         Line("} else {");
         indent_++;
         return;
       case ENDIF:
+        if (!ifs_) Fail("unbalanced endif");
+        --ifs_;
         indent_--;
         Line("}");
         return;
@@ -1684,6 +1705,7 @@ class Translator {
       func_ = -1;
     }
     if (!loop_kinds_.empty()) Fail("unterminated loop");
+    if (ifs_) Fail("unterminated if");
 
     std::string h = std::string("// ") + (pixel_ ? "ps_" : "vs_") + std::to_string(major_) + "_" +
                     std::to_string(minor_) + ", translated from shader bytecode\n";
@@ -1868,6 +1890,8 @@ class Translator {
 
   const uint32_t* t_;
   size_t n_;
+  size_t end_ = 0;
+  int ifs_ = 0;
   Program* out_;
   bool coverage_ = false;  // TranslateOptions::coverage
   RayReflectionCall rt_call_;  // TranslateOptions::ray_reflection
