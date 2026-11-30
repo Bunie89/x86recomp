@@ -874,7 +874,13 @@ HLE64("kernel32.dll", VirtualAlloc, 4) {
   // MEM_COMMIT with no address reserves and commits, like MEM_RESERVE|COMMIT.
   if (!addr && (type & kMemCommit)) type |= kMemReserve;
   if (type & kMemReserve) {
-    gaddr base = vm.Reserve(addr, size + (addr & 0xFFFF), type & kMemTopDown);
+    const uint64_t offset = addr & 0xFFFF;
+    if (!size || size > UINT64_MAX - offset) {
+      SetLastError(kErrorInvalidParameter);
+      return 0;
+    }
+    const uint64_t span = size + offset;
+    gaddr base = vm.Reserve(addr, span, type & kMemTopDown);
     if (!base) {
       // Anywhere: out of address space (a given address may just be taken).
       static std::atomic<int> reports{8};
@@ -882,8 +888,12 @@ HLE64("kernel32.dll", VirtualAlloc, 4) {
       SetLastError(kErrorNotEnoughMemory);
       return 0;
     }
-    if (type & kMemCommit) vm.Commit(base, size, ProtFromWin(prot));
-    return addr ? addr & ~gaddr(0xFFF) : base;
+    if ((type & kMemCommit) && !vm.Commit(base, span, ProtFromWin(prot))) {
+      vm.Release(base);
+      SetLastError(kErrorNotEnoughMemory);
+      return 0;
+    }
+    return base;
   }
   if (type & kMemCommit) {
     if (!vm.Commit(addr, size, ProtFromWin(prot))) {
@@ -900,8 +910,15 @@ HLE64("kernel32.dll", VirtualFree, 3) {
   gaddr addr = Arg(c, 0);
   uint64_t size = Arg(c, 1);
   uint32_t type = uint32_t(Arg(c, 2));
-  if (type & kMemRelease) return g_proc->vm.Release(addr) ? 1 : 0;
-  if (type & kMemDecommit) return g_proc->vm.Decommit(addr, size) ? 1 : 0;
+  if (type == kMemRelease && size == 0) {
+    if (g_proc->vm.Release(addr)) return 1;
+  } else if (type == kMemDecommit) {
+    if (g_proc->vm.Decommit(addr, size)) return 1;
+  } else {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  SetLastError(kErrorInvalidAddress);
   return 0;
 }
 
