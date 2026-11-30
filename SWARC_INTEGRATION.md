@@ -40,3 +40,14 @@ Source anchors and commit history were checked; no C++ build, GLSL compilation, 
 The [complete commit inventory](SWARC_COMMIT_INVENTORY.md) tracks all 343 upstream commits, with title-based triage and source-level backports identified separately. The new commits add D3DX mip bounds, atomic XCHG, signed bit offsets, operand-sized PUSH/POP, TEXTMETRICA layout, truncated ADPCM and reverb fixes, VirtualAlloc/VirtualFree guest semantics, SSE FTZ/DAZ, SDL window visibility, Miles input validation, MSVC synchronization object lifetimes, guest allocator bounds, named object collision handling, GL image bounds, HLSL frontend validation and DirectDraw mipmap limits. No native Windows host port is implied. Most upstream tests remain to be adapted; the HLSL frontend test was copied and registered. All these changes are build/runtime unverified.
 
 Pending high-value work: lifter jump-table analysis; full SDL_GPU/graphics-state migration and batching; native Windows reference backend and host platform abstractions; Win32 thread lifetime and PE loader; remaining shader/CPU oracle tests. Avoid copying SwARc's differently structured runtime wholesale. Preserve x86recomp's game-specific improvements and shared-heap optimizations.
+
+## Third integration pass
+
+- 78dfbde: SwARc 849f574a76 — copy exception dispatch state before nested handlers can invalidate it.
+- 22c17a9: SwARc 8fb04f853a — SDL_GPU staging upload ring, fence-retired ranges, up to 32 submissions. Immediate submission behavior retained. Test ring wrapping, growth, texture/cube uploads and vertex/index copies before enabling command buffer batching (2f4c76d8ab).
+- 4277346: SwARc 8941fbf6ec, 99d87a8fef, e952314855, 80392eb0b4 — x64 TEB last error, unwind stack/prefix handling and EIP-relative addressing. The fork's x64 segment model still lacks upstream FS support.
+- 03c4291: follow-up 1623a74ec1 — bounded, matched shader control blocks checked before recursive coverage analysis, additional malformed-bytecode cases.
+- b38c616: standalone [HLSL test project](tests/portable_hlsl/README.md) for Windows or Linux; no root runtime dependencies. It has not been run.
+- 05e1e72: follow-up 4356d8a9ce — render target release, stale pass pointer invalidation, checked readback sizes; quote capture-test paths.
+
+The native Windows host port and a programmable native D3D9 reference backend are still outstanding. The existing D3D9 backend is DXVK-native-oriented and fixed-function only. The new shader test harness should be run before starting a full host build. A local clone was attempted again but DNS resolution of github.com failed; no compilation or GPU tests have been performed here. Do not treat these changes as validated. The inventory remains title-based triage for unreviewed commits.
