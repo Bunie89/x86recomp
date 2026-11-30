@@ -361,7 +361,7 @@ if(WIN32)
       ENVIRONMENT_MODIFICATION
       "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
     recomp_add_runtime_fixture(runtime_d3d9_frame_fixture d3d9_frame d3d9_frame.c
-      IMPORT_LIBS "-luser32;-ld3d9" LAUNCHER d3d9_frame_launcher.cpp)
+      IMPORT_LIBS "-luser32;-ld3d9;-ld3dx9_35" LAUNCHER d3d9_frame_launcher.cpp)
     set_tests_properties(runtime_d3d9_frame_fixture PROPERTIES TIMEOUT 30)
   else()
     message(STATUS "runtime_fixture: i686-w64-mingw32-gcc not found; tests skipped")

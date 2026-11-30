@@ -57,6 +57,13 @@ bool Pixel(const std::vector<uint8_t>& bgr, int w, int x, int y, uint8_t r,
   return p[0] == b && p[1] == g && p[2] == r;
 }
 
+void Report(const std::vector<uint8_t>& bgr, int w, int x, int y,
+            const char* what) {
+  const uint8_t* p = &bgr[(size_t(y) * size_t(w) + size_t(x)) * 4];
+  std::fprintf(stderr, "  %s at (%d, %d): b=%02X g=%02X r=%02X\n", what, x, y,
+               p[0], p[1], p[2]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -93,9 +100,14 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (w != 64 || h != 64 || !Pixel(px, w, 32, 32, 0xFF, 0xFF, 0xFF) ||
+      !Pixel(px, w, 48, 18, 0xFF, 0x00, 0x00) ||
       !Pixel(px, w, 2, 2, 0x20, 0x30, 0x40)) {
-    std::fprintf(stderr, "d3d9_frame: %dx%d, centre and clear colour are wrong\n",
+    std::fprintf(stderr,
+                 "d3d9_frame: %dx%d, fixed-function, shader and clear pixels are wrong\n",
                  w, h);
+    Report(px, w, 32, 32, "fixed-function");
+    Report(px, w, 48, 18, "shader");
+    Report(px, w, 2, 2, "clear");
     return 1;
   }
   std::printf("d3d9_frame: %dx%d frame matches the guest draws\n", w, h);

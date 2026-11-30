@@ -1,15 +1,39 @@
-// 32-bit guest fixture: a Direct3D 9 device, a fixed-function textured-less
-// quad and one Present, through the d3d9 HLE and the host's gfx device.
-// The launcher checks the BMP that <ID>_SHOT_EVERY makes PresentFrame save.
+// 32-bit guest fixture: a Direct3D 9 device, a fixed-function quad, a
+// vertex/pixel shader pair compiled through D3DXCompileShader, one Present,
+// through the d3d9/d3dx9 HLE and the host's gfx device. The launcher checks
+// the BMP that <ID>_SHOT_EVERY makes PresentFrame save.
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d9.h>
+#include <d3dx9.h>
 
 typedef struct {
   float x, y, z, w;
   DWORD color;
 } Vertex;
+
+static int CompileVertexShader(const char* source, unsigned int length,
+                               IDirect3DDevice9* device, IDirect3DVertexShader9** out) {
+  ID3DXBuffer* code = 0;
+  HRESULT hr = D3DXCompileShader(source, length, 0, 0, "main", "vs_2_0", 0, &code, 0, 0);
+  if (FAILED(hr) || !code) return 1;
+  hr = device->lpVtbl->CreateVertexShader(device,
+                                          (const DWORD*)code->lpVtbl->GetBufferPointer(code), out);
+  code->lpVtbl->Release(code);
+  return FAILED(hr) ? 1 : 0;
+}
+
+static int CompilePixelShader(const char* source, unsigned int length,
+                              IDirect3DDevice9* device, IDirect3DPixelShader9** out) {
+  ID3DXBuffer* code = 0;
+  HRESULT hr = D3DXCompileShader(source, length, 0, 0, "main", "ps_2_0", 0, &code, 0, 0);
+  if (FAILED(hr) || !code) return 1;
+  hr = device->lpVtbl->CreatePixelShader(device,
+                                         (const DWORD*)code->lpVtbl->GetBufferPointer(code), out);
+  code->lpVtbl->Release(code);
+  return FAILED(hr) ? 1 : 0;
+}
 
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
@@ -36,12 +60,35 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_LIGHTING, FALSE);
   device->lpVtbl->SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
-  device->lpVtbl->SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+
+  // The vertex shader reads clip-space POSITION from stream 0, passes it
+  // through and takes its colour from c0; the pixel shader scales it by
+  // its own c0. Both constants are set through the device below.
+  static const char kVs[] =
+      "float4 tint : register(c0);\n"
+      "struct VOut { float4 pos : POSITION; float4 color : COLOR0; };\n"
+      "VOut main(float4 pos : POSITION) {\n"
+      "  VOut o;\n"
+      "  o.pos = pos;\n"
+      "  o.color = tint;\n"
+      "  return o;\n"
+      "}\n";
+  static const char kPs[] =
+      "float4 tint : register(c0);\n"
+      "float4 main(float4 color : COLOR0) : COLOR {\n"
+      "  return color * tint;\n"
+      "}\n";
+  IDirect3DVertexShader9* vs = 0;
+  IDirect3DPixelShader9* ps = 0;
+  if (CompileVertexShader(kVs, sizeof kVs - 1, device, &vs)) ExitProcess(4);
+  if (CompilePixelShader(kPs, sizeof kPs - 1, device, &ps)) ExitProcess(5);
 
   device->lpVtbl->BeginScene(device);
   device->lpVtbl->Clear(device, 0, 0, D3DCLEAR_TARGET, 0xFF203040, 1.0f, 0);
-  // The quad covers (8, 8)-(56, 56); pixel (32, 32) is white, (2, 2) keeps
-  // the clear colour.
+
+  // The fixed-function quad covers (8, 8)-(56, 56); pixel (32, 32) is white
+  // and (2, 2) keeps the clear colour.
+  device->lpVtbl->SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
   static const Vertex quad[6] = {
       {8.0f, 8.0f, 0.5f, 1.0f, 0xFFFFFFFFu},
       {56.0f, 8.0f, 0.5f, 1.0f, 0xFFFFFFFFu},
@@ -51,6 +98,24 @@ void entry(void) {
       {8.0f, 56.0f, 0.5f, 1.0f, 0xFFFFFFFFu},
   };
   device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, quad, sizeof(Vertex));
+
+  // The shader triangle covers the top-right quadrant of the frame in clip
+  // space; pixel (48, 18) turns red over the white quad. The vertex shader's
+  // c0 is white, the pixel shader's c0 red.
+  device->lpVtbl->SetVertexShader(device, vs);
+  device->lpVtbl->SetPixelShader(device, ps);
+  static const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  static const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+  device->lpVtbl->SetVertexShaderConstantF(device, 0, white, 1);
+  device->lpVtbl->SetPixelShaderConstantF(device, 0, red, 1);
+  device->lpVtbl->SetFVF(device, D3DFVF_XYZ);
+  static const float tri[9] = {
+      0.2f, 0.2f, 0.5f,
+      0.9f, 0.2f, 0.5f,
+      0.2f, 0.9f, 0.5f,
+  };
+  device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1, tri, 3 * sizeof(float));
+
   device->lpVtbl->EndScene(device);
   device->lpVtbl->Present(device, 0, 0, 0, 0);
 

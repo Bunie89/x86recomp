@@ -90,12 +90,13 @@ interlocked operations, binary CRLF and INI reads, code in a second
 executable section, mixed ANSI/Unicode window classes, an `int1` handler
 that continues with an edited CONTEXT, scoped lifting with captured
 bytes and checked call/return continuations, and a Direct3D 9 device
-driven through guest COM calls up to a presented frame), x87, SSE, lift
-semantics and flags, the HLSL front end and bytecode translator, and the
-portable HLSL suite. The x87 hardware oracle accepts its documented 1-ulp
-transcendental tolerance when the host's underflow flags and tags follow
-that 1-ulp difference; exactly equal values still require exactly equal
-state.
+driven through guest COM calls, including a `D3DXCompileShader`
+vs_2_0/ps_2_0 pair with vertex and pixel constants, up to a presented
+frame), x87, SSE, lift semantics and flags, the HLSL front end and
+bytecode translator, and the portable HLSL suite. The x87 hardware oracle
+accepts its documented 1-ulp transcendental tolerance when the host's
+underflow flags and tags follow that 1-ulp difference; exactly equal
+values still require exactly equal state.
 
 A real frame now goes through the SDL_GPU device on this host
 (`gpu_frame`, Vulkan): fixed-function state, a CPU-uploaded texture, a
@@ -117,10 +118,11 @@ Known gaps, deliberately recorded rather than hidden:
   time. The Windows test skips the sparse-file memory assertions.
 - `gpu_frame` covers the fixed-function, 2D and translated-shader paths on
   the SDL_GPU device; `runtime_d3d9_frame_fixture` covers the Direct3D 9
-  HLE through guest COM calls up to a presented frame, checked from the
-  BMP PresentFrame saves. Neither is a game's own frame: no game checkout
-  was available here to compare. The native D3D9 forwarding backend
-  remains outstanding.
+  and D3DX9 HLE through guest COM calls (fixed-function, then a compiled
+  vs_2_0/ps_2_0 pair) up to a presented frame, checked from the BMP
+  PresentFrame saves. Neither is a game's own frame: no game checkout was
+  available here to compare. The native D3D9 forwarding backend remains
+  outstanding.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
   through). Game projects must re-lift and diff their `generated/`
