@@ -2684,7 +2684,22 @@ void main() {
       std::memset(&u, 0, sizeof u);
       for (int s = 0; s < 8; s++) {
         const auto& t = tss_[s];
+        const bool bound = textures_.count(stage_tex_[s]) != 0;
         u.color[s][0] = int(t[1]);
+        // A colour operation using an unbound texture terminates the cascade.
+        // Alpha-only reads of an unbound texture instead see zero (ff.frag).
+        if (!bound) {
+          uint32_t used = 6;
+          switch (t[1]) {
+            case 1: case 22: case 23: used = 0; break;
+            case 2: case 17: used = 2; break;
+            case 3: used = 4; break;
+            case 25: case 26: used = 7; break;
+          }
+          if (((used & 1) && (t[26] & 0xF) == 2) || ((used & 2) && (t[2] & 0xF) == 2) ||
+              ((used & 4) && (t[3] & 0xF) == 2))
+            u.color[s][0] = 1;
+        }
         u.color[s][1] = int(t[2]);
         u.color[s][2] = int(t[3]);
         u.color[s][3] = int(t[26]);
@@ -2693,7 +2708,7 @@ void main() {
         u.alpha[s][2] = int(t[6]);
         u.alpha[s][3] = int(t[27]);
         u.stage[s][0] = int(t[28]);
-        u.stage[s][1] = textures_.count(stage_tex_[s]) ? 1 : 0;
+        u.stage[s][1] = bound ? 1 : 0;
         uint32_t ttf = t[24], count = ttf & 0xFF;
         u.stage[s][2] = (ttf & 256) && count >= 2 ? int(count) - 1 : -1;
       }
