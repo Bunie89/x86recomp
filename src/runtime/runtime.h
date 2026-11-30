@@ -43,6 +43,10 @@ struct GameConfig {
   // The process's initial current directory (a guest path), for games that
   // are started from a subfolder of their install; empty = guest_dir.
   std::string current_dir;
+  // Permit creating host sockets through Winsock. A port that must not be
+  // online (an automated run, a server-less test) sets it false: socket()
+  // fails with WSAENETDOWN.
+  bool allow_network = true;
 
   // Registry values the retail installer would have written, seeded on
   // the first run (the registry file does not exist yet). Keys are full

@@ -223,6 +223,10 @@ RECOMP_WS2(112, WSASetLastError, 1) {
 }
 
 RECOMP_WS2(23, socket, 3) {
+  if (!g_proc->game.allow_network) {
+    t_wsa_error = kWsaENetDown;
+    return InvalidSocket();
+  }
   int af = HostFamily(uint16_t(Arg(c, 0)));
   if (af < 0) {
     t_wsa_error = kWsaEAfNoSupport;
