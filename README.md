@@ -82,14 +82,29 @@ game.dll --symbols dir [--manifest file]`, repeated) and listed in
 
 ## Requirements
 
-Linux x86-64, or macOS on Apple Silicon. Clang and LLVM (the static
-`libLLVMDemangle.a` for dbghelp), CMake 3.25+, Ninja, SDL3 (3.2+ for
+Linux x86-64, macOS on Apple Silicon, or Windows x64. Clang and LLVM (the
+static `libLLVMDemangle.a` for dbghelp), CMake 3.25+, Ninja, SDL3 (3.2+ for
 SDL_GPU); ffmpeg for Miles/Bink; glslang (`glslangValidator`) for the
 shaders, and on macOS SPIRV-Cross (`spirv-cross`) too. Graphics (D3D7
-and OpenGL) use SDL_GPU: Vulkan on Linux, native Metal on macOS. On
-Linux a dxvk-native build (Direct3D 9 only, SDL3 window system) is
-optional: it adds the d3d9 backend (`<ID>_GFX=d3d9`), the reference
+and OpenGL) use SDL_GPU: Vulkan on Linux and Windows, native Metal on
+macOS. On Linux a dxvk-native build (Direct3D 9 only, SDL3 window system)
+is optional: it adds the d3d9 backend (`<ID>_GFX=d3d9`), the reference
 image for SDL_GPU.
+
+On Windows, MSYS2 UCRT64 provides the tested toolchain and dependencies
+(`clang`, `ninja`, `cmake`, `SDL3`, `ffmpeg`, `glslang`, `llvm`); the
+Vulkan SDK's `glslangValidator` works too. From a UCRT64 shell:
+
+```sh
+cmake -S . -B build/win64 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DRECOMP_LLVM_ROOT="$MINGW_PREFIX" -DRECOMP_GLSLANG="$MINGW_PREFIX/bin/glslangValidator.exe"
+cmake --build build/win64
+ctest --test-dir build/win64 -C RelWithDebInfo
+```
+
+The 32-bit guest runtime fixtures also need `i686-w64-mingw32-gcc` (MSYS2's
+`mingw-w64-i686-gcc`). The standalone shader suite builds with
+[its own project](tests/portable_hlsl/README.md).
 
 On macOS with Homebrew
 (`brew install cmake ninja sdl3 ffmpeg llvm@22 glslang spirv-cross`):

@@ -19,6 +19,9 @@ configure with `-DRECOMP_REQUIRE_GLSLANG=OFF`; this explicitly omits shader
 compiler tests if glslang is absent. A passing run does not verify GPU
 rendering or the Windows guest runtime.
 
-This harness is source-level prepared but has not been executed in the
-integration environment. Report compile/test failures instead of suppressing
-them.
+Built and run on Windows x64 with Visual Studio 18 (MSVC 19.52) and
+glslang 15.4: all four tests pass. The earlier failures were the test
+harness's `std::system` command being mangled by `cmd.exe` when the
+executable path was quoted; both tests now add the outer quotes Windows
+requires. This suite verifies GLSL/SPIR-V generation, not a device.
+

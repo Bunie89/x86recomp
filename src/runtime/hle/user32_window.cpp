@@ -1418,6 +1418,15 @@ HLE("user32.dll", RegisterClassExA, 1) {
   return RegisterWndClass(wc + 4);
 }
 
+HLE("user32.dll", RegisterClassExW, 1) {
+  uint32_t wc = Arg(c, 0);
+  if (Rd32(wc) != 48) {  // cbSize: sizeof(WNDCLASSEXW)
+    SetLastError(87);
+    return 0;
+  }
+  return RegisterWndClass(wc + 4, true);
+}
+
 HLE("user32.dll", UnregisterClassA, 2) {
   std::string n = ClassKey(Arg(c, 0));
   std::lock_guard<std::recursive_mutex> l(g_mu);

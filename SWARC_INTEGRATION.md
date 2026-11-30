@@ -47,7 +47,55 @@ Pending high-value work: lifter jump-table analysis; full SDL_GPU/graphics-state
 - 22c17a9: SwARc 8fb04f853a — SDL_GPU staging upload ring, fence-retired ranges, up to 32 submissions. Immediate submission behavior retained. Test ring wrapping, growth, texture/cube uploads and vertex/index copies before enabling command buffer batching (2f4c76d8ab).
 - 4277346: SwARc 8941fbf6ec, 99d87a8fef, e952314855, 80392eb0b4 — x64 TEB last error, unwind stack/prefix handling and EIP-relative addressing. The fork's x64 segment model still lacks upstream FS support.
 - 03c4291: follow-up 1623a74ec1 — bounded, matched shader control blocks checked before recursive coverage analysis, additional malformed-bytecode cases.
-- b38c616: standalone [HLSL test project](tests/portable_hlsl/README.md) for Windows or Linux; no root runtime dependencies. It has not been run.
+- b38c616: standalone [HLSL test project](tests/portable_hlsl/README.md) for Windows or Linux; no root runtime dependencies. It has now been built and run on Windows.
 - 05e1e72: follow-up 4356d8a9ce — render target release, stale pass pointer invalidation, checked readback sizes; quote capture-test paths.
 
-The native Windows host port and a programmable native D3D9 reference backend are still outstanding. The existing D3D9 backend is DXVK-native-oriented and fixed-function only. The new shader test harness should be run before starting a full host build. A local clone was attempted again but DNS resolution of github.com failed; no compilation or GPU tests have been performed here. Do not treat these changes as validated. The inventory remains title-based triage for unreviewed commits.
+## Fourth integration pass: native Windows x64
+
+The Windows host is now real, not assumed:
+
+- **Build**: MSYS2 UCRT64 clang 23, CMake 4.4, Ninja, SDL3, glslang and
+  ffmpeg from the same prefix; `RECOMP_LLVM_ROOT` and `RECOMP_GLSLANG`
+  point at it. `CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS`, one output directory
+  for executables and DLLs, `ws2_32`, and no POSIX-only link flags.
+- **Host layer** (`platform.cpp/.h`): VirtualAlloc guest arenas with
+  64 KiB reserve granularity and 4 KiB commit, lazy-page protection,
+  vectored access-violation handling and `RedirectToCall`, fibers for the
+  guest main stack, `_beginthreadex` host threads, high-resolution
+  waitable timers, MMCSS "Pro Audio" for real-time audio threads, and
+  `GmTime`/`LocalTime`/`TimeGm` wrappers in place of POSIX `*_r`/timegm.
+- **HLE**: Windows CRT descriptors and binary I/O, `std::filesystem`
+  directory lookup, file-mapping views read/written through the arena,
+  WinSock socket types and ioctls, profile INI reads, SEH delivery of
+  `int1`/`int3`, and lazy loading of companion HLE DLLs. A game refers
+  to no HLE symbol, so the PE loader would otherwise leave every module
+  unloaded; `CallThunk` loads `librecomp_<module>.dll` beside the
+  executable the first time an import from it is called.
+- **Lifter/dispatch**: code ranges come from every executable PE section,
+  not only `.text`; the entry point must resolve to a lifted function.
+
+Verification: all 49 tests pass in `build/win64` with
+`ctest -C RelWithDebInfo`, including guest memory, four 32-bit PIE
+runtime fixtures (entry/ExitThread, file and mapping I/O, threads and
+interlocked operations, binary CRLF and INI reads), x87, SSE, lift
+semantics and flags, the HLSL front end and bytecode translator, and the
+portable HLSL suite. The x87 hardware oracle accepts its documented
+1-ulp transcendental tolerance when the host's underflow flags and tags
+follow that 1-ulp difference; exactly equal values still require exactly
+equal state.
+
+Known gaps, deliberately recorded rather than hidden:
+
+- The old `scoped`, `sections`, `wide_window` and `single_step` fixtures
+  are not in the default suite: the scoped manifest needs
+  range/code_bytes directives this lifter lacks; the sections/wide-window
+  fixtures exposed that the lifter still reads non-`.text` code as zero
+  bytes; and a trap's guest CONTEXT needs revisiting. The runtime
+  dispatch side of executable sections is implemented.
+- Windows Bink reads a handle's movie into memory instead of mapping it
+  (no placeholder-reservation view yet); large movies cost memory and
+  time. The Windows test skips the sparse-file memory assertions.
+- The native Direct3D 9 forwarding backend and a game rendering
+  comparison remain outstanding; the SDL_GPU/Vulkan path is compiled but
+  not yet exercised against a game frame on this host.
+

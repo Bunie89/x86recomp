@@ -66,9 +66,12 @@ inline ssize_t pwrite(int fd, const void* buf, size_t n, int64_t off) {
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
-#include <set>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -781,6 +784,89 @@ HLE64("kernel32.dll", GetFileInformationByHandle, 2) {
   Wr32(d + 44, uint32_t(uint64_t(st.st_ino) >> 32));
   Wr32(d + 48, uint32_t(st.st_ino));
   return 1;
+}
+
+// ---- profile files --------------------------------------------------------
+// GetPrivateProfileStringA reads the guest's .ini files (Windows'
+// GetPrivateProfileString): sections and keys compare case-insensitively
+// (ASCII), surrounding spaces and tabs are trimmed, a value may be quoted.
+// Writing (WritePrivateProfileStringA) and enumeration (null section or
+// key) are not implemented.
+std::string_view TrimProfile(std::string_view s) {
+  const size_t first = s.find_first_not_of(" \t");
+  if (first == std::string_view::npos) return {};
+  return s.substr(first, s.find_last_not_of(" \t") - first + 1);
+}
+
+bool ProfileNameIs(std::string_view a, std::string_view b) {
+  return win32::Lower(std::string(a)) == win32::Lower(std::string(b));
+}
+
+// The value of `key` in `section`, if there is one.
+std::optional<std::string> ProfileValue(std::string_view text, std::string_view section,
+                                        std::string_view key) {
+  bool in_section = false;
+  while (!text.empty()) {
+    const size_t end = text.find_first_of("\r\n");
+    const std::string_view line = TrimProfile(text.substr(0, end));
+    text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+    if (line.empty() || line.front() == ';') continue;
+    if (line.front() == '[') {
+      const size_t close = line.find(']');
+      if (close == std::string_view::npos) continue;
+      if (in_section) break;
+      in_section = ProfileNameIs(TrimProfile(line.substr(1, close - 1)), section);
+      continue;
+    }
+    const size_t equal = line.find('=');
+    if (!in_section || equal == std::string_view::npos ||
+        !ProfileNameIs(TrimProfile(line.substr(0, equal)), key))
+      continue;
+    std::string_view value = TrimProfile(line.substr(equal + 1));
+    if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') &&
+        value.front() == value.back())
+      value = value.substr(1, value.size() - 2);
+    return std::string(value);
+  }
+  return std::nullopt;
+}
+
+HLE64("kernel32.dll", GetPrivateProfileStringA, 6) {
+  const gaddr buffer = Arg(c, 3);
+  const uint32_t capacity = uint32_t(Arg(c, 4));
+  if (!Arg(c, 0) || !Arg(c, 1))
+    FatalF("GetPrivateProfileStringA section and key enumeration is unsupported");
+  std::string path = Arg(c, 5) ? GStr(Arg(c, 5)) : "win.ini";
+  if (!path.empty() && path[0] != '\\' && path[0] != '/' &&
+      (path.size() < 2 || path[1] != ':'))
+    path = "C:\\Windows\\" + path;
+
+  std::string text;
+  if (std::ifstream file(HostPath(path), std::ios::binary); file) {
+    text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  }
+  uint32_t last_error = kErrorFileNotFound;
+  std::string value;
+  if (const auto found =
+          ProfileValue(text, GStr(Arg(c, 0)), GStr(Arg(c, 1)));
+      found) {
+    value = *found;
+    last_error = value.size() >= capacity ? kErrorMoreData : kErrorSuccess;
+  } else {
+    value = GStr(Arg(c, 2));
+    // Windows strips trailing ASCII spaces from the default, keeping tabs.
+    value.resize(value.find_last_not_of(' ') + 1);
+  }
+  SetLastError(last_error);
+  if (!capacity) return 0;
+  if (!buffer) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  const size_t copied = std::min<size_t>(value.size(), capacity - 1);
+  if (copied) std::memcpy(GPtr(buffer), value.data(), copied);
+  *GPtr(buffer + copied) = 0;
+  return uint32_t(copied);
 }
 
 HLE("kernel32.dll", SetFileAttributesA, 2) { return 1; }

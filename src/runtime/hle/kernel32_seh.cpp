@@ -58,7 +58,7 @@ void FillContext(uint32_t ctx, const Ctx& c, uint32_t eip, uint32_t esp) {
 // continue execution, false if no handler took it. A handler that runs an
 // __except block never returns here (GuestResume unwinds past us).
 bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
-                       const uint32_t* params, uint32_t eip) {
+                       const uint32_t* params, uint32_t eip, uint32_t context_esp) {
   uint32_t teb = c.fs_base;
   uint32_t saved_esp = c.esp;
   // Scratch space for the records below the current stack.
@@ -72,7 +72,7 @@ bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
   nparams = std::min<uint32_t>(nparams, 15);
   Wr32(rec + 0x10, nparams);
   for (uint32_t i = 0; i < nparams; i++) Wr32(rec + 0x14 + 4 * i, params[i]);
-  FillContext(ctx, c, eip, saved_esp + 4 + 16);
+  FillContext(ctx, c, eip, context_esp);
 
   RECOMP_TRACE("  exception %08X at %08X (params %u: %08X %08X), walking SEH chain\n",
             code, eip, nparams, nparams > 0 ? params[0] : 0,
@@ -90,12 +90,14 @@ bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
         FatalF("handler %08X changed EIP to %08X: not supported", handler,
                Rd32(ctx + 0xB8));
       // Resume after RaiseException with the (possibly edited) registers.
+      c.eax = Rd32(ctx + 0xB0);
       c.edi = Rd32(ctx + 0x9C);
       c.esi = Rd32(ctx + 0xA0);
       c.ebx = Rd32(ctx + 0xA4);
       c.edx = Rd32(ctx + 0xA8);
       c.ecx = Rd32(ctx + 0xAC);
       c.ebp = Rd32(ctx + 0xB4);
+      c.eflags = Rd32(ctx + 0xC0);
       c.esp = saved_esp;
       return true;
     }
@@ -120,7 +122,8 @@ HLE64("kernel32.dll", RaiseException, 4) {
   uint32_t eip = Rd32(c.esp);  // return address: where Windows reports it
   uint32_t params[15] = {};
   for (uint32_t i = 0; i < std::min<uint32_t>(n, 15); i++) params[i] = Rd32(args + 4 * i);
-  if (!DispatchException(c, code, flags & kExceptionNoncontinuable, n, params, eip))
+  if (!DispatchException(c, code, flags & kExceptionNoncontinuable, n, params, eip,
+                         c.esp + 4 + 16))
     FatalF("unhandled guest exception %08X raised from %08X (params %u: %08X %08X)",
            code, eip, n, params[0], params[1]);
   return c.eax;
@@ -187,7 +190,8 @@ void CompleteHostPage(Ctx& c, uint32_t addr) {
     uint32_t va = uint32_t(p);
     if (mem.IsCommitted(va)) continue;
     uint32_t params[2] = {0, va};
-    if (!DispatchException(c, 0xC0000005, 0, 2, params, 0) || !mem.IsCommitted(va)) {
+    if (!DispatchException(c, 0xC0000005, 0, 2, params, 0, c.esp) ||
+        !mem.IsCommitted(va)) {
       static bool warned = false;
       if (!warned) {
         warned = true;
@@ -218,10 +222,16 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
            "(esp %08X, stack %08X-%08X)", addr, c.esp, uint32_t(t->stack_lo), uint32_t(t->stack_hi));
   c.esp -= kGap;
   uint32_t params[2] = {write ? 1u : 0u, addr};
-  bool cont = DispatchException(c, 0xC0000005, 0, 2, params, 0);
+  bool cont = DispatchException(c, 0xC0000005, 0, 2, params, 0, saved_esp);
   if (cont) CompleteHostPage(c, addr);
   c.esp = saved_esp;
   return cont;
+}
+
+bool RaiseTrap(Ctx& c, uint32_t va, uint32_t code) {
+  const uint32_t eip = va + 1;  // int1/int3/int: one byte
+  if (DispatchException(c, code, 0, 0, nullptr, eip, c.esp)) return true;
+  return false;
 }
 
 bool EnsureReadable(Ctx& c, gaddr va, uint64_t len) {

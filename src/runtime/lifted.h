@@ -55,7 +55,7 @@ void Resume(Ctx& c, GuestResume r);
 [[noreturn]] void Unimplemented(Ctx& c, uint32_t va, const char* what);
 [[noreturn]] void BadJump(Ctx& c, uint32_t va, uint32_t target);
 [[noreturn]] void Unreachable(Ctx& c, uint32_t va);
-void Trap(Ctx& c, uint32_t va);                // int3 / int n
+void Trap(Ctx& c, uint32_t va, uint32_t code = 0);  // int3 / int n / hlt / ud2
 void RaiseDivideError(Ctx& c, uint32_t va);    // #DE from div/idiv
 void Probe(Ctx& c, uint32_t va, const char* name);  // manifest probes
 // recomp_lift --flags-check: the instruction at va read flags `missing`
@@ -67,7 +67,7 @@ void Dispatch(Ctx& c, uint64_t target, uint64_t va);
 [[noreturn]] void Unimplemented(Ctx& c, uint64_t va, const char* what);
 [[noreturn]] void BadJump(Ctx& c, uint64_t va, uint64_t target);
 [[noreturn]] void Unreachable(Ctx& c, uint64_t va);
-void Trap(Ctx& c, uint64_t va);
+void Trap(Ctx& c, uint64_t va, uint32_t code = 0);
 void RaiseDivideError(Ctx& c, uint64_t va);
 void Probe(Ctx& c, uint64_t va, const char* name);
 void Xgetbv(Ctx& c);                           // ecx in, edx:eax out

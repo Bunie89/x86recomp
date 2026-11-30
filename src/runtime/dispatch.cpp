@@ -52,30 +52,54 @@ uint8_t* g_guest_base = nullptr;
 
 namespace {
 
-// One per image: the EXE's first, then the lifted DLLs'. Built before any
-// guest code runs and never changed afterwards.
+// One per executable PE section: an image may have several (.text plus a
+// packer's stub section with any name). Built before any guest code runs
+// and never changed afterwards.
 struct CodeRange {
   uint64_t lo = 0, size = 0;
   std::vector<GuestFn> table;  // by va - lo
 };
-CodeRange g_exe;
-std::vector<CodeRange> g_dlls;
+struct ImageCode {
+  std::vector<CodeRange> ranges;  // non-overlapping, in address order
+};
+ImageCode g_exe;
+std::vector<ImageCode> g_dlls;
 const LiftedFn* g_lifted = nullptr;
 uint32_t g_lifted_count = 0;
 
-CodeRange TextOf(const PeImage& img) {
-  CodeRange r;
-  for (const auto& s : img.sections)
-    if (s.name == ".text") {
-      r.lo = s.va;
-      r.size = s.vsize;
+CodeRange* FindCode(ImageCode& img, uint64_t va) {
+  for (CodeRange& r : img.ranges)
+    if (va - r.lo < r.size) return &r;
+  return nullptr;
+}
+const CodeRange* FindCode(const ImageCode& img, uint64_t va) {
+  for (const CodeRange& r : img.ranges)
+    if (va - r.lo < r.size) return &r;
+  return nullptr;
+}
+
+ImageCode CodeOf(const PeImage& img) {
+  constexpr uint32_t kScnMemExecute = 0x20000000;
+  ImageCode image;
+  for (const auto& s : img.sections) {
+    if (!(s.characteristics & kScnMemExecute) || !s.vsize) continue;
+    CodeRange r;
+    r.lo = s.va;
+    r.size = s.vsize;
+    r.table.assign(r.size, nullptr);
+    for (uint32_t i = 0; i < g_lifted_count; i++) {
+      const LiftedFn& f = g_lifted[i];
+      if (f.va - r.lo < r.size) r.table[f.va - r.lo] = f.fn;
     }
-  r.table.assign(r.size, nullptr);
-  for (uint32_t i = 0; i < g_lifted_count; i++) {
-    const LiftedFn& f = g_lifted[i];
-    if (f.va - r.lo < r.size) r.table[f.va - r.lo] = f.fn;
+    image.ranges.push_back(std::move(r));
   }
-  return r;
+  return image;
+}
+
+// The lifted function at `va`, or null if it is not code or not lifted.
+GuestFn LiftedAt(const ImageCode& img, uint64_t va) {
+  const CodeRange* r = FindCode(img, va);
+  return r ? r->table[va - r->lo] : nullptr;
 }
 
 void DumpGuestState64(const Ctx& c) {
@@ -467,59 +491,74 @@ void InitDispatch() {
     FatalF("no lifted code registered (recomp_add_lifted compiles "
            "runtime/lifted_table.cpp into it)");
   InstallFaultHandler();
-  g_exe = TextOf(g_proc->img);
+  g_exe = CodeOf(g_proc->img);
+  if (g_proc->img.entry && !LiftedAt(g_exe, g_proc->img.entry))
+    FatalF("%s: its entry point %08llX is not lifted",
+           g_proc->game.exe_name.c_str(),
+           (unsigned long long)g_proc->img.entry);
   for (const Module& m : g_proc->modules) {
-    CodeRange& r = g_dlls.emplace_back(TextOf(m.img));
+    ImageCode code = CodeOf(m.img);
     // A DLL lifted at another base, or not at all, has no functions here.
-    if (m.img.entry && !r.table[m.img.entry - r.lo])
+    if (m.img.entry && !LiftedAt(code, m.img.entry))
       FatalF("%s at %08llX: its entry point %08llX is not lifted (lift it with "
              "recomp_lift --module, at the same --base)",
              m.name.c_str(), (unsigned long long)m.img.image_base,
              (unsigned long long)m.img.entry);
+    g_dlls.push_back(std::move(code));
   }
 }
 
 void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
-  const CodeRange* r = &g_exe;
-  if (target - r->lo >= r->size) {
-    if (target - kThunkBase64 < kThunkRegionSize) {
-      hle::CallThunk(c, target);
+  if (const CodeRange* r = FindCode(g_exe, target)) {
+    if (GuestFn fn = r->table[target - r->lo]) {
+      fn(c);
       return;
     }
-    r = nullptr;
-    for (const CodeRange& d : g_dlls)
-      if (target - d.lo < d.size) r = &d;
-    if (!r)
-      FatalF("indirect branch to %08llX from %08llX: not code", (unsigned long long)target,
-             (unsigned long long)va);
+    FatalF("indirect branch to unlifted address %08llX from %08llX "
+           "(add it to the manifest as a function entry)",
+           (unsigned long long)target, (unsigned long long)va);
   }
-  if (GuestFn fn = r->table[target - r->lo]) {
-    fn(c);
+  if (target - kThunkBase64 < kThunkRegionSize) {
+    hle::CallThunk(c, target);
     return;
   }
-  FatalF("indirect branch to unlifted address %08llX from %08llX "
-         "(add it to the manifest as a function entry)",
+  for (const ImageCode& d : g_dlls)
+    if (const CodeRange* r = FindCode(d, target)) {
+      if (GuestFn fn = r->table[target - r->lo]) {
+        fn(c);
+        return;
+      }
+      FatalF("indirect branch to unlifted address %08llX from %08llX "
+             "(add it to the manifest as a function entry)",
+             (unsigned long long)target, (unsigned long long)va);
+    }
+  FatalF("indirect branch to %08llX from %08llX: not code",
          (unsigned long long)target, (unsigned long long)va);
 }
 
 void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
-  const CodeRange* r = &g_exe;
-  if (target - r->lo >= r->size) {
-    if (target - kThunkBase < kThunkRegionSize) {
-      hle::CallThunk(c, target);
+  if (const CodeRange* r = FindCode(g_exe, target)) {
+    if (GuestFn fn = r->table[target - r->lo]) {
+      fn(c);
       return;
     }
-    r = nullptr;
-    for (const CodeRange& d : g_dlls)
-      if (target - d.lo < d.size) r = &d;
-    if (!r) FatalF("indirect branch to %08X from %08X: not code", target, va);
+    FatalF("indirect branch to unlifted address %08X from %08X "
+           "(add it to the manifest as a function entry)", target, va);
   }
-  if (GuestFn fn = r->table[target - r->lo]) {
-    fn(c);
+  if (target - kThunkBase < kThunkRegionSize) {
+    hle::CallThunk(c, target);
     return;
   }
-  FatalF("indirect branch to unlifted address %08X from %08X "
-         "(add it to the manifest as a function entry)", target, va);
+  for (const ImageCode& d : g_dlls)
+    if (const CodeRange* r = FindCode(d, target)) {
+      if (GuestFn fn = r->table[target - r->lo]) {
+        fn(c);
+        return;
+      }
+      FatalF("indirect branch to unlifted address %08X from %08X "
+             "(add it to the manifest as a function entry)", target, va);
+    }
+  FatalF("indirect branch to %08X from %08X: not code", target, va);
 }
 
 // The continuation runs in the owning function's catch handler, where a
@@ -553,9 +592,10 @@ void Unreachable(Ctx& c, uint64_t va) {
   (void)c;
   FatalF("returned from a no-return call at %08llX", (unsigned long long)va);
 }
-void Trap(Ctx& c, uint64_t va) {
+void Trap(Ctx& c, uint64_t va, uint32_t code) {
   (void)c;
-  FatalF("breakpoint/trap instruction at %08llX", (unsigned long long)va);
+  FatalF("breakpoint/trap instruction at %08llX (exception %08X)",
+         (unsigned long long)va, code);
 }
 void RaiseDivideError(Ctx& c, uint64_t va) {
   (void)c;
@@ -586,11 +626,13 @@ void FlagCheckFail(Ctx& c, uint32_t va, uint32_t missing) {
     WarnF("flags-check: %08X reads flags %03X that were not spilled for it\n", va, missing);
 }
 
-void Trap(Ctx& c, uint32_t va) {
-  (void)c;
-  // int3 in shipped code is an assert/DebugBreak. EXCEPTION_BREAKPOINT
-  // is not raised through SEH (no game path has needed it); stop loudly.
-  FatalF("breakpoint/trap instruction at %08X", va);
+void Trap(Ctx& c, uint32_t va, uint32_t code) {
+  // int3 in shipped code is an assert/DebugBreak; deliver it to the guest
+  // chain (a debugger's handler or the game's own) when it named a code.
+  // hlt/ud2 have no guest exception to raise and stay fatal.
+  if (code && hle::RaiseTrap(c, va, code)) return;
+  FatalF("breakpoint/trap instruction at %08X (exception %08X)",
+         va, code);
 }
 
 void RaiseDivideError(Ctx& c, uint32_t va) {

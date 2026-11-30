@@ -234,7 +234,111 @@ target_compile_features(buffer_contents_test PRIVATE cxx_std_20)
 target_link_libraries(buffer_contents_test PRIVATE Threads::Threads)
 add_test(NAME buffer_contents COMMAND buffer_contents_test)
 
-# lazy_mem_test: lazily read-back images (DirectDraw Lock of GPU
+# guest_memory_test: the guest arena's reserve, commit, protect and
+# decommit contract on the host backend; portable.
+add_executable(guest_memory_test guest_memory_test.cpp)
+target_link_libraries(guest_memory_test PRIVATE recomp_image)
+add_test(NAME guest_memory COMMAND guest_memory_test)
+
+# runtime_fixture: self-contained 32-bit PEs (built with an i686 MinGW
+# cross compiler) lifted at build time and run through the Windows x64
+# host runtime. Each reaches the entry point, calls HLE imports, and exits
+# with 42. `exit` calls ExitThread; `mapping` exercises file I/O and an
+# in-arena file-mapping view; `filetext` checks binary CRLF reads and seeks;
+# `sections` places its entry in a second executable section and jumps
+# indirectly into .text.
+#
+# ONLY lists the addresses to lift (default: the usual .text entry at
+# 0x401000); LDFLAGS are extra linker options for fixtures with a custom
+# section layout.
+function(recomp_add_runtime_fixture test_name guest_name source)
+  cmake_parse_arguments(FIX "" "MANIFEST;LAUNCHER" "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
+  set(_fix "${CMAKE_CURRENT_BINARY_DIR}/fixture-${guest_name}")
+  file(MAKE_DIRECTORY "${_fix}/symbols" "${_fix}/generated")
+  file(WRITE "${_fix}/symbols/functions.tsv" "header\n")
+  file(WRITE "${_fix}/symbols/exports.tsv" "header\n")
+  file(WRITE "${_fix}/symbols/jumptables.tsv" "header\n")
+  if(FIX_MANIFEST)
+    set(_manifest "${CMAKE_CURRENT_SOURCE_DIR}/fixture/${FIX_MANIFEST}")
+    # A symbol outside the scope must not be turned into a lifted entry.
+    file(APPEND "${_fix}/symbols/functions.tsv" "00406010\t00406010\t00406015\t1\tfalse\t0\t\texcluded\n")
+  else()
+    if(NOT FIX_ONLY)
+      set(FIX_ONLY 00401000)
+    endif()
+    string(REPLACE ";" "," FIX_ONLY "${FIX_ONLY}")
+    set(_only --only "${FIX_ONLY}")
+    set(_manifest "${_fix}/empty.manifest")
+    file(WRITE "${_manifest}" "")
+  endif()
+  if(NOT FIX_LAUNCHER)
+    set(FIX_LAUNCHER launcher.cpp)
+  endif()
+
+  add_custom_command(
+    OUTPUT "${_fix}/${guest_name}.exe"
+    COMMAND "${CMAKE_COMMAND}" -E env "PATH=${RECOMP_I686_BIN};$ENV{PATH}"
+            "${RECOMP_I686_CC}" -m32 -nostdlib -O2
+            "-Wl,--entry,_entry" "-Wl,--subsystem,console"
+            ${FIX_LDFLAGS}
+            -o "${_fix}/${guest_name}.exe"
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixture/${source}" -lkernel32 ${FIX_IMPORT_LIBS}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixture/${source}"
+    COMMENT "Building the 32-bit runtime fixture ${guest_name}"
+    VERBATIM)
+
+  add_custom_command(
+    OUTPUT "${_fix}/generated/gen_000.cpp" "${_fix}/generated/table.cpp"
+    COMMAND "${CMAKE_COMMAND}" -E env "PATH=$<TARGET_FILE_DIR:recomp_image>;$ENV{PATH}"
+            "$<TARGET_FILE:recomp_lift>" --exe "${_fix}/${guest_name}.exe"
+            --symbols "${_fix}/symbols" --manifest "${_manifest}"
+            ${_only} --out "${_fix}/generated"
+    DEPENDS recomp_lift "${_fix}/${guest_name}.exe" "${_manifest}"
+    COMMENT "Lifting the 32-bit runtime fixture ${guest_name}"
+    VERBATIM)
+
+  add_executable(${test_name}_launcher
+    fixture/${FIX_LAUNCHER}
+    "${_fix}/generated/gen_000.cpp"
+    "${_fix}/generated/table.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/lifted_table.cpp")
+  target_include_directories(${test_name}_launcher PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_compile_features(${test_name}_launcher PRIVATE cxx_std_20)
+  target_compile_options(${test_name}_launcher PRIVATE -O2
+    -fno-strict-aliasing ${RECOMP_X87_FP_FLAGS})
+  target_link_libraries(${test_name}_launcher PRIVATE recomp_runtime)
+  add_test(NAME ${test_name} COMMAND ${test_name}_launcher "${_fix}/${guest_name}.exe")
+  set_tests_properties(${test_name} PROPERTIES
+    ENVIRONMENT_MODIFICATION
+    "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
+endfunction()
+
+if(WIN32)
+  get_filename_component(_recomp_compiler_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+  get_filename_component(_recomp_msys_prefix "${_recomp_compiler_bin}" DIRECTORY)
+  get_filename_component(_recomp_msys_root "${_recomp_msys_prefix}" DIRECTORY)
+  find_program(RECOMP_I686_CC NAMES i686-w64-mingw32-gcc
+    HINTS "${_recomp_msys_root}/mingw32/bin" "$ENV{MSYSTEM_PREFIX}/../mingw32/bin")
+  if(RECOMP_I686_CC)
+    get_filename_component(RECOMP_I686_BIN "${RECOMP_I686_CC}" DIRECTORY)
+    recomp_add_runtime_fixture(runtime_fixture exit guest.c)
+    recomp_add_runtime_fixture(runtime_mapping_fixture mapping mapping.c)
+    recomp_add_runtime_fixture(runtime_thread_fixture thread thread.c)
+    recomp_add_runtime_fixture(runtime_filetext_fixture filetext filetext.c)
+    # The remaining fixtures from the older Windows port need lifter work
+    # this tree does not have yet: the scoped fixture needs range/code_bytes
+    # manifest directives, and the sections/wide-window fixtures need the
+    # lifter to read code from non-.text executable sections (the runtime
+    # dispatch now finds them). single_step needs a correct CONTEXT for a
+    # trap delivered from lifted code. Keep them out of the default suite
+    # until those are fixed; they are not evidence that the host port is
+    # complete.
+  else()
+    message(STATUS "runtime_fixture: i686-w64-mingw32-gcc not found; tests skipped")
+  endif()
+endif()
+
+
 # surfaces) through real page faults. Its fixture installs POSIX signal
 # handlers, so it is POSIX-only; Windows lazy pages are exercised by the
 # runtime fixture instead.

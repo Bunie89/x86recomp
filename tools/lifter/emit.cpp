@@ -2551,8 +2551,12 @@ void InsnEmitter::Emit64() {
       return;
     }
     case ZYDIS_MNEMONIC_INT3:
-    case ZYDIS_MNEMONIC_INT:
+      L(Fmt("LIFT_SPILL; ::recomp::Trap(c, %s, 0x80000003u); LIFT_RELOAD;", va.c_str()));
+      return;
     case ZYDIS_MNEMONIC_INT1:
+      L(Fmt("LIFT_SPILL; ::recomp::Trap(c, %s, 0x80000004u); LIFT_RELOAD;", va.c_str()));
+      return;
+    case ZYDIS_MNEMONIC_INT:
     case ZYDIS_MNEMONIC_HLT:
     case ZYDIS_MNEMONIC_UD2:
       L(Fmt("LIFT_SPILL; ::recomp::Trap(c, %s); LIFT_RELOAD;", va.c_str()));
@@ -2955,8 +2959,14 @@ void InsnEmitter::Emit() {
             GotoOrTail(RelTarget(in_)).c_str()));
       return;
     case ZYDIS_MNEMONIC_INT3:
-    case ZYDIS_MNEMONIC_INT:
+      L(Fmt("LIFT_SPILL; ::recomp::Trap(c, %s, 0x80000003u); LIFT_RELOAD;",
+            Hex(in_.va).c_str()));
+      return;
     case ZYDIS_MNEMONIC_INT1:
+      L(Fmt("LIFT_SPILL; ::recomp::Trap(c, %s, 0x80000004u); LIFT_RELOAD;",
+            Hex(in_.va).c_str()));
+      return;
+    case ZYDIS_MNEMONIC_INT:
     case ZYDIS_MNEMONIC_INTO:
     case ZYDIS_MNEMONIC_HLT:
     case ZYDIS_MNEMONIC_UD2:

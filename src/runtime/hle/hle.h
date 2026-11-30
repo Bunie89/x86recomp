@@ -168,6 +168,10 @@ uint32_t PutCounted(gaddr buf, uint32_t cap, const std::string& s, bool wide);
 // inaccessible.
 bool EnsureReadable(Ctx& c, gaddr va, uint64_t len);
 
+// Delivers a CPU trap (int3, int1, or an illegal instruction) to the guest
+// SEH chain as `code`. True if a handler continued; false if unhandled.
+bool RaiseTrap(Ctx& c, uint32_t va, uint32_t code);
+
 }  // namespace recomp::hle
 
 #define RECOMP_HLE_CAT2(a, b) a##b
