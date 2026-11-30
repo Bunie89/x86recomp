@@ -101,12 +101,14 @@ int main(int argc, char** argv) {
   }
   if (w != 64 || h != 64 || !Pixel(px, w, 32, 32, 0xFF, 0xFF, 0xFF) ||
       !Pixel(px, w, 48, 18, 0xFF, 0x00, 0x00) ||
+      !Pixel(px, w, 10, 45, 0x00, 0xFF, 0x00) ||
       !Pixel(px, w, 2, 2, 0x20, 0x30, 0x40)) {
     std::fprintf(stderr,
                  "d3d9_frame: %dx%d, fixed-function, shader and clear pixels are wrong\n",
                  w, h);
     Report(px, w, 32, 32, "fixed-function");
     Report(px, w, 48, 18, "shader");
+    Report(px, w, 10, 45, "indexed shader");
     Report(px, w, 2, 2, "clear");
     return 1;
   }

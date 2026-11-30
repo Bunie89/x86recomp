@@ -116,6 +116,47 @@ void entry(void) {
   };
   device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1, tri, 3 * sizeof(float));
 
+  // The same shader pair, now with a managed vertex buffer and an index
+  // buffer: pixel (10, 45) is green (the pixel shader's c0 is white).
+  IDirect3DVertexBuffer9* vb = 0;
+  if (FAILED(device->lpVtbl->CreateVertexBuffer(device, 3 * 3 * sizeof(float), 0,
+                                                D3DFVF_XYZ, D3DPOOL_MANAGED, &vb, 0)))
+    ExitProcess(6);
+  void* locked = 0;
+  if (FAILED(vb->lpVtbl->Lock(vb, 0, 0, &locked, 0))) ExitProcess(7);
+  {
+    float* p = (float*)locked;
+    static const float verts[9] = {
+        -0.9f, -0.2f, 0.5f,
+        -0.2f, -0.2f, 0.5f,
+        -0.9f, -0.9f, 0.5f,
+    };
+    int i;
+    for (i = 0; i < 9; i++) p[i] = verts[i];
+  }
+  vb->lpVtbl->Unlock(vb);
+
+  IDirect3DIndexBuffer9* ib = 0;
+  if (FAILED(device->lpVtbl->CreateIndexBuffer(device, 3 * sizeof(WORD), 0,
+                                               D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, 0)))
+    ExitProcess(8);
+  if (FAILED(ib->lpVtbl->Lock(ib, 0, 0, &locked, 0))) ExitProcess(9);
+  {
+    WORD* p = (WORD*)locked;
+    p[0] = 0;
+    p[1] = 1;
+    p[2] = 2;
+  }
+  ib->lpVtbl->Unlock(ib);
+
+  device->lpVtbl->SetStreamSource(device, 0, vb, 0, 3 * sizeof(float));
+  device->lpVtbl->SetIndices(device, ib);
+  static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+  device->lpVtbl->SetVertexShaderConstantF(device, 0, green, 1);
+  device->lpVtbl->SetPixelShaderConstantF(device, 0, white, 1);
+  if (FAILED(device->lpVtbl->DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1)))
+    ExitProcess(10);
+
   device->lpVtbl->EndScene(device);
   device->lpVtbl->Present(device, 0, 0, 0, 0);
 
