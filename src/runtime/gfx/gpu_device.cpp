@@ -821,7 +821,7 @@ class GpuDevice final : public Device {
   void ReadBack(const Rect& r, void* dst, uint32_t pitch, Format fmt) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     ReadTexture(pass_color_, pass_w_, pass_h_, r, dst, pitch, fmt, pass_levels_[0],
-                static_cast<SDL_GPUTextureFormat>(pass_fmts_[0]));
+                static_cast<SDL_GPUTextureFormat>(pass_fmts_[0]), pass_alpha_);
   }
 
   uint32_t StartReadBack(const Rect& r) override {
@@ -829,7 +829,7 @@ class GpuDevice final : public Device {
     uint32_t t = next_read_++;
     if (!t) t = next_read_++;
     reads_[t] = StartRead(pass_color_, pass_w_, pass_h_, r, false, pass_levels_[0],
-                          static_cast<SDL_GPUTextureFormat>(pass_fmts_[0]));
+                          static_cast<SDL_GPUTextureFormat>(pass_fmts_[0]), pass_alpha_);
     return t;
   }
 
@@ -859,6 +859,7 @@ class GpuDevice final : public Device {
     std::lock_guard<std::recursive_mutex> l(mu_);
     SDL_GPUTexture* tex = nullptr;
     SDL_GPUTextureFormat gpu_format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    bool alpha = false;
     int w = 0, h = 0;
     if (!id) {
       tex = backbuffer_;
@@ -866,13 +867,14 @@ class GpuDevice final : public Device {
       h = bb_h_;
     } else {
       auto it = textures_.find(id);
-      if (it == textures_.end()) return;
+      if (it == textures_.end() || level < 0 || level >= it->second.levels) return;
       tex = it->second.tex;
+      alpha = HasAlpha(it->second.fmt);
       w = LevelSize(it->second.w, level);
       h = LevelSize(it->second.h, level);
       gpu_format = GpuFormat(it->second.fmt);
     }
-    ReadTexture(tex, w, h, r, dst, pitch, fmt, level, gpu_format);
+    ReadTexture(tex, w, h, r, dst, pitch, fmt, level, gpu_format, alpha);
   }
 
   void PresentFront() override {
@@ -1552,6 +1554,7 @@ void r_color0(inout vec4 c) {
     Rect r{}, c{};
     SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     uint32_t row_bytes = 0;
+    bool alpha = false;
     SDL_GPUTransferBuffer* tb = nullptr;
     SDL_GPUFence* fence = nullptr;
     bool own = false;
@@ -2231,8 +2234,9 @@ void main() {
 
   void ReadTexture(SDL_GPUTexture* tex, int tw, int th, const Rect& r, void* dst, uint32_t pitch,
                    Format fmt, int level = 0,
-                   SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM) {
-    Read rd = StartRead(tex, tw, th, r, true, level, format);
+                   SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+                   bool alpha = false) {
+    Read rd = StartRead(tex, tw, th, r, true, level, format, alpha);
     FinishRead(rd, dst, pitch, fmt);
   }
 
@@ -2249,7 +2253,8 @@ void main() {
   // so far) into a download transfer buffer: the shared one for a read
   // finished at once (ReadTexture), else one of the read's own.
   Read StartRead(SDL_GPUTexture* tex, int tw, int th, const Rect& r, bool shared, int level = 0,
-                 SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM) {
+                 SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+                 bool alpha = false) {
     Flush();
     Read rd;
     rd.r = r;
@@ -2257,6 +2262,7 @@ void main() {
     int w = rd.c.right - rd.c.left, h = rd.c.bottom - rd.c.top;
     if (w <= 0 || h <= 0 || !tex) return rd;
     rd.format = format;
+    rd.alpha = alpha;
     // Only colour render targets reach this path; use the actual GPU format.
     const uint32_t block = SDL_GPUTextureFormatTexelBlockSize(format);
     if (!block || uint64_t(w) * block > UINT32_MAX / uint32_t(h))
@@ -2320,9 +2326,11 @@ void main() {
         const auto* s = reinterpret_cast<const uint32_t*>(row);
         if (fmt == Format::X8R8G8B8 || fmt == Format::A8R8G8B8) {
           auto* o = reinterpret_cast<uint32_t*>(out);
-          for (int x = 0; x < w; x++) o[x] = s[x] | 0xFF000000u;
+          const uint32_t mask = rd.alpha && fmt == Format::A8R8G8B8 ? 0 : 0xFF000000u;
+          for (int x = 0; x < w; x++) o[x] = s[x] | mask;
         } else {
-          for (int x = 0; x < w; x++) EncodePixel(out + size_t(x) * bpp, fmt, s[x] | 0xFF000000u);
+          const uint32_t mask = rd.alpha ? 0 : 0xFF000000u;
+          for (int x = 0; x < w; x++) EncodePixel(out + size_t(x) * bpp, fmt, s[x] | mask);
         }
       }
       SDL_UnmapGPUTransferBuffer(dev_, rd.tb);
