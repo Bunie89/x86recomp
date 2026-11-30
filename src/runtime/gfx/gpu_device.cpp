@@ -422,7 +422,7 @@ class GpuDevice final : public Device {
   ~GpuDevice() override {
     if (!dev_) return;
     SDL_WaitForGPUIdle(dev_);
-    for (SDL_GPUFence* f : in_flight_) SDL_ReleaseGPUFence(dev_, f);
+    for (const InFlight& f : in_flight_) SDL_ReleaseGPUFence(dev_, f.fence);
     for (auto& [t, rd] : reads_) FinishRead(rd, nullptr, 0, Format::Unknown);
     for (auto& [k, p] : pipelines_) SDL_ReleaseGPUGraphicsPipeline(dev_, p);
     for (auto& [k, p] : shader_pipelines_) SDL_ReleaseGPUGraphicsPipeline(dev_, p);
@@ -1759,22 +1759,50 @@ void r_color0(inout vec4 c) {
 
   // ---- flush: one copy pass, then one render pass for the target
 
-  // Submits cmd, keeping at most kMaxInFlight submissions unfinished.
-  // Each flush maps the upload transfer buffer cycling: while earlier
-  // submissions still use it, SDL gives the mapping a fresh buffer of the
-  // same size and keeps it for reuse. Unbounded, a burst of flushes with
-  // no present to pace it (every texture upload while a level loads) piled
-  // up tens of GB of staging memory.
+  // A single upload ring shared by submissions. Reuse only retired ranges.
+  uint8_t* MapUpload(size_t bytes) {
+    if (bytes > (size_t(1) << 30)) FatalF("gfx: upload too large");
+    bytes = (bytes + 255) & ~size_t(255);
+    if (!upload_tb_ || upload_tb_cap_ < 2 * bytes) {
+      while (!in_flight_.empty()) Retire();
+      if (upload_tb_) SDL_ReleaseGPUTransferBuffer(dev_, upload_tb_);
+      upload_tb_cap_ = std::max<uint32_t>(upload_tb_cap_, 32u << 20);
+      while (upload_tb_cap_ < 2 * bytes) upload_tb_cap_ *= 2;
+      SDL_GPUTransferBufferCreateInfo tbi{};
+      tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+      tbi.size = upload_tb_cap_;
+      upload_tb_ = SDL_CreateGPUTransferBuffer(dev_, &tbi);
+      if (!upload_tb_) FatalF("gfx: transfer buffer: %s", SDL_GetError());
+      upload_head_ = upload_tail_ = 0;
+    }
+    if (upload_head_ % upload_tb_cap_ + bytes > upload_tb_cap_)
+      upload_head_ += upload_tb_cap_ - upload_head_ % upload_tb_cap_;
+    while (upload_head_ + bytes - upload_tail_ > upload_tb_cap_) Retire();
+    upload_at_ = Uint32(upload_head_ % upload_tb_cap_);
+    upload_head_ += bytes;
+    auto* p = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(dev_, upload_tb_, false));
+    if (!p) FatalF("gfx: map upload buffer: %s", SDL_GetError());
+    return p + upload_at_;
+  }
+
+  void Retire() {
+    if (in_flight_.empty()) {
+      upload_tail_ = upload_head_;
+      return;
+    }
+    SDL_WaitForGPUFences(dev_, true, &in_flight_.front().fence, 1);
+    SDL_ReleaseGPUFence(dev_, in_flight_.front().fence);
+    upload_tail_ = in_flight_.front().upload_end;
+    in_flight_.pop_front();
+  }
+
   void Submit(SDL_GPUCommandBuffer* cmd) {
     SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     if (!f) FatalF("gfx: SDL_SubmitGPUCommandBuffer: %s", SDL_GetError());
-    in_flight_.push_back(f);
+    in_flight_.push_back({f, upload_head_});
     while (!in_flight_.empty() &&
-           (in_flight_.size() > kMaxInFlight || SDL_QueryGPUFence(dev_, in_flight_.front()))) {
-      SDL_WaitForGPUFences(dev_, true, &in_flight_.front(), 1);
-      SDL_ReleaseGPUFence(dev_, in_flight_.front());
-      in_flight_.pop_front();
-    }
+           (in_flight_.size() > kMaxInFlight || SDL_QueryGPUFence(dev_, in_flight_.front().fence)))
+      Retire();
   }
 
   void Flush() {
@@ -1787,17 +1815,7 @@ void r_color0(inout vec4 c) {
     size_t ubytes = (upload_bytes_.size() + 15) & ~size_t(15);
     size_t total = ubytes + vbytes + ibytes;
     if (total) {
-      if (!upload_tb_ || upload_tb_cap_ < total) {
-        if (upload_tb_) SDL_ReleaseGPUTransferBuffer(dev_, upload_tb_);
-        upload_tb_cap_ = std::max<uint32_t>(upload_tb_cap_ ? upload_tb_cap_ : 4u << 20, 4u << 20);
-        while (upload_tb_cap_ < total) upload_tb_cap_ *= 2;
-        SDL_GPUTransferBufferCreateInfo tbi{};
-        tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        tbi.size = upload_tb_cap_;
-        upload_tb_ = SDL_CreateGPUTransferBuffer(dev_, &tbi);
-        if (!upload_tb_) FatalF("gfx: transfer buffer: %s", SDL_GetError());
-      }
-      auto* p = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(dev_, upload_tb_, true));
+      auto* p = MapUpload(total);
       if (!upload_bytes_.empty()) std::memcpy(p, upload_bytes_.data(), upload_bytes_.size());
       if (vbytes) std::memcpy(p + ubytes, verts_.data(), vbytes);
       if (ibytes) std::memcpy(p + ubytes + vbytes, indices_.data(), ibytes);
@@ -1807,7 +1825,7 @@ void r_color0(inout vec4 c) {
       for (const Upload& u : uploads_) {
         SDL_GPUTextureTransferInfo src{};
         src.transfer_buffer = upload_tb_;
-        src.offset = u.offset;
+        src.offset = upload_at_ + u.offset;
         src.pixels_per_row = u.pixels_per_row;
         src.rows_per_layer = u.rows;
         SDL_GPUTextureRegion dst{};
@@ -1823,13 +1841,13 @@ void r_color0(inout vec4 c) {
       }
       if (vbytes) {
         EnsureBuffer(vbuf_, vbuf_cap_, vbytes, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
-        SDL_GPUTransferBufferLocation src{upload_tb_, Uint32(ubytes)};
+        SDL_GPUTransferBufferLocation src{upload_tb_, Uint32(upload_at_ + ubytes)};
         SDL_GPUBufferRegion dst{vbuf_, 0, Uint32(vbytes)};
         SDL_UploadToGPUBuffer(cp, &src, &dst, true);
       }
       if (ibytes) {
         EnsureBuffer(ibuf_, ibuf_cap_, ibytes, SDL_GPU_BUFFERUSAGE_INDEX);
-        SDL_GPUTransferBufferLocation src{upload_tb_, Uint32(ubytes + vbytes)};
+        SDL_GPUTransferBufferLocation src{upload_tb_, Uint32(upload_at_ + ubytes + vbytes)};
         SDL_GPUBufferRegion dst{ibuf_, 0, Uint32(ibytes)};
         SDL_UploadToGPUBuffer(cp, &src, &dst, true);
       }
@@ -2936,9 +2954,12 @@ void main() {
   SDL_GPUBuffer* ibuf_ = nullptr;
   uint32_t vbuf_cap_ = 0, ibuf_cap_ = 0;
   SDL_GPUTransferBuffer* upload_tb_ = nullptr;
-  static constexpr size_t kMaxInFlight = 4;
+  static constexpr size_t kMaxInFlight = 32;
   static constexpr size_t kUploadBatch = 8u << 20;
-  std::deque<SDL_GPUFence*> in_flight_;  // submitted, not known finished
+  struct InFlight { SDL_GPUFence* fence; uint64_t upload_end; };
+  std::deque<InFlight> in_flight_;
+  uint64_t upload_head_ = 0, upload_tail_ = 0;
+  Uint32 upload_at_ = 0;
   SDL_GPUTransferBuffer* download_tb_ = nullptr;
   std::map<uint32_t, Read> reads_;  // StartReadBack tickets
   uint32_t next_read_ = 1;
