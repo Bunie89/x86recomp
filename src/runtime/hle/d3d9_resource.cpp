@@ -455,7 +455,12 @@ Texture::~Texture() {
     } else if (l.mem) {
       HeapFreeProcess(l.mem);
     }
-    if (l.surface) com::Release(l.surface->guest);
+    // Shutdown walks the published objects in address order and can
+    // release this level surface before its texture. Release it only
+    // while it is still registered, so the owner's cleanup does not
+    // release the same guest block twice.
+    if (l.surface && com::Find(l.surface->guest))
+      com::Release(l.surface->guest);
   }
 }
 

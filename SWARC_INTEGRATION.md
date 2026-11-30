@@ -215,7 +215,7 @@ Known gaps, deliberately recorded rather than hidden:
 
 ## Fifth pass: D3D9 resource and readback correctness
 
-Checkpoint: `archive/windows-x64-56-tests` at `03b8c8c824a903950f1e5aac6f5a601fa5269f26` preserves the locally reported 56-test baseline. New changes are on `stabilization/windows-x64`; they have not been built or run here.
+Checkpoint: `archive/windows-x64-56-tests` at `03b8c8c824a903950f1e5aac6f5a601fa5269f26` preserves the locally reported 56-test baseline. The four commits below were built and run on native Windows x64 in the existing `build/win64` configuration; results follow the verification checklist.
 
 - `d07469d`: track offscreen locks, reject copies with locked surfaces, accept SYSTEMMEM offscreen sources in UpdateSurface, use accounted LevelMem allocations, avoid allocating unused DEFAULT texture shadows, protect existing shared lock shadows from in-flight writes, and distinguish NO_DIRTY_UPDATE from READONLY. GetRenderTargetData now checks locked offscreen destinations and returns E_OUTOFMEMORY for failed level allocations.
 - `3636f55`: preserve source alpha in SDL_GPU synchronous and ticketed readback; keep opaque alpha for XRGB/front/back surfaces; validate mip levels.
@@ -224,6 +224,37 @@ Checkpoint: `archive/windows-x64-56-tests` at `03b8c8c824a903950f1e5aac6f5a601fa
 ### Verification requested
 
 Rebuild the existing Windows configuration and run CTest, especially `runtime_d3d9_frame_fixture` and `gpu_frame`. The new guest fixture exit codes 20–30 identify the new resource checks. Compare the actual alpha value against 0x40203040 if exit 25 occurs. Run the real-game smoke test again. Do not weaken the pixel checks to hide a regression. The new fixture exercises only a subset of the D3D9 resource rules.
+
+### Verification result
+
+The existing RelWithDebInfo configuration reconfigured and compiled
+cleanly on native Windows x64. `ctest -C RelWithDebInfo` passes 56/56;
+`gpu_frame` and `runtime_d3d9_frame_fixture` both pass.
+
+The first fixture run aborted during process shutdown in
+`com::Shutdown`. The shutdown walk could release a texture's level
+surface before its texture, after which `Texture::~Texture` released the
+same guest block again. The texture destructor now releases a level
+surface only while it is still registered, so an owner's cleanup cannot
+double-release a child already removed by shutdown. The guest-facing
+`Release` path still treats an unknown object as fatal.
+
+With that fix, the fixture's new exit codes 20–30 all pass: offscreen
+lock exclusion and double-unlock rejection, `GetRenderTargetData` with a
+locked destination, exact A8R8G8B8 alpha `0x40203040`, `UpdateSurface`
+from a SYSTEMMEM offscreen source, invalid-rectangle rejection, and the
+partial upload sampled as magenta. The original 64x64 screenshot checks
+are unchanged.
+
+The real-game smoke in the temporary tree, with anti-aliasing, anisotropy,
+ray tracing and scaling disabled, reached the title, offline sign-in, the
+character and difficulty screens and the first-level intro movie. There
+was no fatal error or COM lifetime failure; the title's own D3D9 path
+produced the captured frames. The 1,478-file game-directory snapshot is
+unchanged. Startup and level loading produced hitches up to 12.3 s,
+including the watchdog's 5.3 s no-present report, in the same class as
+the preserved baseline's load stall; neither corrupted the rendered
+frames.
 
 ### Remaining gaps
 
