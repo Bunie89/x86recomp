@@ -179,6 +179,13 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  if (!only.empty()) {
+    for (const auto& m : p.modules)
+      if (m.scoped) {
+        std::fprintf(stderr, "--only cannot be combined with scoped manifest ranges\n");
+        return 2;
+      }
+  }
   lifter::Decoder dec(p.x64);
   // Files lifted from x64 images see lifted.h's x64 register model.
   std::string prologue = kFilePrologue;
@@ -254,7 +261,7 @@ int main(int argc, char** argv) {
   };
   for (const auto& m : p.modules)
     for (const auto& sec : m.img.sections) {
-      if (!only.empty()) break;
+      if (!only.empty() || m.scoped) break;
       if (sec.name != ".rdata" && sec.name != ".data") continue;
       if (p.x64)  // pointers are 8 bytes, 8-aligned
         for (uint64_t a = sec.va; a + 8 <= sec.va + sec.vsize; a += 8)
@@ -271,7 +278,7 @@ int main(int argc, char** argv) {
     while (!work.empty()) {
       uint64_t e = work.front();
       work.pop_front();
-      if (!done.insert(e).second) continue;
+      if (!done.insert(e).second || p.external.count(e)) continue;
       lifter::Function f;
       lifter::BuildFunction(p, dec, e, &f);
       // Switch tables Ghidra did not export: recover them and rebuild, as
@@ -316,7 +323,7 @@ int main(int argc, char** argv) {
           if (p.entries.insert(t).second) work.push_back(t);
         }
       const lifter::Module* fm = p.TextOf(e);
-      if (!only.empty()) continue;
+      if (!only.empty() || (fm && fm->scoped)) continue;
       for (const auto& [va, in] : f.insns) {
         if (!in.ok) continue;
         for (int i = 0; i < in.d.operand_count_visible; i++) {
@@ -344,6 +351,7 @@ int main(int argc, char** argv) {
     };
     for (const auto& m : p.modules)
       for (uint64_t at : m.img.fixups) {
+        if (m.scoped) break;
         const auto sec = std::find_if(m.img.sections.begin(), m.img.sections.end(),
                                       [&](const auto& s) { return at - s.va < s.vsize; });
         if (sec == m.img.sections.end() || sec->name == ".rdata" || sec->name == ".data" ||
@@ -442,6 +450,7 @@ int main(int argc, char** argv) {
   };
 
   for (uint64_t e : p.entries) {
+    if (p.external.count(e)) continue;
     if (const lifter::Module* m = p.TextOf(e); m && m != cur) {
       flush();
       cur = m;

@@ -75,22 +75,31 @@ Flow Classify(const Program& p, const Function& f, const Insn& in,
   const auto& op0 = in.ops[0];
   switch (d.mnemonic) {
     case ZYDIS_MNEMONIC_RET:
+      return p.ret_table_sites.count(in.va) ? Flow::JumpTable : Flow::Return;
     case ZYDIS_MNEMONIC_IRET:
     case ZYDIS_MNEMONIC_IRETD:
       return Flow::Return;
     case ZYDIS_MNEMONIC_INT3:
+    case ZYDIS_MNEMONIC_INT1:
+      // Delivered to the 32-bit guest SEH chain; a handler can continue at
+      // the next instruction, so the code after it is reachable. x64 trap
+      // delivery is not implemented, so there it stays fatal.
+      return p.x64 ? Flow::Stop : Flow::Fall;
+    case ZYDIS_MNEMONIC_INT:
+      // A software interrupt is fatal here (no handler), but its
+      // fall-through is still lifted as the reference path.
+      return Flow::Fall;
     case ZYDIS_MNEMONIC_HLT:
     case ZYDIS_MNEMONIC_UD2:
-    case ZYDIS_MNEMONIC_INT:
     case ZYDIS_MNEMONIC_INTO:
-    case ZYDIS_MNEMONIC_INT1:
-      return d.mnemonic == ZYDIS_MNEMONIC_INT ? Flow::Fall : Flow::Stop;
+      return Flow::Stop;
     case ZYDIS_MNEMONIC_JMP:
       if (op0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         *target = RelTarget(in);
         return IsOtherEntry(p, f, *target) ? Flow::TailCall : Flow::Jump;
       }
       if (op0.type == ZYDIS_OPERAND_TYPE_POINTER) return Flow::Stop;
+      if (p.return_jumps.count(in.va)) return Flow::Return;
       return p.jumptables.count(in.va) ? Flow::JumpTable : Flow::TailDispatch;
     case ZYDIS_MNEMONIC_CALL:
       if (op0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -195,7 +204,7 @@ bool RecoverJumpTable64(const Program& p, const Function& f, const Insn& jmp,
   const Module* mod = p.TextOf(jmp.va);
   const uint64_t image = mod->img.image_base;
   auto in_text = [&](uint64_t a, uint64_t n) {
-    return n && p.TextOf(a) == mod && p.TextOf(a + n - 1) == mod;
+    return p.TextOf(a) == mod && p.ContainsCode(a, n);
   };
   auto reg = [](const ZydisDecodedOperand& o) {
     return o.type == ZYDIS_OPERAND_TYPE_REGISTER ? Full(o.reg.value) : ZYDIS_REGISTER_NONE;
@@ -313,7 +322,7 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
   // MSVC places the tables in .text after the function.
   const Module* mod = p.TextOf(jmp.va);
   auto in_text = [&](uint64_t a, uint32_t n) {
-    return n && p.TextOf(a) == mod && p.TextOf(a + n - 1) == mod;
+    return p.TextOf(a) == mod && p.ContainsCode(a, n);
   };
   // Walk back from the jmp through the straight-line code before it
   // (the compiler schedules unrelated instructions in between, e.g. a
@@ -412,7 +421,7 @@ void BuildFunction(const Program& p, const Decoder& dec, uint64_t entry,
   auto reach = [&](uint64_t va) {
     if (!p.InText(va)) {
       char buf[96];
-      std::snprintf(buf, sizeof buf, "branch to %08llX outside .text",
+      std::snprintf(buf, sizeof buf, "branch to %08llX outside executable code",
                     (unsigned long long)va);
       f.warnings.push_back(buf);
       return;

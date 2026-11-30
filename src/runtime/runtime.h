@@ -266,9 +266,6 @@ uint32_t GuestProcessorCount();
 inline constexpr uint32_t kPebVa = 0x7FFDF000;
 inline constexpr uint32_t kTebTop = 0x7FFDE000;
 inline constexpr uint32_t kTebStride = 0x1000;
-// Return address pushed when the host calls into guest code; reaching it
-// means the guest function returned to us.
-inline constexpr uint32_t kReturnToHost = kThunkBase + kThunkRegionSize - 0x10;
 
 // x64 guests (ARCHITECTURE.md, "64-bit guests"): a 64 GiB arena with
 // nothing below 4 GiB. From the top: the thunks (pe_image.h), the pseudo
@@ -281,7 +278,6 @@ inline constexpr gaddr kPebVa64 = 0xFFD000000;
 inline constexpr gaddr kTebTop64 = kPebVa64;
 inline constexpr uint32_t kTebStride64 = 0x2000;
 inline constexpr gaddr kTebLo64 = kTebTop64 - 0x1000000;  // room for 2048
-inline constexpr gaddr kReturnToHost64 = kThunkBase64 + kThunkRegionSize - 0x10;
 
 // A lifted DLL (GameConfig::lifted_dlls). All of them are mapped at
 // startup, so their address ranges stay free; LoadLibrary makes one

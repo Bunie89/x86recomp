@@ -100,6 +100,9 @@ struct WndClass {
   std::string name;  // lower case
   uint32_t style = 0, wndproc = 0, wnd_extra = 0;
   uint16_t atom = 0;
+  // Its procedure takes WCHARs (RegisterClassW/ExW), so messages that
+  // carry strings convert to its encoding.
+  bool unicode = false;
 };
 
 struct Window {
@@ -1368,8 +1371,14 @@ using namespace win32;
 
 // g_classes key of a class name argument: an atom (MAKEINTATOM) or a name.
 // A class name or atom; `wide` for the W functions (names are kept narrow).
+// A class name, or an atom resolved against the registered classes.
 std::string ClassKey(uint32_t name, bool wide = false) {
-  if (name < 0x10000) return "#" + std::to_string(name);
+  if (name < 0x10000) {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    auto it = std::find_if(g_classes.begin(), g_classes.end(),
+                           [name](const auto& e) { return e.second.atom == name; });
+    return it != g_classes.end() ? it->first : "#" + std::to_string(name);
+  }
   return Lower(wide ? win32::Narrow(GWStr(name)) : GStr(name));
 }
 
@@ -1396,6 +1405,7 @@ uint32_t RegisterWndClass(uint32_t wc, bool wide = false) {
   k.wndproc = Rd32(wc + 4);
   k.wnd_extra = Rd32(wc + 12);
   k.name = ClassKey(Rd32(wc + 36), wide);
+  k.unicode = wide;
   std::lock_guard<std::recursive_mutex> l(g_mu);
   if (g_classes.count(k.name)) {
     SetLastError(kErrorClassAlreadyExists);
@@ -1440,8 +1450,27 @@ HLE("user32.dll", SetClassLongA, 3) {
 
 // ---- windows ---------------------------------------------------------------
 
+// CreateWindowEx calls a Unicode class's procedure with a Unicode
+// CREATESTRUCT even when the caller used CreateWindowExA (and vice versa).
+// The result is a process-heap copy for the message, or 0 when the
+// caller's string already has the procedure's encoding.
+uint32_t ConvertCreationString(uint32_t source, bool wide, bool proc_wide) {
+  if (!source || wide == proc_wide) return 0;
+  if (proc_wide) {
+    std::u16string text = win32::Widen(GStr(source));
+    uint32_t dest = HeapAllocProcess(uint32_t((text.size() + 1) * 2), false);
+    for (size_t i = 0; i <= text.size(); i++) Wr16(dest + 2 * i, text[i]);
+    return dest;
+  }
+  std::string text = win32::Narrow(GWStr(source));
+  uint32_t dest = HeapAllocProcess(uint32_t(text.size() + 1), false);
+  PutStr(dest, text);
+  return dest;
+}
+
 // CreateWindowExA/W. Window titles and class names are kept narrow; the
-// CREATESTRUCT passes the caller's own strings.
+// CREATESTRUCT passes the caller's own strings (converted to the class
+// procedure's encoding).
 uint32_t CreateWindowEx(Ctx& c, bool wide) {
   uint32_t exstyle = Arg(c, 0), cls_va = Arg(c, 1), title_va = Arg(c, 2),
            style = Arg(c, 3), parent = Arg(c, 8), menu = Arg(c, 9),
@@ -1451,11 +1480,12 @@ uint32_t CreateWindowEx(Ctx& c, bool wide) {
   std::string cls = ClassKey(cls_va, wide);
   EnsureSystemClasses();
   Window win;
+  bool proc_wide = false;
   {
     std::lock_guard<std::recursive_mutex> l(g_mu);
     auto it = g_classes.find(cls);
     if (it == g_classes.end()) {
-      WarnF("CreateWindowExA: unknown class %s\n", cls.c_str());
+      WarnF("CreateWindowEx%c: unknown class %s\n", wide ? 'W' : 'A', cls.c_str());
       SetLastError(kErrorCannotFindWndClass);
       return 0;
     }
@@ -1464,6 +1494,7 @@ uint32_t CreateWindowEx(Ctx& c, bool wide) {
     win.cls = cls;
     win.wndproc = it->second.wndproc;
     win.class_style = it->second.style;
+    proc_wide = it->second.unicode;
     win.extra.assign(it->second.wnd_extra, 0);
   }
   constexpr int32_t kUseDefault = int32_t(0x80000000);
@@ -1501,7 +1532,11 @@ uint32_t CreateWindowEx(Ctx& c, bool wide) {
   RECOMP_TRACE("  CreateWindowEx(%s, \"%s\", style %08X, %d,%d %dx%d) -> %X\n",
             cls.c_str(), title.c_str(), style, x, y, w, h, hwnd);
 
-  // CREATESTRUCTA in a process-heap block.
+  // CREATESTRUCTA in a process-heap block. Its strings use the encoding
+  // of the registered procedure; a class atom stays numeric.
+  uint32_t proc_title = ConvertCreationString(title_va, wide, proc_wide);
+  uint32_t proc_class =
+      cls_va >= 0x10000 ? ConvertCreationString(cls_va, wide, proc_wide) : 0;
   uint32_t cs = HeapAllocProcess(48, true);
   Wr32(cs + 0, param);
   Wr32(cs + 4, hinst);
@@ -1512,12 +1547,14 @@ uint32_t CreateWindowEx(Ctx& c, bool wide) {
   Wr32(cs + 24, uint32_t(y));
   Wr32(cs + 28, uint32_t(x));
   Wr32(cs + 32, style);
-  Wr32(cs + 36, title_va);
-  Wr32(cs + 40, cls_va);
+  Wr32(cs + 36, proc_title ? proc_title : title_va);
+  Wr32(cs + 40, proc_class ? proc_class : cls_va);
   Wr32(cs + 44, exstyle);
   bool ok = Send(hwnd, WM_NCCREATE, 0, cs) != 0;
   if (ok) ok = int32_t(Send(hwnd, WM_CREATE, 0, cs)) != -1;
   HeapFreeProcess(cs);
+  if (proc_class) HeapFreeProcess(proc_class);
+  if (proc_title) HeapFreeProcess(proc_title);
   if (!ok) {
     std::lock_guard<std::recursive_mutex> l(g_mu);
     if (Window* wp = Win(hwnd)) {
@@ -1899,6 +1936,21 @@ HLE("user32.dll", FindWindowA, 2) {
   return 0;
 }
 
+HLE("user32.dll", FindWindowW, 2) {
+  // Titles and class names are kept narrow (see CreateWindowEx), so a
+  // wide search narrows the same way the window was created.
+  std::string cls = Arg(c, 0) ? Lower(win32::Narrow(GWStr(Arg(c, 0)))) : "";
+  std::string title = Arg(c, 1) ? win32::Narrow(GWStr(Arg(c, 1))) : "";
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  for (auto& [h, w] : g_windows) {
+    if (w.destroyed || (w.style & WS_CHILD)) continue;
+    if (Arg(c, 0) && w.cls != cls) continue;
+    if (Arg(c, 1) && w.title != title) continue;
+    return h;
+  }
+  return 0;
+}
+
 HLE("user32.dll", SetWindowTextA, 2) {
   std::string t = GStr(Arg(c, 1));
   SDL_Window* s = nullptr;
@@ -1913,6 +1965,27 @@ HLE("user32.dll", SetWindowTextA, 2) {
   return 1;
 }
 
+HLE("user32.dll", SetWindowTextW, 2) {
+  std::string t = win32::Narrow(GWStr(Arg(c, 1)));
+  SDL_Window* s = nullptr;
+  {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    Window* w = Win(Arg(c, 0));
+    if (!w) return 0;
+    w->title = t;
+    s = w->sdl;
+  }
+  if (s) SDL_SetWindowTitle(s, AnsiToUtf8(t).c_str());
+  return 1;
+}
+
+// `s` as WCHARs and a terminator. Unlike PutWStr, which is for ASCII
+// text, this widens the CP1252 title.
+void PutWideStr(gaddr va, const std::u16string& s) {
+  for (size_t i = 0; i < s.size(); i++) Wr16(va + 2 * i, s[i]);
+  Wr16(va + 2 * s.size(), 0);
+}
+
 HLE("user32.dll", GetWindowTextA, 3) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(Arg(c, 0));
@@ -1923,10 +1996,47 @@ HLE("user32.dll", GetWindowTextA, 3) {
   return uint32_t(t.size());
 }
 
+HLE("user32.dll", GetWindowTextW, 3) {
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  Window* w = Win(Arg(c, 0));
+  uint32_t buf = Arg(c, 1), cap = Arg(c, 2);
+  if (!w || !cap) return 0;
+  std::u16string t = win32::Widen(w->title.substr(0, cap - 1));
+  PutWideStr(buf, t);
+  return uint32_t(t.size());
+}
+
 HLE("user32.dll", GetWindowTextLengthA, 1) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(Arg(c, 0));
   return w ? uint32_t(w->title.size()) : 0;
+}
+
+HLE("user32.dll", GetWindowTextLengthW, 1) {
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  Window* w = Win(Arg(c, 0));
+  return w ? uint32_t(w->title.size()) : 0;
+}
+
+HLE("user32.dll", GetWindowThreadProcessId, 2) {
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  const Window* w = Win(Arg(c, 0));
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
+  if (const uint32_t pid_out = Arg(c, 1)) Wr32(pid_out, kGuestPid);
+  return w->tid;
+}
+
+HLE("user32.dll", AttachThreadInput, 3) {
+  if (Arg(c, 0) == Arg(c, 1)) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  // Input is shared by the whole guest here (one host queue), so there is
+  // nothing to attach that would change key or mouse delivery.
+  FatalF("AttachThreadInput between distinct guest threads is unsupported");
 }
 
 HLE("user32.dll", GetWindowLongA, 2) {

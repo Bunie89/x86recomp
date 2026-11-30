@@ -25,6 +25,11 @@ inline constexpr uint32_t kThunkRegionSize = 0x00100000;
 // their thunks sit near the top of the default 64 GiB arena.
 inline constexpr gaddr kThunkBase64 = 0xFFF000000;
 
+// Return address pushed when the host calls into guest code; reaching it
+// means the guest function returned to us.
+inline constexpr uint32_t kReturnToHost = kThunkBase + kThunkRegionSize - 0x10;
+inline constexpr gaddr kReturnToHost64 = kThunkBase64 + kThunkRegionSize - 0x10;
+
 struct PeSection {
   std::string name;
   gaddr va;

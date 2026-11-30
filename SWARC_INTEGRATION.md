@@ -73,29 +73,43 @@ The Windows host is now real, not assumed:
   executable the first time an import from it is called.
 - **Lifter/dispatch**: code ranges come from every executable PE section,
   not only `.text`; the entry point must resolve to a lifted function.
+  An indirect jump to the host's return sentinel leaves the lifted
+  function (a hand-written handler unwinding its own frame), and a
+  delivered `int1`/`int3` falls through to the code after it because a
+  guest handler can continue execution there.
+- **user32**: class atoms resolve to their registered classes, so an ANSI
+  `CreateWindowExA` can create a class registered by `RegisterClassExW`;
+  `CREATESTRUCT` strings are converted to the class procedure's encoding;
+  `FindWindowW`, `SetWindowTextW`, `GetWindowTextW`/Length and
+  `GetWindowThreadProcessId` are implemented.
 
-Verification: all 49 tests pass in `build/win64` with
-`ctest -C RelWithDebInfo`, including guest memory, four 32-bit PIE
+Verification: all 54 tests pass in `build/win64` with
+`ctest -C RelWithDebInfo`, including guest memory, eight 32-bit PIE
 runtime fixtures (entry/ExitThread, file and mapping I/O, threads and
-interlocked operations, binary CRLF and INI reads), x87, SSE, lift
-semantics and flags, the HLSL front end and bytecode translator, and the
-portable HLSL suite. The x87 hardware oracle accepts its documented
-1-ulp transcendental tolerance when the host's underflow flags and tags
-follow that 1-ulp difference; exactly equal values still require exactly
-equal state.
+interlocked operations, binary CRLF and INI reads, code in a second
+executable section, mixed ANSI/Unicode window classes, an `int1` handler
+that continues with an edited CONTEXT, and scoped lifting with captured
+bytes and checked call/return continuations), x87, SSE, lift semantics
+and flags, the HLSL front end and bytecode translator, and the portable
+HLSL suite. The x87 hardware oracle accepts its documented 1-ulp
+transcendental tolerance when the host's underflow flags and tags follow
+that 1-ulp difference; exactly equal values still require exactly equal
+state.
 
 Known gaps, deliberately recorded rather than hidden:
 
-- The old `scoped`, `sections`, `wide_window` and `single_step` fixtures
-  are not in the default suite: the scoped manifest needs
-  range/code_bytes directives this lifter lacks; the sections/wide-window
-  fixtures exposed that the lifter still reads non-`.text` code as zero
-  bytes; and a trap's guest CONTEXT needs revisiting. The runtime
-  dispatch side of executable sections is implemented.
+- Window titles and class names are stored as Windows-1252 narrow strings,
+  so a title outside that character set is lossy (the fixture only
+  requires round-tripping within the same process). A UTF-16 title store
+  would remove the limitation.
 - Windows Bink reads a handle's movie into memory instead of mapping it
   (no placeholder-reservation view yet); large movies cost memory and
   time. The Windows test skips the sparse-file memory assertions.
 - The native Direct3D 9 forwarding backend and a game rendering
   comparison remain outstanding; the SDL_GPU/Vulkan path is compiled but
   not yet exercised against a game frame on this host.
+- The lifter's generated output changed (a jump to the host return
+  sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
+  through). Game projects must re-lift and diff their `generated/`
+  before updating; no game checkout was available in this environment.
 

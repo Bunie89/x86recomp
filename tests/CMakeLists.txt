@@ -325,14 +325,29 @@ if(WIN32)
     recomp_add_runtime_fixture(runtime_mapping_fixture mapping mapping.c)
     recomp_add_runtime_fixture(runtime_thread_fixture thread thread.c)
     recomp_add_runtime_fixture(runtime_filetext_fixture filetext filetext.c)
-    # The remaining fixtures from the older Windows port need lifter work
-    # this tree does not have yet: the scoped fixture needs range/code_bytes
-    # manifest directives, and the sections/wide-window fixtures need the
-    # lifter to read code from non-.text executable sections (the runtime
-    # dispatch now finds them). single_step needs a correct CONTEXT for a
-    # trap delivered from lifted code. Keep them out of the default suite
-    # until those are fixed; they are not evidence that the host port is
-    # complete.
+    recomp_add_runtime_fixture(runtime_wide_window_fixture wide_window wide_window.c
+      ONLY 00401000 00406000 IMPORT_LIBS -luser32
+      LDFLAGS "-Wl,--section-start,.wndproc=0x406000"
+              "-Wl,--section-start,.reloc=0x407000")
+    set_tests_properties(runtime_wide_window_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_sections_fixture sections sections.s
+      ONLY 00401000 00402000
+      LDFLAGS "-Wl,--section-start,.rkstub=0x401000"
+              "-Wl,--section-start,.text=0x402000")
+    recomp_add_runtime_fixture(runtime_single_step_fixture single_step single_step.s
+      ONLY 00401000 00401080)
+    set_tests_properties(runtime_single_step_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_scoped_fixture scoped scoped.s
+      MANIFEST scoped.manifest LAUNCHER scoped_launcher.cpp
+      LDFLAGS "-Wl,--section-start,.extcode=0x406000")
+    add_test(NAME runtime_scoped_excluded
+      COMMAND "${CMAKE_COMMAND}"
+        "-DLAUNCHER=$<TARGET_FILE:runtime_scoped_fixture_launcher>"
+        "-DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/fixture-scoped/scoped.exe"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/scoped_excluded.cmake")
+    set_tests_properties(runtime_scoped_excluded PROPERTIES
+      ENVIRONMENT_MODIFICATION
+      "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
   else()
     message(STATUS "runtime_fixture: i686-w64-mingw32-gcc not found; tests skipped")
   endif()

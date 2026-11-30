@@ -31,6 +31,7 @@ inline constexpr uint32_t kErrorDllInitFailed = 1114;
 inline constexpr uint32_t kErrorClassAlreadyExists = 1410;
 inline constexpr uint32_t kErrorTimeout = 1460;
 inline constexpr uint32_t kErrorCannotFindWndClass = 1407;
+inline constexpr uint32_t kErrorInvalidWindowHandle = 1400;
 inline constexpr uint32_t kErrorResourceNameNotFound = 1814;
 inline constexpr uint32_t kErrorBufferOverflow = 111;
 

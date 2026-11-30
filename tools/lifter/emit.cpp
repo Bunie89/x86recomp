@@ -643,10 +643,17 @@ class InsnEmitter {
   }
   std::string GotoOrTail(uint64_t t) {
     if (IsOtherEntry(p_, f_, t)) return TailCall(t);
-    if (!f_.insns.count(t))  // target outside .text: never decoded
+    if (!f_.insns.count(t))  // target outside executable code: never decoded
       return Fmt("{ LIFT_SPILL; ::recomp::BadJump(c, %s, %s); }",
                  Hex(in_.va).c_str(), Hex(t).c_str());
     return Fmt("goto L_%08llX;", U(t));
+  }
+  void EmitTargetSwitch(const std::vector<uint64_t>& targets) {
+    L("switch (t) {");
+    for (uint64_t target : targets)
+      L(Fmt("  case %s: %s", Hex(target).c_str(), GotoOrTail(target).c_str()));
+    L(Fmt("  default: LIFT_SPILL; ::recomp::BadJump(c, %s, t);", Hex(in_.va).c_str()));
+    L("}");
   }
   void Push32(const std::string& v) {
     L(Fmt("esp -= 4; ::recomp::lift::Wr<uint32_t>(B, esp, %s);", v.c_str()));
@@ -2493,7 +2500,7 @@ void InsnEmitter::Emit64() {
         uint64_t t = RelTarget(in_);
         Push64(Hex(next));
         if (t == next) return;
-        if (!p_.InText(t)) {
+        if (!p_.Callable(t)) {
           L(Fmt("LIFT_SPILL; ::recomp::BadJump(c, %s, %s);", va.c_str(), Hex(t).c_str()));
           return;
         }
@@ -2519,18 +2526,24 @@ void InsnEmitter::Emit64() {
       L("const uint64_t t = " + Read(0) + ";");
       auto jt = p_.jumptables.find(in_.va);
       if (jt != p_.jumptables.end()) {
-        L("switch (t) {");
-        for (uint64_t tgt : jt->second)
-          L(Fmt("  case %s: %s", Hex(tgt).c_str(), GotoOrTail(tgt).c_str()));
-        L(Fmt("  default: LIFT_SPILL; ::recomp::BadJump(c, %s, t);", va.c_str()));
-        L("}");
+        EmitTargetSwitch(jt->second);
       } else {
-        L(Fmt("LIFT_SPILL; ::recomp::Dispatch(c, t, %s); return;", va.c_str()));
+        // A jump to the host's return sentinel is how a hand-written
+        // unwind (an exception handler that pops its own frame) returns;
+        // it leaves the lifted function like a ret.
+        L(Fmt("LIFT_SPILL; if (t == ::recomp::kReturnToHost64) return; "
+              "::recomp::Dispatch(c, t, %s); return;", va.c_str()));
       }
       return;
     }
     case ZYDIS_MNEMONIC_RET: {
       uint64_t extra = Nvis() ? Op(0).imm.value.u : 0;
+      if (p_.ret_table_sites.count(in_.va)) {
+        L("const uint64_t t = ::recomp::lift::Rd<uint32_t>(B, rsp);");
+        L(Fmt("rsp += %lluu;", U(8 + extra)));
+        EmitTargetSwitch(p_.jumptables.at(in_.va));
+        return;
+      }
       L(Fmt("rsp += %lluu; LIFT_SPILL; return;", U(8 + extra)));
       return;
     }
@@ -2883,7 +2896,7 @@ void InsnEmitter::Emit() {
         uint64_t t = RelTarget(in_);
         Push32(Hex(next));
         if (t == next) return;  // call $+5; pop reg: reads EIP
-        if (!p_.InText(t)) {
+        if (!p_.Callable(t)) {
           L(Fmt("LIFT_SPILL; ::recomp::BadJump(c, %s, %s);", Hex(in_.va).c_str(),
                 Hex(t).c_str()));
           return;
@@ -2905,20 +2918,38 @@ void InsnEmitter::Emit() {
       return;
     }
     case ZYDIS_MNEMONIC_JMP: {
+      auto call = p_.call_continuations.find(in_.va);
       if (IsImm(0)) {
-        L(GotoOrTail(RelTarget(in_)));
+        if (call == p_.call_continuations.end()) {
+          L(GotoOrTail(RelTarget(in_)));
+          return;
+        }
+        L("const uint32_t t = " + Hex(RelTarget(in_)) + ";");
+      } else {
+        if (!PrepareMem()) return Unimpl();
+        L("const uint32_t t = " + Read(0) + ";");
+      }
+      if (auto ret = p_.return_jumps.find(in_.va); ret != p_.return_jumps.end()) {
+        L(Fmt("if (t != %s) { LIFT_SPILL; ::recomp::Unimplemented(c, %s, "
+              "\"return target differs from the scoped return jump\"); }",
+              Hex(ret->second).c_str(), Hex(in_.va).c_str()));
+        L("LIFT_SPILL; return;");
         return;
       }
-      if (!PrepareMem()) return Unimpl();
-      L("const uint32_t t = " + Read(0) + ";");
+      if (call != p_.call_continuations.end()) {
+        const uint64_t next = call->second;
+        L(Fmt("if (::recomp::lift::Rd<uint32_t>(B, esp) != %s) { "
+              "LIFT_SPILL; ::recomp::Unimplemented(c, %s, "
+              "\"stacked return differs from the scoped call continuation\"); }",
+              Hex(next).c_str(), Hex(in_.va).c_str()));
+        refs_.insert(next);
+        L(Fmt("LIFT_SPILL; ::recomp::Dispatch(c, t, %s);", Hex(in_.va).c_str()));
+        L(std::string(TailAttr()) + "return " + FnName(next) + "(c);");
+        return;
+      }
       auto jt = p_.jumptables.find(in_.va);
       if (jt != p_.jumptables.end()) {
-        L("switch (t) {");
-        for (uint64_t tgt : jt->second)
-          L(Fmt("  case %s: %s", Hex(tgt).c_str(), GotoOrTail(tgt).c_str()));
-        L(Fmt("  default: LIFT_SPILL; ::recomp::BadJump(c, %s, t);",
-              Hex(in_.va).c_str()));
-        L("}");
+        EmitTargetSwitch(jt->second);
       } else {
         // jmp [slot] to an import: what returns through it (all if its
         // handler reads the flags, flags.h); else any function.
@@ -2930,13 +2961,23 @@ void InsnEmitter::Emit() {
         if (p_.flags && !p_.flags_iat.count(slot))
           spill = Spill(p_, p_.iat.count(slot) ? p_.flags->Ret(f_.entry)
                                                  : p_.flags->IndirectTail(f_.entry));
-        L(Fmt("%s; ::recomp::Dispatch(c, t, %s); return;", spill.c_str(),
+        // A jump to the host's return sentinel is how a hand-written
+        // unwind (an exception handler that pops its own frame) returns;
+        // it leaves the lifted function like a ret.
+        L(Fmt("%s; if (t == ::recomp::kReturnToHost) return; "
+              "::recomp::Dispatch(c, t, %s); return;", spill.c_str(),
               Hex(in_.va).c_str()));
       }
       return;
     }
     case ZYDIS_MNEMONIC_RET: {
       uint32_t extra = Nvis() ? static_cast<uint32_t>(Op(0).imm.value.u) : 0;
+      if (p_.ret_table_sites.count(in_.va)) {
+        L("const uint32_t t = ::recomp::lift::Rd<uint32_t>(B, esp);");
+        L(Fmt("esp += %uu;", 4 + extra));
+        EmitTargetSwitch(p_.jumptables.at(in_.va));
+        return;
+      }
       L(Fmt("esp += %uu; %s; return;", 4 + extra,
             p_.flags ? Spill(p_, p_.flags->Ret(f_.entry)).c_str() : "LIFT_SPILL"));
       return;
@@ -3393,6 +3434,17 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
       } else if (in.va == fused_jcc) {
         o += "    // with the compare above\n";
       } else {
+        if (p_.UsesCapturedCode(in.va, in.d.length)) {
+          std::string bytes;
+          for (unsigned i = 0; i < in.d.length; ++i)
+            bytes += Fmt("\\x%02X", unsigned(p_.Bytes(in.va)[i]));
+          o += Fmt("    if (std::memcmp(B + %s, \"%s\", %u) != 0) {\n"
+                   "      LIFT_SPILL; ::recomp::Unimplemented(c, %s, "
+                   "\"active bytes differ from the scoped code capture\");\n"
+                   "    }\n",
+                   Hex(in.va).c_str(), bytes.c_str(), unsigned(in.d.length),
+                   Hex(in.va).c_str());
+        }
         InsnEmitter e(p_, f, in, &o, refs, stats);
         // A (U)COMIS whose flags the next instruction, a jcc, tests (not
         // a jump target, nor the start of a hook or another function).
