@@ -88,7 +88,9 @@ The Windows host is now real, not assumed:
   executable the first time an import from it is called. COM objects the
   guest leaks are destroyed at the end of `RunProcess`, while those
   modules are still loaded; otherwise the table's CRT destructor would
-  run their destructors after the module statics they use are gone.
+  run their destructors after the module statics they use are gone. A
+  Bink movie behind a file handle is a view of the file's pages, not a
+  copy, as on the POSIX hosts.
 - **Lifter/dispatch**: code ranges come from every executable PE section,
   not only `.text`; the entry point must resolve to a lifted function.
   An indirect jump to the host's return sentinel leaves the lifted
@@ -125,7 +127,10 @@ exact pixel checks. The same frame draws with a translated Direct3D 9
 shader pair (HLSL -> GLSL -> SPIR-V, a POSITION stream input, a COLOR
 varying and a sampler register), so the programmable path is exercised
 on a device too. The test skips (CTest 77) on a host without a usable
-GPU device.
+GPU device. A handle's Bink movie is a read-only view of the file's
+pages, not a copy, on Windows too (`CreateFileMapping`/`MapViewOfFile`
+from the guest's CRT descriptor); the 512 MB sparse-file test now runs
+there: 0.7 ms to open, 8 bytes read, peak memory +540 KiB.
 
 Known gaps, deliberately recorded rather than hidden:
 
@@ -133,9 +138,6 @@ Known gaps, deliberately recorded rather than hidden:
   so a title outside that character set is lossy (the fixture only
   requires round-tripping within the same process). A UTF-16 title store
   would remove the limitation.
-- Windows Bink reads a handle's movie into memory instead of mapping it
-  (no placeholder-reservation view yet); large movies cost memory and
-  time. The Windows test skips the sparse-file memory assertions.
 - `gpu_frame` covers the fixed-function, 2D and translated-shader paths on
   the SDL_GPU device; `runtime_d3d9_frame_fixture` covers the Direct3D 9
   and D3DX9 HLE through guest COM calls (fixed-function, a compiled

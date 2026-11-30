@@ -49,6 +49,16 @@
 #include <fcntl.h>
 #include <io.h>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <winioctl.h>
+
 #include <cstdint>
 #define open _open
 #define close _close
@@ -73,28 +83,6 @@ inline ssize_t pwrite(int fd, const void* buf, size_t n, int64_t at) {
 constexpr long _SC_PAGESIZE = 0;
 inline long sysconf(long) { return 4096; }
 #define MAP_FAILED nullptr
-// The Windows Bink source reads a movie into memory; the test's mapping
-// follows that path so the functional checks mean the same thing.
-inline void* mmap(void*, size_t n, int, int, int fd, int64_t at) {
-  auto* p = static_cast<uint8_t*>(std::malloc(n));
-  if (!p) return MAP_FAILED;
-  size_t got = 0;
-  while (got < n) {
-    const ssize_t r = pread(fd, p + got, n - got, at + int64_t(got));
-    if (r < 0) {
-      std::free(p);
-      return MAP_FAILED;
-    }
-    if (r == 0) break;
-    got += size_t(r);
-  }
-  if (got < n) std::memset(p + got, 0, n - got);
-  return p;
-}
-inline int munmap(void* p, size_t) {
-  std::free(p);
-  return 0;
-}
 #else
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -300,10 +288,26 @@ Bytes LargeHead() {
 // False where files are not sparse: the file is not left there.
 bool WriteLargeFile(const std::filesystem::path& path) {
 #if defined(_WIN32)
-  // The Windows source copies a movie out of its handle; a 512 MB sparse
-  // file is the POSIX mapping path's test.
-  (void)path;
-  return false;
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  DWORD bytes = 0;
+  DeviceIoControl(f, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes, nullptr);
+  const Bytes head = LargeHead();
+  LARGE_INTEGER at{}, end{};
+  at.QuadPart = kLargeAt;
+  end.QuadPart = int64_t(kLargeAt) + kLargeSize + kGap;
+  DWORD written = 0;
+  bool ok = SetFilePointerEx(f, at, nullptr, FILE_BEGIN) &&
+            ::WriteFile(f, head.data(), DWORD(head.size()), &written, nullptr) &&
+            written == head.size() && SetFilePointerEx(f, end, nullptr, FILE_BEGIN) &&
+            SetEndOfFile(f);
+  FILE_STANDARD_INFO info{};
+  ok = ok && GetFileInformationByHandleEx(f, FileStandardInfo, &info, sizeof info) &&
+       info.AllocationSize.QuadPart <= (4ll << 20);
+  CloseHandle(f);
+  if (!ok) std::filesystem::remove(path);
+  return ok;
 #else
   const Bytes head = LargeHead();
   const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -322,7 +326,9 @@ bool WriteLargeFile(const std::filesystem::path& path) {
 // The process's peak resident memory, in bytes.
 uint64_t PeakMemory() {
 #if defined(_WIN32)
-  return 0;  // not measured on Windows; the large movie is skipped there
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return 0;
+  return uint64_t(pmc.PeakWorkingSetSize);
 #else
   struct rusage u;
   getrusage(RUSAGE_SELF, &u);
@@ -345,6 +351,7 @@ uint64_t g_read_bytes = 0;
 bool g_fail_map = false;
 void* g_map = nullptr;  // the last mapping
 size_t g_map_size = 0;
+hle::BinkFileCalls g_real_bink_file;  // the platform's, before the wrapper
 ssize_t CountedPread(int fd, void* buf, size_t n, int64_t at) {
   if (g_reads++ == g_bad_read_at) {
     switch (g_bad_read) {
@@ -363,7 +370,7 @@ void* CountedMmap(void* addr, size_t n, int prot, int flags, int fd, int64_t at)
     errno = ENODEV;
     return MAP_FAILED;
   }
-  void* p = mmap(addr, n, prot, flags, fd, at);
+  void* p = g_real_bink_file.mmap(addr, n, prot, flags, fd, at);
   if (p != MAP_FAILED) {
     g_maps++;
     g_map = p;
@@ -373,7 +380,7 @@ void* CountedMmap(void* addr, size_t n, int prot, int flags, int fd, int64_t at)
 }
 int CountedMunmap(void* addr, size_t n) {
   if (addr == g_map && n == g_map_size) g_unmaps++;
-  return munmap(addr, n);
+  return g_real_bink_file.munmap(addr, n);
 }
 void ResetCounts() {
   g_reads = g_maps = g_unmaps = 0;
@@ -392,6 +399,7 @@ void WriteFiles(const std::filesystem::path& dir) {
 }
 
 void RunChecks(const std::filesystem::path& dir) {
+  g_real_bink_file = hle::g_bink_file;
   hle::g_bink_file = {reinterpret_cast<hle::BinkSsize (*)(int, void*, size_t, hle::BinkOffset)>(CountedPread),
                       reinterpret_cast<void* (*)(void*, size_t, int, int, int, hle::BinkOffset)>(CountedMmap),
                       CountedMunmap};
@@ -486,15 +494,16 @@ void RunChecks(const std::filesystem::path& dir) {
   }
 
   // BinkOpen itself on a handle at a large movie: mapped, so neither read
-  // nor copied, whatever its size. The file is gone from the directory as
-  // soon as the guest has it open.
+  // nor copied, whatever its size. Unlinked once the guest has it open
+  // where the OS allows an open file to be unlinked (Windows does not).
   if (!WriteLargeFile(dir / "large.dat")) {
     std::fprintf(stderr, "bink_source_test: no sparse files in %s: the large movie is skipped\n",
                  TestPath(dir).c_str());
   } else {
     const uint32_t h = Open("C:\\Test\\large.dat");
     CHECK(h != 0 && h != 0xFFFFFFFF);
-    std::filesystem::remove(dir / "large.dat");
+    std::error_code ec;
+    std::filesystem::remove(dir / "large.dat", ec);
     CHECK(Seek(h, kLargeAt) == kLargeAt);
     ResetCounts();
     const uint64_t memory = PeakMemory();
@@ -526,6 +535,8 @@ void RunChecks(const std::filesystem::path& dir) {
       CHECK(std::memcmp(static_cast<uint8_t*>(g_map) + kLargeAt % page, "BIKi", 4) == 0);
     if (b) BinkClose(b);
     CHECK(g_unmaps == 1);
+    // (Windows may already have unlinked it while open; that is not an error.)
+    std::filesystem::remove(dir / "large.dat", ec);
   }
 
   // By name: the whole file, whatever the other flags.

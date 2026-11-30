@@ -4,6 +4,14 @@
 #include <io.h>
 #include <sys/stat.h>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <cstdint>
 #include <cstdlib>
 
@@ -16,9 +24,8 @@
 constexpr long _SC_PAGESIZE = 0;
 inline long sysconf(long) { return 4096; }
 
-// POSIX positional reads and mapping on the CRT descriptors. The mapping
-// is a read into malloc'd memory (the movie is consumed whole anyway);
-// munmap frees it.
+// POSIX positional reads on the CRT descriptor; the mapping is the file's
+// pages, read-only, as on the POSIX hosts (not a copy of the movie).
 inline recomp::hle::BinkSsize BinkPread(int fd, void* buf, size_t n, recomp::hle::BinkOffset at) {
   const int64_t cur = _lseeki64(fd, 0, SEEK_CUR);
   if (_lseeki64(fd, at, SEEK_SET) < 0) return -1;
@@ -26,26 +33,32 @@ inline recomp::hle::BinkSsize BinkPread(int fd, void* buf, size_t n, recomp::hle
   if (cur >= 0) _lseeki64(fd, cur, SEEK_SET);
   return r;
 }
+
+// MapViewOfFile wants an offset that is a multiple of the allocation
+// granularity (64 KiB), not of the page the caller aligned to: map from the
+// granularity boundary and return the pointer the caller's offset points
+// at. BinkMunmap finds the view's base with VirtualQuery.
 inline void* BinkMmap(void*, size_t n, int, int, int fd, recomp::hle::BinkOffset at) {
-  auto* p = static_cast<uint8_t*>(std::malloc(n));
-  if (!p) return MAP_FAILED;
-  size_t got = 0;
-  while (got < n) {
-    const recomp::hle::BinkSsize r = BinkPread(fd, p + got, n - got,
-                                               at + recomp::hle::BinkOffset(got));
-    if (r < 0) {
-      std::free(p);
-      return MAP_FAILED;
-    }
-    if (r == 0) break;  // the file ends early: the rest reads as zero
-    got += size_t(r);
-  }
-  if (got < n) std::memset(p + got, 0, n - got);
-  return p;
+  const intptr_t os = _get_osfhandle(fd);
+  if (os == -1) return MAP_FAILED;
+  SYSTEM_INFO si{};
+  GetSystemInfo(&si);
+  const uint64_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 65536;
+  const uint64_t base = uint64_t(at) & ~(gran - 1);
+  const size_t adjust = size_t(uint64_t(at) - base);
+  HANDLE section = CreateFileMappingW(reinterpret_cast<HANDLE>(os), nullptr, PAGE_READONLY, 0, 0,
+                                      nullptr);
+  if (!section) return MAP_FAILED;
+  void* view = MapViewOfFile(section, FILE_MAP_READ, DWORD(base >> 32), DWORD(base),
+                             adjust + n);
+  CloseHandle(section);
+  if (!view) return MAP_FAILED;
+  return static_cast<uint8_t*>(view) + adjust;
 }
 inline int BinkMunmap(void* p, size_t) {
-  std::free(p);
-  return 0;
+  MEMORY_BASIC_INFORMATION mbi;
+  if (!p || !VirtualQuery(p, &mbi, sizeof mbi)) return -1;
+  return UnmapViewOfFile(mbi.AllocationBase) ? 0 : -1;
 }
 #else
 #include <sys/mman.h>
