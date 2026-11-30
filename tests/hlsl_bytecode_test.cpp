@@ -156,6 +156,16 @@ std::vector<Case> Cases() {
     a.I(MOV, {Dst(O, 2, 0xF, 1), Src(R, 0)});
     cs.push_back({"vs30", a.End(), 2, 2, 0});
   }
+  {  // vs_3_0: two varyings packed into one output register
+    Asm a(false, 3, 0);
+    a.Dcl(0, 0, Dst(V, 0));
+    a.Dcl(0, 0, Dst(O, 0));
+    a.Dcl(5, 0, Dst(O, 1, 3));
+    a.Dcl(5, 1, Dst(O, 1, 12));
+    a.I(MOV, {Dst(O, 0), Src(V, 0)});
+    a.I(MOV, {Dst(O, 1), Src(V, 0)});
+    cs.push_back({"vs30_packed", a.End(), 1, 2, 0, {".xy = r_o[1].xy;", ".zw = r_o[1].zw;"}});
+  }
   {  // ps_1_1: texture registers, co-issue, cnd, lrp, modifiers
     Asm a(true, 1, 1);
     a.Def(0, 0.5f, 0.5f, 0.5f, 0.5f);
@@ -225,6 +235,13 @@ std::vector<Case> Cases() {
     a.I(ENDLOOP, {});
     a.I(MOV, {Dst(OC, 0), Src(R, 0)});
     cs.push_back({"ps30_relative", a.End(), 0, 2, 1, {"r_v[r_aL + 0]"}});
+  }
+  {  // ps_3_0: two varyings packed into one input register
+    Asm a(true, 3, 0);
+    a.Dcl(5, 0, Dst(V, 0, 3));
+    a.Dcl(5, 1, Dst(V, 0, 12));
+    a.I(MOV, {Dst(OC, 0), Src(V, 0)});
+    cs.push_back({"ps30_packed", a.End(), 0, 2, 1, {"r_v[0].xy = r_var", "r_v[0].zw = r_var"}});
   }
   return cs;
 }

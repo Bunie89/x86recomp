@@ -28,6 +28,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "runtime/hlsl/hlsl.h"
@@ -643,7 +644,7 @@ class Translator {
   // ps_1_x; not the position, vPos, vFace or constants).
   bool Interpolated(const Param& p) const {
     if (p.type == INPUT) {
-      if (major_ < 3) return true;
+      if (major_ < 3 || p.rel || ps3_decls_.count(p.num) > 1) return true;
       auto it = ps3_inputs_.find(p.num);
       return it != ps3_inputs_.end() && it->second.first.usage != kPosition;
     }
@@ -1096,9 +1097,13 @@ class Translator {
     if (!pixel_ && d.type == INPUT) {
       vs_inputs_[d.num] = s;
     } else if (!pixel_ && d.type == OUTPUT && major_ >= 3) {
-      vs3_outputs_[d.num] = s;
+      vs3_decls_.insert({d.num, {s, d.mask ? d.mask : 0xF}});
+      if (vs3_decls_.count(d.num) == 1) vs3_outputs_[d.num] = s;
+      else vs3_outputs_.erase(d.num);  // not a single semantic for RT analysis
     } else if (pixel_ && d.type == INPUT && major_ >= 3) {
-      ps3_inputs_[d.num] = {s, d.mod};
+      ps3_decls_.insert({d.num, {s, d.mask ? d.mask : 0xF, d.mod}});
+      if (ps3_decls_.count(d.num) == 1) ps3_inputs_[d.num] = {s, d.mod};
+      else ps3_inputs_.erase(d.num);
     } else if (pixel_ && d.type == INPUT) {
       ps_colors_.insert(d.num);
       if (d.mod & 4) centroid_.insert({kColor, d.num});
@@ -1744,10 +1749,18 @@ class Translator {
       }
       if (major_ >= 3) {
         g += "vec4 r_o[12];\n";
-        for (const auto& [reg, s] : vs3_outputs_) {
+        pre += "  for (int i = 0; i < 12; i++) r_o[i] = vec4(0.0);\n";
+        for (const auto& [reg, sm] : vs3_decls_) {
+          const auto& [s, mask] = sm;
           std::string v = "r_o[" + std::to_string(reg) + "]";
-          // Components its writes leave are UnwrittenVarying's.
-          pre += "  " + v + " = " + UnwrittenVarying(s) + ";\n";
+          // Retain the fork's semantic-specific defaults, but initialize
+          // only the declared lanes when multiple semantics share a register.
+          if (vs3_decls_.count(reg) == 1 || mask == 0xF)
+            pre += "  " + v + " = " + UnwrittenVarying(s) + ";\n";
+          else {
+            const std::string m = Mask(mask);
+            pre += "  " + v + "." + m + " = (" + UnwrittenVarying(s) + ")." + m + ";\n";
+          }
           if (s.usage == kPosition && s.index == 0) {
             post += "  gl_Position = r_position(" + v + ");\n";
           } else if (s.usage == kPSize) {
@@ -1755,8 +1768,12 @@ class Translator {
             out_->writes_point_size = true;
           } else if (s.usage == kFog) {
             post += "  " + Varying(s, true) + " = vec4(" + v + ".x, 0.0, 0.0, 1.0);\n";
-          } else {
+          } else if (mask == 0xF) {
             post += "  " + Varying(s, true) + " = " + v + ";\n";
+          } else {
+            const std::string var = Varying(s, true), m = Mask(mask);
+            post += "  " + var + " = " + UnwrittenVarying(s) + ";\n";
+            post += "  " + var + "." + m + " = " + v + "." + m + ";\n";
           }
         }
       } else {
@@ -1784,13 +1801,17 @@ class Translator {
     } else {
       g += "vec4 r_v[16];\nvec4 r_oc[4];\nvec4 r_odepth;\n";
       if (major_ >= 3) {
-        for (const auto& [reg, sm] : ps3_inputs_) {
-          const Semantic& s = sm.first;
+        pre += "  for (int i = 0; i < 16; i++) r_v[i] = vec4(0.0);\n";
+        for (const auto& [reg, sm] : ps3_decls_) {
+          const auto& [s, mask, mods] = sm;
           std::string v = "r_v[" + std::to_string(reg) + "]";
-          if (s.usage == kPosition)
-            pre += "  " + v + " = vec4(0.0);\n";
-          else
-            pre += "  " + v + " = " + Varying(s, false, sm.second) + ";\n";
+          const std::string value = s.usage == kPosition ? "vec4(0.0)" : Varying(s, false, mods);
+          if (mask == 0xF)
+            pre += "  " + v + " = " + value + ";\n";
+          else {
+            const std::string m = Mask(mask);
+            pre += "  " + v + "." + m + " = " + value + "." + m + ";\n";
+          }
         }
       } else {
         for (uint32_t n : ps_colors_)
@@ -1904,8 +1925,12 @@ class Translator {
   std::map<uint32_t, bool> defb_;
   uint32_t temps_ = 0, max_c_ = 0;
   bool rel_const_ = false, uses_int_ = false;
+  // Keep single-semantic views for the fork's RT analysis, which cannot
+  // safely infer a whole-register meaning from packed declarations.
   std::map<uint32_t, Semantic> vs_inputs_, vs3_outputs_;
-  std::map<uint32_t, std::pair<Semantic, uint32_t>> ps3_inputs_;  // semantic, dcl modifiers
+  std::map<uint32_t, std::pair<Semantic, uint32_t>> ps3_inputs_;
+  std::multimap<uint32_t, std::pair<Semantic, uint32_t>> vs3_decls_;  // semantic, mask
+  std::multimap<uint32_t, std::tuple<Semantic, uint32_t, uint32_t>> ps3_decls_;  // + modifiers
   std::set<uint32_t> ps_colors_, ps_texcoords_;
   std::set<std::pair<uint32_t, uint32_t>> written_, centroid_;
   std::map<uint32_t, ParamType> sampler_type_;
