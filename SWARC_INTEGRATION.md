@@ -83,15 +83,16 @@ The Windows host is now real, not assumed:
   `FindWindowW`, `SetWindowTextW`, `GetWindowTextW`/Length and
   `GetWindowThreadProcessId` are implemented.
 
-Verification: all 55 tests pass in `build/win64` with
-`ctest -C RelWithDebInfo`, including guest memory, eight 32-bit PIE
+Verification: all 56 tests pass in `build/win64` with
+`ctest -C RelWithDebInfo`, including guest memory, nine 32-bit PIE
 runtime fixtures (entry/ExitThread, file and mapping I/O, threads and
 interlocked operations, binary CRLF and INI reads, code in a second
 executable section, mixed ANSI/Unicode window classes, an `int1` handler
-that continues with an edited CONTEXT, and scoped lifting with captured
-bytes and checked call/return continuations), x87, SSE, lift semantics
-and flags, the HLSL front end and bytecode translator, and the portable
-HLSL suite. The x87 hardware oracle accepts its documented 1-ulp
+that continues with an edited CONTEXT, scoped lifting with captured
+bytes and checked call/return continuations, and a Direct3D 9 device
+driven through guest COM calls up to a presented frame), x87, SSE, lift
+semantics and flags, the HLSL front end and bytecode translator, and the
+portable HLSL suite. The x87 hardware oracle accepts its documented 1-ulp
 transcendental tolerance when the host's underflow flags and tags follow
 that 1-ulp difference; exactly equal values still require exactly equal
 state.
@@ -115,10 +116,11 @@ Known gaps, deliberately recorded rather than hidden:
   (no placeholder-reservation view yet); large movies cost memory and
   time. The Windows test skips the sparse-file memory assertions.
 - `gpu_frame` covers the fixed-function, 2D and translated-shader paths on
-  the SDL_GPU device, but not the Direct3D 9 HLE modules end to end
-  (`d3d9.cpp`, `d3d9_draw.cpp` on guest COM calls) or a game's own frame:
-  no game checkout was available here to compare. The native D3D9
-  forwarding backend remains outstanding.
+  the SDL_GPU device; `runtime_d3d9_frame_fixture` covers the Direct3D 9
+  HLE through guest COM calls up to a presented frame, checked from the
+  BMP PresentFrame saves. Neither is a game's own frame: no game checkout
+  was available here to compare. The native D3D9 forwarding backend
+  remains outstanding.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
   through). Game projects must re-lift and diff their `generated/`

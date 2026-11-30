@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -50,9 +51,10 @@ void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
   std::vector<uint8_t> px(size_t(w) * h * 4);
   dev.ReadBackFront({0, 0, w, h}, px.data(), uint32_t(w * 4), gfx::Format::X8R8G8B8);
   // Relative to the working directory (SDL would take a relative path from
-  // the app bundle on iOS).
+  // the app bundle on iOS). An absolute path (a drive letter on Windows,
+  // too) is used as it is.
   std::string file = path;
-  if (!file.empty() && file[0] != '/') {
+  if (!file.empty() && !std::filesystem::path(file).is_absolute()) {
     char cwd[1024];
     if (getcwd(cwd, sizeof cwd)) file = std::string(cwd) + "/" + file;
   }
