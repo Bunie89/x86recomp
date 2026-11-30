@@ -26,14 +26,29 @@ This is an initial ledger, not a completed audit of the 343 upstream commits. Fu
 
 ## Windows work outstanding
 
-- Port or import tested Windows host changes for CMake/toolchain, virtual memory, fault/exception handling, stack switching, threading, timing and filesystem services.
-- Use SDL_GPU with SPIR-V/Vulkan on Windows; do not select the Metal backend.
-- Establish native x64 Windows compilation and automated tests; add a Windows host build job once dependency installation is reproducible.
-- Compare original game D3D9 frames with recompiled Vulkan frames and use shader/graphics regression cases. Do not optimize or add enhancements until the baseline is correct.
+- Port or import tested Windows host changes for CMake/toolchain, virtual
+  memory, fault/exception handling, stack switching, threading, timing
+  and filesystem services. **Done** (fourth integration pass); a
+  reproducible CI job remains.
+- Use SDL_GPU with SPIR-V/Vulkan on Windows; do not select the Metal
+  backend. **Done**: `gpu_frame` runs on Vulkan in `build/win64`; Metal is
+  not a Windows build dependency.
+- Establish native x64 Windows compilation and automated tests; add a
+  Windows host build job once dependency installation is reproducible.
+  **Build and tests done** (56 tests); CI packaging is outstanding.
+- Compare original game D3D9 frames with recompiled Vulkan frames and use
+  shader/graphics regression cases. **Pending**: no game checkout is
+  available in this environment; the synthetic D3D9 and SDL_GPU frame
+  tests are the current baseline. Do not optimize or add enhancements
+  until that comparison exists.
 
 ## Test status
 
-Source anchors and commit history were checked; no C++ build, GLSL compilation, Windows executable or game/GPU test has been run for these backports. The execution environment could not resolve github.com for a local git checkout and does not have glslangValidator. The GitHub connection supports repository writes but is not a native Windows test environment.
+The fourth-pass host is real, not assumed: MSYS2 UCRT64 clang, CMake 4.4,
+Ninja, SDL3, glslang and ffmpeg from one prefix; `build/win64` builds the
+library and all tests. `ctest -C RelWithDebInfo` passes 56/56, including
+the Vulkan frame tests, the x87/SSE/lift oracles and the runtime fixtures.
+A reproducible CI job and a real game-frame comparison remain outstanding.
 
 ## Second integration pass
 
@@ -95,8 +110,9 @@ that continues with an edited CONTEXT, scoped lifting with captured
 bytes and checked call/return continuations, and a Direct3D 9 device
 driven through guest COM calls, including a `D3DXCompileShader`
 vs_2_0/ps_2_0 pair with vertex and pixel constants, a managed vertex
-buffer, an index buffer and an indexed draw, up to a presented frame),
-x87, SSE, lift semantics and flags, the HLSL front end and bytecode
+buffer, an index buffer, an indexed draw, and a texture uploaded through
+LockRect and sampled by a pixel shader, up to a presented frame), x87,
+SSE, lift semantics and flags, the HLSL front end and bytecode
 translator, and the portable HLSL suite. The x87 hardware oracle accepts
 its documented 1-ulp transcendental tolerance when the host's underflow
 flags and tags follow that 1-ulp difference; exactly equal values still
@@ -123,11 +139,11 @@ Known gaps, deliberately recorded rather than hidden:
 - `gpu_frame` covers the fixed-function, 2D and translated-shader paths on
   the SDL_GPU device; `runtime_d3d9_frame_fixture` covers the Direct3D 9
   and D3DX9 HLE through guest COM calls (fixed-function, a compiled
-  vs_2_0/ps_2_0 pair, and an indexed shader draw from managed vertex and
-  index buffers) up to a presented frame, checked from the BMP
-  PresentFrame saves. Neither is a game's own frame: no game checkout was
-  available here to compare. The native D3D9 forwarding backend remains
-  outstanding.
+  vs_2_0/ps_2_0 pair, an indexed shader draw from managed vertex and
+  index buffers, and a LockRect texture sampled by a pixel shader) up to
+  a presented frame, checked from the BMP PresentFrame saves. Neither is
+  a game's own frame: no game checkout was available here to compare. The
+  native D3D9 forwarding backend remains outstanding.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, and 32-bit `int1`/`int3` fall
   through). Game projects must re-lift and diff their `generated/`

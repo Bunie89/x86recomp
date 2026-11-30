@@ -1,7 +1,11 @@
 // 32-bit guest fixture: a Direct3D 9 device, a fixed-function quad, a
-// vertex/pixel shader pair compiled through D3DXCompileShader, one Present,
-// through the d3d9/d3dx9 HLE and the host's gfx device. The launcher checks
-// the BMP that <ID>_SHOT_EVERY makes PresentFrame save.
+// vertex/pixel shader pair compiled through D3DXCompileShader, a managed
+// texture, vertex and index buffers, one Present, through the d3d9/d3dx9
+// HLE and the host's gfx device. The launcher checks the BMP that
+// <ID>_SHOT_EVERY makes PresentFrame save.
+//
+// entry is the PE entry point and its callees (the compiler may put other
+// functions before it).
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -14,26 +18,9 @@ typedef struct {
 } Vertex;
 
 static int CompileVertexShader(const char* source, unsigned int length,
-                               IDirect3DDevice9* device, IDirect3DVertexShader9** out) {
-  ID3DXBuffer* code = 0;
-  HRESULT hr = D3DXCompileShader(source, length, 0, 0, "main", "vs_2_0", 0, &code, 0, 0);
-  if (FAILED(hr) || !code) return 1;
-  hr = device->lpVtbl->CreateVertexShader(device,
-                                          (const DWORD*)code->lpVtbl->GetBufferPointer(code), out);
-  code->lpVtbl->Release(code);
-  return FAILED(hr) ? 1 : 0;
-}
-
+                               IDirect3DDevice9* device, IDirect3DVertexShader9** out);
 static int CompilePixelShader(const char* source, unsigned int length,
-                              IDirect3DDevice9* device, IDirect3DPixelShader9** out) {
-  ID3DXBuffer* code = 0;
-  HRESULT hr = D3DXCompileShader(source, length, 0, 0, "main", "ps_2_0", 0, &code, 0, 0);
-  if (FAILED(hr) || !code) return 1;
-  hr = device->lpVtbl->CreatePixelShader(device,
-                                         (const DWORD*)code->lpVtbl->GetBufferPointer(code), out);
-  code->lpVtbl->Release(code);
-  return FAILED(hr) ? 1 : 0;
-}
+                              IDirect3DDevice9* device, IDirect3DPixelShader9** out);
 
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
@@ -78,10 +65,17 @@ void entry(void) {
       "float4 main(float4 color : COLOR0) : COLOR {\n"
       "  return color * tint;\n"
       "}\n";
+  static const char kPsTex[] =
+      "sampler2D s0 : register(s0);\n"
+      "float4 main() : COLOR {\n"
+      "  return tex2D(s0, float2(0.5, 0.5));\n"
+      "}\n";
   IDirect3DVertexShader9* vs = 0;
   IDirect3DPixelShader9* ps = 0;
+  IDirect3DPixelShader9* ps_tex = 0;
   if (CompileVertexShader(kVs, sizeof kVs - 1, device, &vs)) ExitProcess(4);
   if (CompilePixelShader(kPs, sizeof kPs - 1, device, &ps)) ExitProcess(5);
+  if (CompilePixelShader(kPsTex, sizeof kPsTex - 1, device, &ps_tex)) ExitProcess(13);
 
   device->lpVtbl->BeginScene(device);
   device->lpVtbl->Clear(device, 0, 0, D3DCLEAR_TARGET, 0xFF203040, 1.0f, 0);
@@ -157,8 +151,55 @@ void entry(void) {
   if (FAILED(device->lpVtbl->DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1)))
     ExitProcess(10);
 
+  // A 4x4 magenta texture through CreateTexture/LockRect: the pixel shader
+  // samples it, so pixel (48, 48) is magenta.
+  IDirect3DTexture9* tex = 0;
+  if (FAILED(device->lpVtbl->CreateTexture(device, 4, 4, 1, 0, D3DFMT_A8R8G8B8,
+                                           D3DPOOL_MANAGED, &tex, 0)))
+    ExitProcess(11);
+  D3DLOCKED_RECT locked_rect;
+  if (FAILED(tex->lpVtbl->LockRect(tex, 0, &locked_rect, 0, 0))) ExitProcess(12);
+  {
+    int y, x;
+    for (y = 0; y < 4; y++) {
+      DWORD* row = (DWORD*)((char*)locked_rect.pBits + y * locked_rect.Pitch);
+      for (x = 0; x < 4; x++) row[x] = 0xFFFF00FFu;
+    }
+  }
+  tex->lpVtbl->UnlockRect(tex, 0);
+  device->lpVtbl->SetPixelShader(device, ps_tex);
+  device->lpVtbl->SetTexture(device, 0, (IDirect3DBaseTexture9*)tex);
+  static const float tex_tri[9] = {
+      0.2f, -0.2f, 0.5f,
+      0.9f, -0.2f, 0.5f,
+      0.2f, -0.9f, 0.5f,
+  };
+  device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1, tex_tri, 3 * sizeof(float));
+
   device->lpVtbl->EndScene(device);
   device->lpVtbl->Present(device, 0, 0, 0, 0);
 
   ExitThread(42);
+}
+
+static int CompileVertexShader(const char* source, unsigned int length,
+                               IDirect3DDevice9* device, IDirect3DVertexShader9** out) {
+  ID3DXBuffer* code = 0;
+  HRESULT hr = D3DXCompileShader(source, length, 0, 0, "main", "vs_2_0", 0, &code, 0, 0);
+  if (FAILED(hr) || !code) return 1;
+  hr = device->lpVtbl->CreateVertexShader(device,
+                                          (const DWORD*)code->lpVtbl->GetBufferPointer(code), out);
+  code->lpVtbl->Release(code);
+  return FAILED(hr) ? 1 : 0;
+}
+
+static int CompilePixelShader(const char* source, unsigned int length,
+                              IDirect3DDevice9* device, IDirect3DPixelShader9** out) {
+  ID3DXBuffer* code = 0;
+  HRESULT hr = D3DXCompileShader(source, length, 0, 0, "main", "ps_2_0", 0, &code, 0, 0);
+  if (FAILED(hr) || !code) return 1;
+  hr = device->lpVtbl->CreatePixelShader(device,
+                                         (const DWORD*)code->lpVtbl->GetBufferPointer(code), out);
+  code->lpVtbl->Release(code);
+  return FAILED(hr) ? 1 : 0;
 }
