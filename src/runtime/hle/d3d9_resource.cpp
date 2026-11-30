@@ -625,15 +625,19 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
   auto* dst = com::As<Surface>(hle::Arg(c, 3));
   if (!src || !dst || src->device != hle::Arg(c, 0) || dst->device != hle::Arg(c, 0) ||
       src->desc.Pool != D3DPOOL_SYSTEMMEM || dst->desc.Pool != D3DPOOL_DEFAULT ||
-      src->desc.Format != dst->desc.Format || !dst->texture || !dst->texture->tex ||
+      src->desc.Format != dst->desc.Format ||
       (dst->desc.Usage & D3DUSAGE_DEPTHSTENCIL) ||
+      (dst->texture ? !dst->texture->tex :
+       dst->kind != Surface::Kind::Offscreen && dst->kind != Surface::Kind::RenderTarget) ||
       (src->kind != Surface::Kind::Offscreen && !src->texture))
     return D3DERR_INVALIDCALL;
 
   Texture::Level* from = src->texture ? &src->texture->At(src->face, src->level) : nullptr;
-  Texture::Level& to = dst->texture->At(dst->face, dst->level);
-  if ((from ? from->locked : src->locked) || to.locked) return D3DERR_INVALIDCALL;
-  const gfx::Format fmt = dst->texture->fmt;
+  Texture::Level* to = dst->texture ? &dst->texture->At(dst->face, dst->level) : nullptr;
+  if ((from ? from->locked : src->locked) || (to ? to->locked : dst->locked))
+    return D3DERR_INVALIDCALL;
+  const gfx::Format fmt = FormatFromD3D(dst->desc.Format);
+  if (fmt == gfx::Format::Unknown || IsDepthFormat(fmt)) return D3DERR_INVALIDCALL;
   gfx::Rect area{0, 0, int32_t(src->desc.Width), int32_t(src->desc.Height)};
   if (const uint32_t rect = hle::Arg(c, 2)) area = *G<gfx::Rect>(rect);
   if (!LockRectValid(area, src->desc.Width, src->desc.Height, fmt))
@@ -642,11 +646,11 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
   const uint32_t point = hle::Arg(c, 4);
   const int x = point ? int32_t(Rd32(point)) : 0;
   const int y = point ? int32_t(Rd32(point + 4)) : 0;
-  if (x < 0 || y < 0 || uint64_t(x) + width > to.w || uint64_t(y) + height > to.h ||
+  if (x < 0 || y < 0 || uint64_t(x) + width > dst->desc.Width || uint64_t(y) + height > dst->desc.Height ||
       uint64_t(x) + width > INT32_MAX || uint64_t(y) + height > INT32_MAX)
     return D3DERR_INVALIDCALL;
   const gfx::Rect dest{x, y, x + width, y + height};
-  if (!LockRectValid(dest, to.w, to.h, fmt)) return D3DERR_INVALIDCALL;
+  if (!LockRectValid(dest, dst->desc.Width, dst->desc.Height, fmt)) return D3DERR_INVALIDCALL;
 
   const uint32_t memory = from ? LevelMem(*src->texture, *from) : src->mem;
   if (!memory) return E_OUTOFMEMORY;
@@ -655,9 +659,22 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
   const uint32_t block_bytes = gfx::RowPitch(fmt, block);
   const uint8_t* input = GPtr(memory + area.top / block * pitch +
                               area.left / block * block_bytes);
-  if (!to.mem && (dst->texture->usage & D3DUSAGE_DYNAMIC) &&
-      !LevelMem(*dst->texture, to)) return E_OUTOFMEMORY;
-  if (!to.mem) {
+  if (!to) {
+    if (dst->kind == Surface::Kind::RenderTarget) {
+      if (!dst->tex) return D3DERR_INVALIDCALL;
+      DeviceOf(dst->device)->gfx->UpdateTexture(dst->tex, 0, dest, input, pitch);
+    } else {
+      if (!dst->mem) return E_OUTOFMEMORY;
+      uint8_t* output = GPtr(dst->mem + y / block * dst->pitch + x / block * block_bytes);
+      const uint32_t row_bytes = gfx::RowPitch(fmt, width);
+      for (uint32_t row = 0; row < gfx::RowCount(fmt, height); ++row)
+        std::memcpy(output + size_t(row) * dst->pitch, input + size_t(row) * pitch, row_bytes);
+    }
+    return D3D_OK;
+  }
+  if (!to->mem && (dst->texture->usage & D3DUSAGE_DYNAMIC) &&
+      !LevelMem(*dst->texture, *to)) return E_OUTOFMEMORY;
+  if (!to->mem) {
     // As in UpdateTexture, do not allocate a shadow for a GPU-only upload.
     // The backend consumes/copies SYSTEMMEM input during the call.
     auto* g = DeviceOf(dst->device)->gfx.get();
@@ -667,12 +684,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
       g->UpdateTexture(dst->texture->tex, dst->level, dest, input, pitch);
     return D3D_OK;
   }
-  if (!RenameLevelIfInUse(*dst->texture, to)) return E_OUTOFMEMORY;
-  uint8_t* output = GPtr(to.mem + y / block * to.pitch + x / block * block_bytes);
+  if (!RenameLevelIfInUse(*dst->texture, *to)) return E_OUTOFMEMORY;
+  uint8_t* output = GPtr(to->mem + y / block * to->pitch + x / block * block_bytes);
   const uint32_t row_bytes = gfx::RowPitch(fmt, width);
   const uint32_t rows = gfx::RowCount(fmt, height);
   for (uint32_t row = 0; row < rows; row++)
-    std::memcpy(output + size_t(row) * to.pitch, input + size_t(row) * pitch, row_bytes);
+    std::memcpy(output + size_t(row) * to->pitch, input + size_t(row) * pitch, row_bytes);
   UploadLevel(*dst->texture, dst->face, dst->level, dest);
   return D3D_OK;
 }

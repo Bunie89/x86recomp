@@ -568,6 +568,18 @@ class GpuDevice final : public Device {
     int w = c.right - c.left, h = c.bottom - c.top;
     if (w <= 0 || h <= 0) return;
     if (Pending(it->second.tex)) Flush();
+    if (it->second.fmt == Format::A16B16G16R16) {
+      // Native 16-bit UNORM channels, in R,G,B,A order.
+      uint16_t pixel[4];
+      EncodePixel(reinterpret_cast<uint8_t*>(pixel), it->second.fmt, argb);
+      std::vector<uint16_t> px(size_t(w) * h * 4);
+      for (size_t i = 0; i < px.size(); i += 4)
+        std::memcpy(px.data() + i, pixel, sizeof(pixel));
+      MakeRoomForUpload(px.size() * sizeof(uint16_t));
+      QueueUpload(it->second.tex, 0, c.left, c.top, w, h, px.data(), uint32_t(w) * 8,
+                  uint32_t(h), uint32_t(w) * 8);
+      return;
+    }
     MakeRoomForUpload(size_t(w) * h * 4);
     std::vector<uint32_t> px(size_t(w) * h, argb);
     QueueUpload(it->second.tex, 0, c.left, c.top, w, h, px.data(), uint32_t(w) * 4,
@@ -589,7 +601,7 @@ class GpuDevice final : public Device {
     if (Pending(t.tex)) Flush();
     MakeRoomForUpload(IsCompressed(t.fmt) && bc_
                           ? size_t(RowPitch(t.fmt, uint32_t(w))) * RowCount(t.fmt, uint32_t(h))
-                          : size_t(w) * h * (IsFloat(t.fmt) ? BitsPerPixel(t.fmt) / 8 : 4));
+                          : size_t(w) * h * ((IsFloat(t.fmt) || t.fmt == Format::A16B16G16R16) ? BitsPerPixel(t.fmt) / 8 : 4));
     const uint8_t* s = static_cast<const uint8_t*>(src);
     if (IsCompressed(t.fmt) && !bc_) {  // stored as B8G8R8A8
       std::vector<uint32_t> px(size_t(w) * h);
@@ -603,7 +615,7 @@ class GpuDevice final : public Device {
       QueueUpload(t.tex, level, c.left, c.top, w, h, s, pitch, rows, row, false, true, layer);
       return;
     }
-    if (IsFloat(t.fmt)) {  // same layout as the GPU format
+    if (IsFloat(t.fmt) || t.fmt == Format::A16B16G16R16) {  // same layout as the GPU format
       QueueUpload(t.tex, level, c.left, c.top, w, h, s, pitch, uint32_t(h),
                   RowPitch(t.fmt, uint32_t(w)), false, false, layer);
       return;
