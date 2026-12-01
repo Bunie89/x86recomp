@@ -321,6 +321,48 @@ is not culled (a magenta override fills it), so it is being investigated
 as a shared D3D9/HLSL/Vulkan accuracy issue before any game-specific
 workaround is considered.
 
+### Interior room shell: investigation status (unresolved)
+
+The real-game smoke run reaches the first level, but the interior room
+shell (walls, floor and ceiling) renders black while characters, beds,
+doors and other props render. The shell is drawn: a temporary
+final-colour override fills it, so this is not culling or missing
+geometry. No game-specific change was made for it; the shared D3D9,
+HLSL and SDL_GPU/Vulkan paths remain the first suspect.
+
+The draw state was sampled with a temporary, env-gated trace in
+`d3d9_draw.cpp` (sampler objects and formats, CPU-shadow centre texels,
+float render-target readback, pixel/vertex constants, bool registers and
+blend/depth state). The trace was removed again so the verified tree stays
+clean. What it established:
+
+- The shell's 12-sampler standard-material shader binds real compressed
+  diffuse and normal maps, a real A8R8G8B8 in-scattering LUT on sampler
+  4, a real A8R8G8B8 extinction LUT on sampler 5, and the game's black
+  1x1 default to the self-illumination sampler. The 256x1 extinction LUT
+  is a gradient (its centre texel is black, its first texels are not),
+  so a centre-only sample is not representative.
+- The A32B32G32R32F histogram target read on sampler 12 has a nonzero
+  alpha (about 4.1 in the hero-select scene), so the shader's final
+  multiply by that alpha is not what blacks the shell.
+- The shader's last stage blends the lit colour with an atmospheric
+  colour using the diffuse-map alpha, then selects the pre-fog colour
+  when the view distance is inside the atmosphere's range. The
+  atmospheric inputs are a sun/view angle, reciprocal close/far fog
+  distances and a close-fog colour (`c66`-`c68`), the in-scattering LUT
+  (`s4`) and the extinction LUT (`s5`). The exact constants and LUT
+  samples at the first room-shell draw were not captured before this
+  pass stopped.
+
+Next step: capture that first shell draw's constants and LUT samples,
+then replay the same shader bytecode, constants and textures through
+native D3D9 and through this runtime and compare the first differing
+operation. Fix the shared translator or state handling and add a D3D9
+fixture with the regression; only if the inputs themselves are proven
+game-data errors should the game project carry a workaround. Audio
+silence is separate: it is the game project's silent XAudio2
+compatibility graph, not a rendering-accuracy defect.
+
 ### Deliberately deferred
 
 The large SwARc command-buffer batching commit (2f4c76d8ab) has not been merged. SDL command-buffer acquire/record/submit must obey the acquiring thread's ownership; this runtime currently permits calls from multiple guest threads protected by a recursive mutex. A mutex alone is insufficient for retaining a command buffer across arbitrary calls. First verify the ring, then design a render-thread ownership model or safe scoped batching with submission at readbacks, present, destruction and ring pressure. Do not enable batching merely to reduce load hitches. The explicit fixed-function state migration and programmable native D3D9 reference backend remain pending; they require coordinated API/ABI changes. Real-game pixel equivalence is still unverified. Broader upstream inventory remains incomplete.
