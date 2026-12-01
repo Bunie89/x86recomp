@@ -9,10 +9,19 @@ fi
 prefix="$(cygpath -m "$MINGW_PREFIX")"
 i686="$(cygpath -m /mingw32/bin/i686-w64-mingw32-gcc.exe)"
 [[ -f "$i686" ]] || { echo "Missing i686 guest fixture compiler" >&2; exit 2; }
+# The rolling MSYS2 clang package has been observed invoking the C++
+# driver even for clang.exe and .c files. Use the native UCRT GCC C
+# driver; keep Clang for C++ (including the lifter and its LLVM ABI).
+cc="$prefix/bin/gcc.exe"
+cxx="$prefix/bin/clang++.exe"
+[[ -f "$cc" && -f "$cxx" ]] || { echo "Missing host compiler" >&2; exit 2; }
+"$cc" --version
+"$cxx" --version
+printf '#ifdef __cplusplus\n#error expected C mode\n#endif\nint main(void){return 0;}\n' | "$cc" -x c -fsyntax-only -
 cmake -S . -B build/win64-ci -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_C_COMPILER="$prefix/bin/clang.exe" \
-  -DCMAKE_CXX_COMPILER="$prefix/bin/clang++.exe" \
+  -DCMAKE_C_COMPILER="$cc" \
+  -DCMAKE_CXX_COMPILER="$cxx" \
   -DRECOMP_LLVM_ROOT="$prefix" \
   -DRECOMP_GLSLANG="$prefix/bin/glslangValidator.exe" \
   -DRECOMP_I686_CC="$i686"

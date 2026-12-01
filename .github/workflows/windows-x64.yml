@@ -28,6 +28,7 @@ jobs:
           install: >-
             git
             mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-llvm
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
@@ -43,5 +44,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64-ctest-logs
-          path: build/win64-ci/Testing/Temporary/
+          path: |
+            build/win64-ci/Testing/Temporary/
+            build/win64-ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: warn
