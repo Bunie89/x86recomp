@@ -410,9 +410,10 @@ remaining tests passed; no applicable test was skipped.
 
 Hosted run
 [46748917325](https://github.com/JTM-rootstorm/x86recomp/actions/runs/46748917325)
-is green at `823da23` (53/53 headless; the three GPU/window tests remain
-local-only). The fixes below are newer than that run and need a new
-hosted run after they are pushed.
+is green at `823da23`, and the follow-up run
+[46762973549](https://github.com/JTM-rootstorm/x86recomp/actions/runs/46762973549)
+is green at `7bd151e` (53/53 headless each time; the three GPU/window
+tests remain local-only and are covered by the runs above).
 
 ### Defects found and fixed
 
