@@ -369,7 +369,7 @@ The large SwARc command-buffer batching commit (2f4c76d8ab) has not been merged.
 
 ## Seventh pass: review follow-up for 86a30fc (D3D9 capabilities and compressed uploads)
 
-The worker's sixth-pass verification was recorded at 9c6b1a2 (56/56 local tests); 203d97a documented the interior shell investigation and passed hosted CI. The subsequent 86a30fc feature commit is preserved at `archive/pre-d3d9-review-fixes`. The following changes are source-level fixes and have **not yet been verified locally**.
+The worker's sixth-pass verification was recorded at 9c6b1a2 (56/56 local tests); 203d97a documented the interior shell investigation and passed hosted CI. The subsequent 86a30fc feature commit is preserved at `archive/pre-d3d9-review-fixes`. The changes below were source-level fixes at the time of writing; the eighth pass then verified them locally and fixed the defects it found.
 
 - `d66cf00`: centralize D3DX surface writes through WriteSurfacePixels, LevelMem, RenameLevelIfInUse and UploadLevel. Reject locked destinations, check source rect and pitch with 64-bit arithmetic, stage inputs before modifying destinations, handle allocation failure, preserve matching-format bits and destination offsets, allow compressed edge blocks (including small mips). Compressed resampling/recompression, palettes and full D3DX filtering/color-key semantics are not implemented; uncompressed cross-format conversions still rely on the existing limited DecodePixel/EncodePixel implementations.
 - `31518f6`: restore zero-size query polling, validate flags/size, return deterministic idle data and latch the conservative occlusion fallback at Issue(END). Neither EVENT completion nor occlusion sample counts are tied to GPU fences/queries yet. Microsoft documents zero-size polling and initially signaled query state: https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3dquery9-getdata and https://learn.microsoft.com/en-us/windows/win32/direct3d9/queries.
@@ -385,4 +385,118 @@ Build the existing native Windows configuration and run the entire test suite wi
 
 ### Further investigation
 
-The pre-existing D3DXFillTexture path samples only the center for levels above 65,536 texels and uses the 8-bit EncodePixel helper even for high-precision/float textures. This could produce incorrect procedural textures, so inspect the actual game's texture formats/callbacks and verify against native D3DX; this path has not been changed by this pass. Full native occlusion/event queries, native depth-only targets, true L8 rendering, backend capability probing and remaining SwARc integration are outstanding. No change in this pass is claimed to resolve the game's interior-shell rendering issue without a comparable frame capture.
+The pre-existing D3DXFillTexture path sampled only the center for levels above 65,536 texels and used the 8-bit EncodePixel helper even for high-precision/float textures. The eighth pass fixes that path and tests it; native D3DX confirmed the expected per-texel and precision behaviour. Full native occlusion/event queries, native depth-only targets, true L8 rendering, backend capability probing and remaining SwARc integration are outstanding. No change in the seventh or eighth pass is claimed to resolve the game's interior-shell rendering issue without a comparable native frame capture.
+
+## Eighth pass: local verification of the 86a30fc follow-ups
+
+The branch was pulled to `823da234e6b37ac9e89e35bcb3c74d4b63c7656e`,
+the expected review head. `archive/pre-d3d9-review-fixes` preserves
+`86a30fc`, and `archive/windows-x64-resource-verified` remains at
+`165a787`.
+
+### Build and test result
+
+A fresh native Windows x64 `RelWithDebInfo` configuration was built in
+`build/win64` with Ninja, UCRT GCC 16.2.0 for C and Clang 23.1.5 for C++
+(the same split as the hosted workflow). The complete CTest suite passed
+**56/56 in 94.64 s**. `runtime_d3d9_frame_fixture` executed and passed
+with the normal exit code 42; it covered query polling, zero-size
+`GetData`, viewport-stable occlusion results, DXT1 edge and small mips,
+invalid pitch/overflow/locked-destination rejection, the NULL depth pass
+with restored colour write masks, and D3DXFillTexture. `gpu_frame`
+passed all 10 internal Vulkan checks. `runtime_filetext_fixture`,
+`win32_text`, `lift_semantics`, `x87_fast`, the HLSL suite and the
+remaining tests passed; no applicable test was skipped.
+
+Hosted run
+[46748917325](https://github.com/JTM-rootstorm/x86recomp/actions/runs/46748917325)
+is green at `823da23` (53/53 headless; the three GPU/window tests remain
+local-only). The fixes below are newer than that run and need a new
+hosted run after they are pushed.
+
+### Defects found and fixed
+
+1. **HLE companion lookup.** `CallThunk` only consulted the handler
+   registry when `LoadCompanion` returned true. `d3d9.dll` and
+   `d3dx9_35.dll` share `librecomp_d3d9.dll`; once the first import had
+   loaded it, the second module's `LoadCompanion` did nothing and its
+   handlers were never resolved. The expanded fixture calls
+   `D3DXLoadSurfaceFromMemory` before `D3DXCompileShader`, which made
+   `D3DXCompileShader` a fatal unimplemented import. `CallThunk` now
+   always looks the handler up after attempting the companion load. The
+   fixture order is a regression test for this case.
+2. **D3DXFillTexture accuracy.** The old path called the guest callback
+   once at the centre for levels above 65,536 texels, replicated that
+   colour, and ran every result through the 8-bit encoder. It now calls
+   the callback for every texel of every level and writes float,
+   half-float and 16-bit formats at their own precision. L8 and A8L8 use
+   D3DX's Rec.709 luminance conversion, rounded up. `D3DXFillTexture` is
+   also aliased for `d3dx9_35.dll`. The fixture verifies the callback
+   count and first texels for 257x256 A32B32G32R32F, 64x64
+   A16B16G16R16 and 64x64 L8.
+3. **Draw diagnostic frame numbers.** The SDL_GPU device inherited
+   `FrameSerial() == 0`, so the new per-frame diagnostic buffering never
+   saw a frame change and only flushed when a stdio buffer filled. The
+   SDL_GPU backend now increments an atomic serial on `Present`, and
+   `DRAW_STATE` flushes each frame unless `<ID>_DRAW_STATE_SYNC=1` asks
+   for immediate output.
+4. **Fixture exit-code collision.** Exit code 42 is the fixture's normal
+   success code, but the first query failure also used 42; a stale
+   screenshot could have masked it. That failure now uses 61, and the
+   new FillTexture checks use 62-68. Exit codes 43-60 keep their earlier
+   meanings.
+
+### Native D3D9 and D3DX checks
+
+- **L8.** Native D3D9 accepts `CheckDeviceFormat`,
+  `CreateTexture(D3DUSAGE_RENDERTARGET)` and `SetRenderTarget` for L8.
+  `Clear` and a pixel-shader draw store the **red** channel only: clear
+  red becomes `0xFF`, green and blue become `0x00`, and 50% grey becomes
+  `0x80`. `GetRenderTargetData` to an L8 SYSTEMMEM texture works;
+  `CreateOffscreenPlainSurface` with L8 SYSTEMMEM returns
+  `D3DERR_INVALIDCALL`. D3DXFillTexture's L8 conversion is different: it
+  uses Rec.709 luminance rounded up (red 55, green 183, blue 19, 50%
+  red 28). The BGRA render-target approximation therefore does not
+  implement either the red-only render semantics or the correct sample
+  replication. It stays disabled by default; accurate L8 needs a
+  red-semantics target and a sampler/write path that replicates red (for
+  example R8_UNORM plus a shader or backend swizzle), not another BGRA
+  approximation.
+- **D3DXLoadSurfaceFromMemory.** Native D3DX on the NVIDIA adapter
+  accepted a locked destination, an undersized source pitch and a
+  huge/overflowing source rectangle with `D3D_OK`; it does not validate
+  those cases. The runtime keeps rejecting them because accepting them
+  would hide a real state error. Native also recompresses a small
+  compressed mip when the source rectangle is not block-aligned, while
+  the runtime copies the exact source block; the fixture covers the
+  exact-block contract.
+- **NULL texture sampling.** Native `SetTexture` accepts a D3DFMT_NULL
+  texture with `D3D_OK`; the runtime still rejects it conservatively.
+  The game did not exercise this case.
+- **D3DXFillTexture.** A 257x256 A32B32G32R32F fill made 65,792 callback
+  calls (one per texel), and the first texel matched the runtime's
+  values. A16B16G16R16 produced `(512, 512, 16384, 65535)` for the first
+  callback result, and L8 matched the red/green/blue and mixed values
+  above.
+
+### Real-game rendering
+
+The real-game smoke run used the separate game project with
+anti-aliasing, anisotropy and ray tracing off. It reached the first-level
+prologue cutscene and rendered its walls, bookcase and characters
+correctly, with no fatal error. The outfit room was not reached inside
+the capture window; the cutscene and level load took longer than the
+previous pass, so the black-shell frame remains the reference point from
+the earlier capture.
+
+The improved draw-state capture recorded the 12-sampler world shader
+with the black 1x1 `s6`, the real `s4`/`s5` LUTs and the `c66`-`c68`
+atmospheric constants. The prior RenderDoc room capture's histogram
+target (`s12`) has alpha 16.0, so the final histogram multiply is not
+what blackens the shell. The D3DXFillTexture calls during level load are
+all small A8R8G8B8 textures, so the old centre-sample and high-precision
+defects are not the room cause. No game-specific workaround or asset
+change was made. The next step remains a native-D3D9 replay of the first
+room-shell draw (same bytecode, constants and textures) or a longer
+capture that reaches the outfit room; neither was completed in this
+pass.
