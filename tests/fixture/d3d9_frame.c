@@ -220,8 +220,56 @@ static void TestNullTarget(IDirect3DDevice9* device) {
   if (device->lpVtbl->SetTexture(device, 0, (IDirect3DBaseTexture9*)texture) != D3DERR_INVALIDCALL ||
       FAILED(device->lpVtbl->SetRenderTarget(device, 0, surface)) ||
       FAILED(device->lpVtbl->GetRenderState(device, D3DRS_COLORWRITEENABLE, &mask)) ||
-      mask != 15 ||
-      FAILED(device->lpVtbl->SetRenderTarget(device, 0, back))) ExitProcess(54);
+      mask != 15) ExitProcess(54);
+  // Write depth through NULL, then switch to a real color target with
+  // the same depth buffer. A farther fragment must fail and a nearer
+  // one must draw, without the game resetting COLORWRITEENABLE.
+  IDirect3DSurface9 *depth = 0, *color = 0, *sys = 0;
+  if (FAILED(device->lpVtbl->CreateDepthStencilSurface(device, 64, 64,
+           D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depth, 0)) ||
+      FAILED(device->lpVtbl->CreateRenderTarget(device, 64, 64,
+           D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &color, 0)) ||
+      FAILED(device->lpVtbl->CreateOffscreenPlainSurface(device, 64, 64,
+           D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, 0)) ||
+      FAILED(device->lpVtbl->SetDepthStencilSurface(device, depth))) ExitProcess(55);
+  device->lpVtbl->SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+  device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_TRUE);
+  device->lpVtbl->SetRenderState(device, D3DRS_ZWRITEENABLE, TRUE);
+  device->lpVtbl->SetRenderState(device, D3DRS_ZFUNC, D3DCMP_LESS);
+  static const Vertex near_tri[] = {
+      {8,8,.25f,1,0xFFFF0000u}, {56,8,.25f,1,0xFFFF0000u}, {8,56,.25f,1,0xFFFF0000u}};
+  static const Vertex far_tri[] = {
+      {8,8,.75f,1,0xFF00FF00u}, {56,8,.75f,1,0xFF00FF00u}, {8,56,.75f,1,0xFF00FF00u}};
+  static const Vertex nearest_tri[] = {
+      {8,8,.125f,1,0xFF0000FFu}, {56,8,.125f,1,0xFF0000FFu}, {8,56,.125f,1,0xFF0000FFu}};
+  if (FAILED(device->lpVtbl->BeginScene(device)) ||
+      FAILED(device->lpVtbl->Clear(device, 0, 0, D3DCLEAR_ZBUFFER, 0, 1.0f, 0)) ||
+      FAILED(device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1,
+                                             near_tri, sizeof(Vertex))) ||
+      FAILED(device->lpVtbl->SetRenderTarget(device, 0, color)) ||
+      FAILED(device->lpVtbl->Clear(device, 0, 0, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0)) ||
+      FAILED(device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1,
+                                             far_tri, sizeof(Vertex))) ||
+      FAILED(device->lpVtbl->EndScene(device))) ExitProcess(56);
+  for (int pass = 0; pass < 2; ++pass) {
+    D3DLOCKED_RECT lock;
+    if (FAILED(device->lpVtbl->GetRenderTargetData(device, color, sys)) ||
+        FAILED(sys->lpVtbl->LockRect(sys, &lock, 0, D3DLOCK_READONLY))) ExitProcess(57);
+    const DWORD* row = (const DWORD*)((const char*)lock.pBits + 16 * lock.Pitch);
+    if (row[16] != (pass ? 0xFF0000FFu : 0xFF000000u)) ExitProcess(58);
+    sys->lpVtbl->UnlockRect(sys);
+    if (!pass && (FAILED(device->lpVtbl->BeginScene(device)) ||
+        FAILED(device->lpVtbl->DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1,
+                                               nearest_tri, sizeof(Vertex))) ||
+        FAILED(device->lpVtbl->EndScene(device)))) ExitProcess(59);
+  }
+  device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+  device->lpVtbl->SetRenderState(device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+  if (FAILED(device->lpVtbl->SetDepthStencilSurface(device, 0)) ||
+      FAILED(device->lpVtbl->SetRenderTarget(device, 0, back))) ExitProcess(60);
+  sys->lpVtbl->Release(sys);
+  color->lpVtbl->Release(color);
+  depth->lpVtbl->Release(depth);
   surface->lpVtbl->Release(surface);
   texture->lpVtbl->Release(texture);
   back->lpVtbl->Release(back);

@@ -723,12 +723,16 @@ void TraceDraw(Device& d, const gfx::ShaderDraw& sd, const char* what, const Sha
         std::fprintf(f, " c%d=(%.6g,%.6g,%.6g,%.6g)", r, c[r][0], c[r][1], c[r][2], c[r][3]);
     std::fprintf(f, "\n");
   }
-  std::fprintf(f, "  ps int:");
-  for (int r = 0; r < 16; r++)
-    std::fprintf(f, " i%d=(%d,%d,%d,%d)", r, d.ps_i[r][0], d.ps_i[r][1], d.ps_i[r][2], d.ps_i[r][3]);
-  std::fprintf(f, "\n  ps bool:");
-  for (int r = 0; r < 16; r++) std::fprintf(f, " b%d=%d", r, d.ps_b[r] != 0);
-  std::fprintf(f, "\n");
+  for (int stage = 0; stage < 2; ++stage) {
+    const auto* ints = stage ? d.ps_i : d.vs_i;
+    const auto* bools = stage ? d.ps_b : d.vs_b;
+    std::fprintf(f, "  %s int:", stage ? "ps" : "vs");
+    for (int r = 0; r < 16; ++r)
+      std::fprintf(f, " i%d=(%d,%d,%d,%d)", r, ints[r][0], ints[r][1], ints[r][2], ints[r][3]);
+    std::fprintf(f, "\n  %s bool:", stage ? "ps" : "vs");
+    for (int r = 0; r < 16; ++r) std::fprintf(f, " b%d=%d", r, bools[r] != 0);
+    std::fprintf(f, "\n");
+  }
   static const bool peek = [] {
     const char* e = Env("TEX_PEEK");
     return e && *e && *e != '0';

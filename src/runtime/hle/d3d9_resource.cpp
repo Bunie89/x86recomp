@@ -635,6 +635,8 @@ uint32_t WriteSurfacePixels(Surface& dst, const gfx::Rect& r, const uint8_t* src
     Texture& t = *dst.texture;
     auto& l = t.At(dst.face, dst.level);
     if (l.locked) return D3DERR_INVALIDCALL;
+    AuditTextureBytes(t, dst.level, r.left, r.top, r.right, r.bottom,
+                      src, pitch, "d3dx-upload");
     if (!l.mem && t.tex && (t.usage & D3DUSAGE_RENDERTARGET)) {
       auto* g = DeviceOf(t.device)->gfx.get();
       if (t.cube) g->UpdateCubeTexture(t.tex, dst.face, dst.level, r, src, pitch);
@@ -762,7 +764,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
   const uint8_t* input = GPtr(memory + area.top / block * pitch +
                               area.left / block * block_bytes);
   if (dst->texture)
-    AuditTextureBytes(*dst->texture, dst->level, 0, 0, width, height, input, pitch,
+    AuditTextureBytes(*dst->texture, dst->level, dest.left, dest.top, dest.right, dest.bottom, input, pitch,
                       "surface");
   if (!to) {
     if (dst->kind == Surface::Kind::RenderTarget) {
