@@ -147,7 +147,7 @@ static void TestQueries(IDirect3DDevice9* device) {
       FAILED(event->lpVtbl->Issue(event, D3DISSUE_END)) ||
       event->lpVtbl->GetData(event, 0, 0, D3DGETDATA_FLUSH) != D3D_OK ||
       event->lpVtbl->GetData(event, &result, sizeof(result), 0) != D3D_OK ||
-      result != TRUE) ExitProcess(42);
+      result != TRUE) ExitProcess(61);
   if (event->lpVtbl->GetData(event, &result, 1, 0) != D3DERR_INVALIDCALL ||
       event->lpVtbl->GetData(event, 0, sizeof(result), 0) != D3DERR_INVALIDCALL ||
       event->lpVtbl->Issue(event, D3DISSUE_BEGIN) != D3DERR_INVALIDCALL) ExitProcess(43);
@@ -275,6 +275,64 @@ static void TestNullTarget(IDirect3DDevice9* device) {
   back->lpVtbl->Release(back);
 }
 
+// D3DXFillTexture calls its callback per texel at every level and keeps
+// float/16-bit precision. The native oracle (D3DX 9.35 on an NVIDIA
+// adapter) reports 65792 calls for 257x256 and the same first texels.
+static LONG fill_calls;
+static void WINAPI FillCallback(D3DXVECTOR4* out, const D3DXVECTOR2* uv,
+                                const D3DXVECTOR2* texel, void* data) {
+  (void)texel;
+  (void)data;
+  InterlockedIncrement(&fill_calls);
+  out->x = uv->x;
+  out->y = uv->y;
+  out->z = 0.25f;
+  out->w = 1.0f;
+}
+
+static void TestFillTexture(IDirect3DDevice9* device) {
+  IDirect3DTexture9* tex = 0;
+  D3DLOCKED_RECT lock;
+  fill_calls = 0;
+  if (FAILED(device->lpVtbl->CreateTexture(device, 257, 256, 1, 0,
+          D3DFMT_A32B32G32R32F, D3DPOOL_MANAGED, &tex, 0)) ||
+      FAILED(D3DXFillTexture(tex, FillCallback, 0))) ExitProcess(62);
+  if (fill_calls != 257 * 256) ExitProcess(63);
+  if (FAILED(tex->lpVtbl->LockRect(tex, 0, &lock, 0, D3DLOCK_READONLY)))
+    ExitProcess(64);
+  {
+    const float* p = (const float*)lock.pBits;
+    const float ex = 0.5f / 257.0f, ey = 0.5f / 256.0f;
+    if (p[0] < ex - 1e-6f || p[0] > ex + 1e-6f ||
+        p[1] < ey - 1e-6f || p[1] > ey + 1e-6f ||
+        p[2] < 0.249f || p[2] > 0.251f || p[3] != 1.0f) ExitProcess(65);
+  }
+  tex->lpVtbl->UnlockRect(tex, 0);
+  tex->lpVtbl->Release(tex);
+
+  if (FAILED(device->lpVtbl->CreateTexture(device, 64, 64, 1, 0,
+          D3DFMT_A16B16G16R16, D3DPOOL_MANAGED, &tex, 0)) ||
+      FAILED(D3DXFillTexture(tex, FillCallback, 0)) ||
+      FAILED(tex->lpVtbl->LockRect(tex, 0, &lock, 0, D3DLOCK_READONLY)))
+    ExitProcess(66);
+  {
+    const WORD* p = (const WORD*)lock.pBits;
+    if (p[0] != 512 || p[1] != 512 || p[2] != 16384 || p[3] != 65535)
+      ExitProcess(67);
+  }
+  tex->lpVtbl->UnlockRect(tex, 0);
+  tex->lpVtbl->Release(tex);
+
+  if (FAILED(device->lpVtbl->CreateTexture(device, 64, 64, 1, 0,
+          D3DFMT_L8, D3DPOOL_MANAGED, &tex, 0)) ||
+      FAILED(D3DXFillTexture(tex, FillCallback, 0)) ||
+      FAILED(tex->lpVtbl->LockRect(tex, 0, &lock, 0, D3DLOCK_READONLY)))
+    ExitProcess(68);
+  if (((const BYTE*)lock.pBits)[0] != 7) ExitProcess(68);
+  tex->lpVtbl->UnlockRect(tex, 0);
+  tex->lpVtbl->Release(tex);
+}
+
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
                                 0, 0, 0, 0);
@@ -305,6 +363,7 @@ void entry(void) {
   TestQueries(device);
   TestCompressedUpload(device);
   TestNullTarget(device);
+  TestFillTexture(device);
 
   // The vertex shader reads clip-space POSITION from stream 0, passes it
   // through and takes its colour from c0; the pixel shader scales it by

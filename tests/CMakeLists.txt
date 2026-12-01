@@ -363,8 +363,11 @@ if(WIN32)
     set_tests_properties(runtime_scoped_excluded PROPERTIES
       ENVIRONMENT_MODIFICATION
       "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
+    # 00401000 is FillCallback: D3DXFillTexture calls it indirectly, so the
+    # entry's callees do not discover it.
     recomp_add_runtime_fixture(runtime_d3d9_frame_fixture d3d9_frame d3d9_frame.c
-      ONLY entry IMPORT_LIBS "-luser32;-ld3d9;-ld3dx9_35" LAUNCHER d3d9_frame_launcher.cpp)
+      ONLY entry 00401000 IMPORT_LIBS "-luser32;-ld3d9;-ld3dx9_35"
+      LAUNCHER d3d9_frame_launcher.cpp)
     set_tests_properties(runtime_d3d9_frame_fixture PROPERTIES TIMEOUT 30)
   else()
     message(STATUS "runtime_fixture: i686-w64-mingw32-gcc not found; tests skipped")

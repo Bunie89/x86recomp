@@ -234,7 +234,11 @@ void CallThunk(Ctx& c, gaddr thunk) {
     FatalF("call to unknown thunk %08llX (return address %08llX)",
            (unsigned long long)thunk, ret);
   const Def* def = s->def.load(std::memory_order_acquire);
-  if (!def && LoadCompanion(s->dll)) {
+  if (!def) {
+    // The companion may already be loaded (d3d9.dll and d3dx9_35.dll share
+    // one), in which case LoadCompanion does nothing. Its registrations are
+    // still there, so always consult the registry after the attempt.
+    LoadCompanion(s->dll);
     auto it = Registry().find({s->dll, s->name});
     if (it != Registry().end()) {
       const_cast<Slot*>(s)->def.store(&it->second, std::memory_order_release);
@@ -248,12 +252,14 @@ void CallThunk(Ctx& c, gaddr thunk) {
       uint32_t p = Rd32(c.esp + 4);
       std::shared_ptr<com::Object> o = com::Lookup(p);
       char buf[160];
-      if (o)
+      if (o) {
+        const com::Object& object = *o;
         std::snprintf(buf, sizeof buf, "; this %08X: a live %s, refs %u, vtable %08X", p,
-                      typeid(*o).name(), o->refs.load(), Rd32(p));
-      else
+                      typeid(object).name(), o->refs.load(), Rd32(p));
+      } else {
         std::snprintf(buf, sizeof buf, "; this %08X: no live HLE object (vtable %08X)", p,
                       g_proc->mem.IsCommitted(p) ? Rd32(p) : 0u);
+      }
       self = buf;
     }
     FatalF("unimplemented import %s!%s called (return address %08llX)%s",

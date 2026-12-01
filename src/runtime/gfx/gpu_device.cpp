@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1476,6 +1477,14 @@ void r_color0(inout vec4 c) {
     }
     Show(cmd);
     Submit(cmd);
+    frame_serial_.fetch_add(1, std::memory_order_release);
+  }
+
+  // Diagnostics use the frame a draw belongs to to flush their per-frame
+  // records. SDL_GPU does not read guest memory in place, so only this
+  // counter is needed (not the shared-memory tracking of other backends).
+  uint64_t FrameSerial() const override {
+    return frame_serial_.load(std::memory_order_acquire);
   }
 
   void SetMinAnisotropy(int level) override {
@@ -2943,6 +2952,7 @@ void main() {
   std::recursive_mutex mu_;
   SDL_Window* window_;
   SDL_GPUDevice* dev_ = nullptr;
+  std::atomic<uint64_t> frame_serial_{1};
   SDL_GPUShader* vs_ = nullptr;
   SDL_GPUShader* fs_ = nullptr;
   SDL_GPUTextureFormat depth24_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;

@@ -579,80 +579,165 @@ HLE_NAMED("d3dx9_35.dll", "D3DXLoadSurfaceFromMemory", D3DXLoadSurfaceFromMemory
   return hle_D3DXLoadSurfaceFromMemory(c);
 }
 
+// IEEE binary32 to binary16, round to nearest even. D3DXFillTexture can
+// write the half-float formats; D3DX converts the callback's floats.
+uint16_t FillHalf(float v) {
+  uint32_t x;
+  std::memcpy(&x, &v, sizeof x);
+  const uint32_t sign = (x >> 16) & 0x8000;
+  int32_t exp = int32_t((x >> 23) & 0xFF) - 127 + 15;
+  uint32_t mant = x & 0x7FFFFF;
+  if (exp <= 0) {
+    if (exp < -10) return uint16_t(sign);
+    mant |= 0x800000;
+    const uint32_t shift = uint32_t(14 - exp);
+    uint32_t half = mant >> shift;
+    const uint32_t rem = mant & ((1u << shift) - 1);
+    const uint32_t half_bit = 1u << (shift - 1);
+    if (rem > half_bit || (rem == half_bit && (half & 1))) ++half;
+    return uint16_t(sign | half);
+  }
+  uint32_t half = mant >> 13;
+  const uint32_t rem = mant & 0x1FFF;
+  if (rem > 0x1000 || (rem == 0x1000 && (half & 1))) {
+    if (++half == 0x400) {
+      half = 0;
+      if (++exp >= 31) return uint16_t(sign | 0x7C00);
+    }
+  }
+  if (exp >= 31) {
+    const bool nan = (x & 0x7FFFFFFF) > 0x7F800000;
+    return uint16_t(sign | 0x7C00 | (nan ? 0x200 : 0));
+  }
+  return uint16_t(sign | (uint32_t(exp) << 10) | half);
+}
+
+// One callback result in the texture's format. Unlike EncodePixel's 8-bit
+// path this keeps the precision D3DX writes to float and 16-bit formats.
+void StoreFillPixel(uint8_t* p, gfx::Format f, const float* rgba) {
+  auto byte = [](float v) {
+    return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+  };
+  auto unorm16 = [](float v) {
+    return uint16_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f));
+  };
+  switch (f) {
+    case gfx::Format::A32B32G32R32F: {
+      const float out[4] = {rgba[0], rgba[1], rgba[2], rgba[3]};
+      std::memcpy(p, out, sizeof out);
+      return;
+    }
+    case gfx::Format::A16B16G16R16F: {
+      const uint16_t out[4] = {FillHalf(rgba[0]), FillHalf(rgba[1]),
+                               FillHalf(rgba[2]), FillHalf(rgba[3])};
+      std::memcpy(p, out, sizeof out);
+      return;
+    }
+    case gfx::Format::R32F: {
+      std::memcpy(p, &rgba[0], sizeof rgba[0]);
+      return;
+    }
+    case gfx::Format::G32R32F: {
+      const float out[2] = {rgba[0], rgba[1]};
+      std::memcpy(p, out, sizeof out);
+      return;
+    }
+    case gfx::Format::R16F: {
+      const uint16_t out = FillHalf(rgba[0]);
+      std::memcpy(p, &out, sizeof out);
+      return;
+    }
+    case gfx::Format::G16R16F: {
+      const uint16_t out[2] = {FillHalf(rgba[0]), FillHalf(rgba[1])};
+      std::memcpy(p, out, sizeof out);
+      return;
+    }
+    case gfx::Format::A16B16G16R16: {
+      const uint16_t out[4] = {unorm16(rgba[0]), unorm16(rgba[1]),
+                               unorm16(rgba[2]), unorm16(rgba[3])};
+      std::memcpy(p, out, sizeof out);
+      return;
+    }
+    case gfx::Format::L8:
+    case gfx::Format::A8L8: {
+      // D3DX's luminance path: Rec.709 weights, rounded up (verified against
+      // native D3DX: red 55, green 183, blue 19, 50% red 28).
+      const float l = 0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2];
+      p[0] = uint8_t(std::min(255.0f, std::ceil(std::clamp(l, 0.0f, 1.0f) * 255.0f)));
+      if (f == gfx::Format::A8L8) p[1] = byte(rgba[3]);
+      return;
+    }
+    default: {
+      const uint32_t argb = (uint32_t(byte(rgba[3])) << 24) |
+                            (uint32_t(byte(rgba[0])) << 16) |
+                            (uint32_t(byte(rgba[1])) << 8) | uint32_t(byte(rgba[2]));
+      gfx::EncodePixel(p, f, argb);
+    }
+  }
+}
+
 // D3DXFillTexture(Texture, pFunction, pUserData): evaluate a guest
-// LPD3DXFILL2D callback for every texel. The callback gets a D3DXVECTOR4
-// output, a D3DXVECTOR2 texcoord and a D3DXVECTOR2 texel size. Filling a
-// large level through the callback would be very slow, so levels above
-// 256x256 use the callback once at the centre and replicate that colour.
+// LPD3DXFILL2D callback for every texel of every level. The callback gets a
+// D3DXVECTOR4 output, a D3DXVECTOR2 texcoord and a D3DXVECTOR2 texel size.
+// Native D3DX calls the callback once per texel regardless of level size;
+// the float, half-float and 16-bit formats keep their precision.
 HLE("d3dx9_42.dll", D3DXFillTexture, 3) {
   Texture* t = com::As<Texture>(Arg(c, 0));
   const uint32_t fn = Arg(c, 1), user = Arg(c, 2);
   if (!t || !fn || t->cube || t->fmt == gfx::Format::Unknown ||
-      gfx::IsCompressed(t->fmt) || IsDepthFormat(t->fmt))
+      t->fmt == gfx::Format::P8 || gfx::IsCompressed(t->fmt) || IsDepthFormat(t->fmt))
     return D3DERR_INVALIDCALL;
   const uint32_t bpp = gfx::BitsPerPixel(t->fmt) / 8;
   if (!bpp) return D3DERR_INVALIDCALL;
 
   // out[16] | texcoord[8] | texelsize[8]
   const uint32_t args = HeapAllocProcess(32, true);
-  Device* d = DeviceOf(t->device);
+  if (!args) return E_OUTOFMEMORY;
   bool logged = false;
-  for (uint32_t level = 0; level < t->levels; level++) {
+  uint32_t result = D3D_OK;
+  for (uint32_t level = 0; level < t->levels && result == D3D_OK; level++) {
     Texture::Level& l = t->At(0, level);
-    if (!l.mem) l.mem = HeapAllocProcess(l.size, true);
+    if (l.locked) {
+      result = D3DERR_INVALIDCALL;
+      break;
+    }
+    std::vector<uint8_t> pixels;
+    try {
+      pixels.resize(l.size);
+    } catch (const std::bad_alloc&) {
+      result = E_OUTOFMEMORY;
+      break;
+    }
     if (!logged) {
       logged = true;
       WarnF("d3dx: FillTexture %ux%u fmt %X callback %08X\n", l.w, l.h, t->format, fn);
     }
-    const bool full = uint64_t(l.w) * l.h <= 65536;
-    float solid[4] = {0, 0, 0, 0};
-    if (!full) {
-      PutFloat(args + 16, 0.5f);
-      PutFloat(args + 20, 0.5f);
-      PutFloat(args + 24, l.w ? 1.0f / float(l.w) : 0.0f);
-      PutFloat(args + 28, l.h ? 1.0f / float(l.h) : 0.0f);
-      Wr32(args + 0, 0);
-      Wr32(args + 4, 0);
-      Wr32(args + 8, 0);
-      Wr32(args + 12, 0);
-      CallGuest(c, fn, {args, args + 16, args + 24, user});
-      for (int k = 0; k < 4; k++) solid[k] = GetFloat(args + 4 * k);
-    }
     for (uint32_t y = 0; y < l.h; y++) {
-      uint8_t* row = GPtr(l.mem + y * l.pitch);
+      uint8_t* row = pixels.data() + size_t(y) * l.pitch;
       for (uint32_t x = 0; x < l.w; x++) {
+        PutFloat(args + 16, (x + 0.5f) / float(l.w));
+        PutFloat(args + 20, (y + 0.5f) / float(l.h));
+        PutFloat(args + 24, 1.0f / float(l.w));
+        PutFloat(args + 28, 1.0f / float(l.h));
+        Wr32(args + 0, 0);
+        Wr32(args + 4, 0);
+        Wr32(args + 8, 0);
+        Wr32(args + 12, 0);
+        CallGuest(c, fn, {args, args + 16, args + 24, user});
         float rgba[4];
-        if (full) {
-          PutFloat(args + 16, (x + 0.5f) / float(l.w));
-          PutFloat(args + 20, (y + 0.5f) / float(l.h));
-          PutFloat(args + 24, 1.0f / float(l.w));
-          PutFloat(args + 28, 1.0f / float(l.h));
-          Wr32(args + 0, 0);
-          Wr32(args + 4, 0);
-          Wr32(args + 8, 0);
-          Wr32(args + 12, 0);
-          CallGuest(c, fn, {args, args + 16, args + 24, user});
-          for (int k = 0; k < 4; k++) rgba[k] = GetFloat(args + 4 * k);
-        } else {
-          for (int k = 0; k < 4; k++) rgba[k] = solid[k];
-        }
-        auto byte = [](float v) {
-          v = std::clamp(v, 0.0f, 1.0f);
-          return uint8_t(v * 255.0f + 0.5f);
-        };
-        const uint32_t argb = (uint32_t(byte(rgba[3])) << 24) |
-                              (uint32_t(byte(rgba[0])) << 16) |
-                              (uint32_t(byte(rgba[1])) << 8) | uint32_t(byte(rgba[2]));
-        gfx::EncodePixel(row + size_t(x) * bpp, t->fmt, argb);
+        for (int k = 0; k < 4; k++) rgba[k] = GetFloat(args + 4 * k);
+        StoreFillPixel(row + size_t(x) * bpp, t->fmt, rgba);
       }
     }
-    if (d && t->tex) {
-      const gfx::Rect r{0, 0, int32_t(l.w), int32_t(l.h)};
-      d->gfx->UpdateTexture(t->tex, level, r, GPtr(l.mem), l.pitch);
-    }
+    if (!FillLevel(*t, 0, level, pixels.data(), l.pitch)) result = E_OUTOFMEMORY;
   }
   HeapFreeProcess(args);
-  return D3D_OK;
+  return result;
+}
+
+// The same entry point in the earlier D3DX9 version.
+HLE_NAMED("d3dx9_35.dll", "D3DXFillTexture", D3DXFillTexture35, 3) {
+  return hle_D3DXFillTexture(c);
 }
 
 // D3DXLoadSurfaceFromSurface(dst, dstPalette, dstRect, src, srcPalette,

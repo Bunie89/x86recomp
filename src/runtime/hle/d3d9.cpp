@@ -464,7 +464,7 @@ using namespace d3d9;
 using namespace guest;
 
 HLE("d3d9.dll", Direct3DCreate9, 1) {
-  std::fprintf(stderr, "d3d9: Direct3DCreate9(SDK %u)\n", Arg(c, 0));
+  std::fprintf(stderr, "d3d9: Direct3DCreate9(SDK %u)\n", uint32_t(Arg(c, 0)));
   EnsureSdlVideo();
   return com::Publish(std::make_shared<Direct3D>(), Direct3DVtable());
 }
