@@ -81,7 +81,14 @@ bool IsBackBufferFormat(uint32_t f) {
 }
 
 bool IsRenderTargetFormat(uint32_t f) {
-  return f == D3DFMT_NULL || IsBackBufferFormat(f) || f == D3DFMT_L8 ||
+  // Rendering to a BGRA surrogate does not enforce L8 luminance semantics.
+  // Retain the approximation as an explicit diagnostic option.
+  static const bool approximate_l8 = [] {
+    const char* e = Env("APPROX_L8_RT");
+    return e && *e == '1';
+  }();
+  return f == D3DFMT_NULL || IsBackBufferFormat(f) ||
+         (f == D3DFMT_L8 && approximate_l8) ||
          f == D3DFMT_A16B16G16R16 || gfx::IsFloat(FormatFromD3D(f));
 }
 
@@ -550,18 +557,16 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceFormat", D3D9_CheckDeviceFormat, 7
   uint32_t usage = Arg(c, 4), rtype = Arg(c, 5), fmt = Arg(c, 6);
   if (fmt == D3DFMT_NULL) {
     // A colour-less render target: only the depth/stencil attachment is used.
-    const bool ok = Arg(c, 1) == 0 && (usage & D3DUSAGE_RENDERTARGET) &&
-                    (rtype == D3DRTYPE_SURFACE || rtype == D3DRTYPE_TEXTURE) &&
-                    !(usage & D3DUSAGE_DEPTHSTENCIL);
+    const bool ok = Arg(c, 1) == 0 && usage == D3DUSAGE_RENDERTARGET &&
+                    (rtype == D3DRTYPE_SURFACE || rtype == D3DRTYPE_TEXTURE);
     RECOMP_TRACE("  CheckDeviceFormat(usage %X, rtype %u, fmt NULL) -> %s\n", usage,
                  rtype, ok ? "ok" : "not available");
     return ok ? D3D_OK : D3DERR_NOTAVAILABLE;
   }
   gfx::Format f = FormatFromD3D(fmt);
   bool ok = Arg(c, 1) == 0 && f != gfx::Format::Unknown && f != gfx::Format::P8;
-  // D32 depth surfaces are not a format the host implementation exposes (as
-  // DXVK and current drivers: D24S8 is the supported 32-bit depth). Saying
-  // yes would let a title pick a depth buffer the backend cannot create.
+  // D3D9 D32 is integer UNORM; SDL_GPU's D32_FLOAT is not equivalent.
+  // Conservatively reject the exact D32 format until its semantics are implemented.
   if (ok && fmt == D3DFMT_D32 && rtype == D3DRTYPE_SURFACE) ok = false;
   if (ok && IsDepthFormat(f))
     ok = (usage & D3DUSAGE_DEPTHSTENCIL) &&
@@ -619,6 +624,10 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CreateDevice", D3D9_CreateDevice, 7) {
   d->d3d = Arg(c, 0);
   d->creation = {0, 1, focus, behavior};
   d->pp = *G<D3DPRESENT_PARAMETERS>(ppp);
+  if (d->pp.EnableAutoDepthStencil && d->pp.AutoDepthStencilFormat == D3DFMT_D32) {
+    Wr32(out, 0);
+    return D3DERR_NOTAVAILABLE;
+  }
   d->hwnd = d->pp.hDeviceWindow ? d->pp.hDeviceWindow : focus;
   SDL_Window* w = SdlWindowFor(d->hwnd);
   if (!w) FatalF("d3d9: CreateDevice: no SDL window for hwnd %08X", d->hwnd);
@@ -756,7 +765,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetNumberOfSwapChains", D3DDev9_GetNumb
 // (pPresentationParameters)
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Reset", D3DDev9_Reset, 2) {
   Device* d = Dev(c);
-  d->pp = *G<D3DPRESENT_PARAMETERS>(Arg(c, 1));
+  const auto pp = *G<D3DPRESENT_PARAMETERS>(Arg(c, 1));
+  if (pp.EnableAutoDepthStencil && pp.AutoDepthStencilFormat == D3DFMT_D32)
+    return D3DERR_NOTAVAILABLE;
+  d->pp = pp;
   if (!d->pp.hDeviceWindow) d->pp.hDeviceWindow = d->hwnd;
   UnbindAll(*d);
   SetUpSwapChain(*d, Arg(c, 0));

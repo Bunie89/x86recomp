@@ -552,13 +552,15 @@ uint32_t NewTexture(Device& d, uint32_t device, bool cube, uint32_t w, uint32_t 
   // backend still needs an attachment so the depth-only pass keeps its
   // render area. It is never sampled.
   const bool null_color = fmt == D3DFMT_NULL &&
-                          (usage & D3DUSAGE_RENDERTARGET) &&
+                          usage == D3DUSAGE_RENDERTARGET &&
                           pool == D3DPOOL_DEFAULT && !cube;
   gfx::Format f = fmt == D3DFMT_NULL ? FormatFromD3D(D3DFMT_A8R8G8B8)
                                      : FormatFromD3D(fmt);
   const bool intz = fmt == D3DFMT_INTZ && (usage & D3DUSAGE_DEPTHSTENCIL) &&
                     pool == D3DPOOL_DEFAULT && !cube;
   if (intz) levels = 1;
+  if ((usage & D3DUSAGE_RENDERTARGET) && !IsRenderTargetFormat(fmt))
+    return D3DERR_NOTAVAILABLE;
   if (!w || !h || f == gfx::Format::Unknown ||
       (fmt == D3DFMT_NULL && !null_color) ||
       (IsDepthFormat(f) && !intz) ||
@@ -824,6 +826,8 @@ uint32_t NewSurface(Device& d, uint32_t device, Surface::Kind kind, uint32_t w,
     default:
       break;
   }
+  if (!keep && ((kind == Surface::Kind::RenderTarget && !s->tex) ||
+                (kind == Surface::Kind::DepthStencil && !s->depth))) return 0;
   if (keep) *keep = s;
   return com::Publish(s, SurfaceVtable());
 }
@@ -946,10 +950,11 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateRenderTarget", D3DDev9_CreateRend
     Wr32(out, 0);
     return D3DERR_INVALIDCALL;
   }
-  Wr32(out, NewSurface(*d, Arg(c, 0), Surface::Kind::RenderTarget, Arg(c, 1),
-                       Arg(c, 2), fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT,
-                       nullptr));
-  return D3D_OK;
+  const uint32_t surface = NewSurface(*d, Arg(c, 0), Surface::Kind::RenderTarget, Arg(c, 1),
+                                      Arg(c, 2), fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT,
+                                      nullptr);
+  Wr32(out, surface);
+  return surface ? D3D_OK : E_OUTOFMEMORY;
 }
 
 // (Width, Height, Format, MultiSample, MultisampleQuality, Discard,
@@ -957,14 +962,16 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateRenderTarget", D3DDev9_CreateRend
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateDepthStencilSurface", D3DDev9_CreateDepthStencilSurface, 9) {
   Device* d = Dev(c);
   uint32_t fmt = Arg(c, 3), out = Arg(c, 7);
+  if (fmt == D3DFMT_D32) { Wr32(out, 0); return D3DERR_NOTAVAILABLE; }
   if (!IsDepthFormat(FormatFromD3D(fmt)) || Arg(c, 4) != 0) {
     Wr32(out, 0);
     return D3DERR_INVALIDCALL;
   }
-  Wr32(out, NewSurface(*d, Arg(c, 0), Surface::Kind::DepthStencil, Arg(c, 1),
-                       Arg(c, 2), fmt, D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT,
-                       nullptr));
-  return D3D_OK;
+  const uint32_t surface = NewSurface(*d, Arg(c, 0), Surface::Kind::DepthStencil, Arg(c, 1),
+                                      Arg(c, 2), fmt, D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT,
+                                      nullptr);
+  Wr32(out, surface);
+  return surface ? D3D_OK : E_OUTOFMEMORY;
 }
 
 // (Width, Height, Format, Pool, ppSurface, pSharedHandle)
@@ -1208,6 +1215,8 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetDepthStencilSurface", D3DDev9_SetDep
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetTexture", D3DDev9_SetTexture, 3) {
   int s = SamplerIndex(Arg(c, 1));
   if (s < 0) return D3DERR_INVALIDCALL;
+  const Texture* t = com::As<Texture>(Arg(c, 2));
+  if (t && t->format == D3DFMT_NULL) return D3DERR_INVALIDCALL;
   Bind(Dev(c)->textures[s], Arg(c, 2));
   return D3D_OK;
 }

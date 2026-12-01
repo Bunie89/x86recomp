@@ -53,12 +53,25 @@ void TakeChanges(Device& d, StateChanges& c) {
     d.rs.dirty[w] = 0;
     for (; m; m &= m - 1) {
       const uint32_t s = w * 64 + uint32_t(std::countr_zero(m));
+      if (s == 168 || (s >= 190 && s <= 192)) continue;  // effective masks below
       if (d.synced && d.sent_rs[s] == d.rs[s]) continue;
       c.states[c.count][0] = s;
       c.states[c.count][1] = d.rs[s];
       c.count++;
       d.sent_rs[s] = d.rs[s];
     }
+  }
+  // Suppress NULL attachment writes without mutating guest render state.
+  // Recheck even when no state is dirty, restoring masks on target switches.
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t state = i == 0 ? 168 : 189 + i;
+    const Surface* rt = d.render_targets[i].obj;
+    const uint32_t value = rt && rt->desc.Format == D3DFMT_NULL ? 0 : d.rs[state];
+    if (d.synced && d.sent_rs[state] == value) continue;
+    c.states[c.count][0] = state;
+    c.states[c.count][1] = value;
+    ++c.count;
+    d.sent_rs[state] = value;
   }
   const guest::D3DVIEWPORT9& v = d.viewport;
   if (!d.synced || std::memcmp(&v, &d.sent_viewport, sizeof v)) {
