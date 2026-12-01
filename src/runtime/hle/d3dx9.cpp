@@ -494,10 +494,11 @@ uint32_t D3DX16ToFloat32(uint16_t bits) {
   return sign | (uint32_t(exponent + 112) << 23) | ((fraction & 0x3FF) << 13);
 }
 
-// D3DXLoadSurfaceFromMemory: convert a source block of pixels into a
-// destination surface. The front end uses this for GUI atlases; the source
-// and destination are usually the same uncompressed format, but honour both
-// rectangles and convert between RGB layouts.
+// D3DXLoadSurfaceFromMemory: copy or convert a source block of pixels into a
+// destination surface. Uncompressed sources convert between RGB layouts.
+// Block-compressed sources must match the destination format and copy whole
+// blocks: D3D9 does not recompress or resample them. Both rectangles are
+// honoured.
 HLE("d3dx9_42.dll", D3DXLoadSurfaceFromMemory, 10) {
   using namespace d3d9;
   Surface* dst = com::As<Surface>(Arg(c, 0));
@@ -506,8 +507,7 @@ HLE("d3dx9_42.dll", D3DXLoadSurfaceFromMemory, 10) {
   const uint32_t src_pitch_arg = Arg(c, 5), src_rect_va = Arg(c, 7);
   const gfx::Format sf = FormatFromD3D(src_format);
   const gfx::Format df = FormatFromD3D(dst->desc.Format);
-  if (sf == gfx::Format::Unknown || df == gfx::Format::Unknown ||
-      gfx::IsCompressed(sf) || gfx::IsCompressed(df) || IsDepthFormat(sf) ||
+  if (sf == gfx::Format::Unknown || df == gfx::Format::Unknown || IsDepthFormat(sf) ||
       IsDepthFormat(df))
     return D3DERR_INVALIDCALL;
   if (dst->kind == Surface::Kind::BackBuffer || dst->kind == Surface::Kind::DepthStencil)
@@ -523,6 +523,60 @@ HLE("d3dx9_42.dll", D3DXLoadSurfaceFromMemory, 10) {
   if (src_rect_va) sr = *G<guest::RECT>(src_rect_va);
   const int sw = sr.right - sr.left, sh = sr.bottom - sr.top;
   if (sw <= 0 || sh <= 0 || sr.left < 0 || sr.top < 0) return D3DERR_INVALIDCALL;
+
+  if (gfx::IsCompressed(sf) || gfx::IsCompressed(df)) {
+    // No block recompression or resampling: same format, unscaled, 4-aligned.
+    if (sf != df || sw != w || sh != h || (w & 3) || (h & 3) || (sr.left & 3) ||
+        (sr.top & 3) || (dr.left & 3) || (dr.top & 3) ||
+        dst->kind == Surface::Kind::RenderTarget)
+      return D3DERR_INVALIDCALL;
+    const uint32_t block = gfx::RowPitch(sf, 4);  // bytes per 4x4 block
+    const uint32_t row = gfx::RowPitch(sf, uint32_t(w));
+    const uint32_t rows = gfx::RowCount(sf, uint32_t(h));
+    const uint32_t src_pitch = src_pitch_arg ? src_pitch_arg : gfx::RowPitch(sf, uint32_t(sw));
+    if (!EnsureReadable(c, src_mem,
+                        uint32_t(sr.top / 4 + rows - 1) * src_pitch +
+                            uint32_t(sr.left / 4) * block + row))
+      return D3DERR_INVALIDCALL;
+    const uint8_t* srcp =
+        GPtr(src_mem + uint32_t(sr.top / 4) * src_pitch + uint32_t(sr.left / 4) * block);
+    Texture::Level* level = nullptr;
+    uint8_t* out = nullptr;
+    uint32_t out_pitch = 0;
+    if (dst->kind == Surface::Kind::TextureLevel && dst->texture) {
+      level = &dst->texture->At(uint32_t(dst->face), uint32_t(dst->level));
+      if (!level->mem) level->mem = HeapAllocProcess(level->size, true);
+      if (!level->mem) return E_OUTOFMEMORY;
+      out = GPtr(level->mem + uint32_t(dr.top / 4) * level->pitch +
+                 uint32_t(dr.left / 4) * block);
+      out_pitch = level->pitch;
+    } else if (dst->kind == Surface::Kind::Offscreen) {
+      if (!dst->mem)
+        dst->mem = HeapAllocProcess(dst->pitch * gfx::RowCount(df, dst->desc.Height), true);
+      if (!dst->mem) return E_OUTOFMEMORY;
+      out = GPtr(dst->mem + uint32_t(dr.top / 4) * dst->pitch +
+                 uint32_t(dr.left / 4) * block);
+      out_pitch = dst->pitch;
+    } else {
+      return D3DERR_INVALIDCALL;
+    }
+    for (uint32_t y = 0; y < rows; y++)
+      std::memcpy(out + size_t(y) * out_pitch, srcp + size_t(y) * src_pitch, row);
+    if (level && dst->texture->tex) {
+      Device* d = DeviceOf(dst->device);
+      if (d) {
+        const gfx::Rect r{dr.left, dr.top, dr.right, dr.bottom};
+        if (dst->texture->cube)
+          d->gfx->UpdateCubeTexture(dst->texture->tex, dst->face, dst->level, r, out,
+                                    out_pitch);
+        else
+          d->gfx->UpdateTexture(dst->texture->tex, dst->level, r, out, out_pitch);
+      }
+    }
+    RECOMP_TRACE("  LoadSurfaceFromMemory compressed %dx%d fmt %X -> %dx%d (%d,%d)\n",
+                 sw, sh, src_format, w, h, dr.left, dr.top);
+    return D3D_OK;
+  }
 
   const uint32_t sbpp = gfx::BitsPerPixel(sf) / 8, dbpp = gfx::BitsPerPixel(df) / 8;
   const uint32_t src_pitch = src_pitch_arg ? src_pitch_arg : gfx::RowPitch(sf, uint32_t(sw));

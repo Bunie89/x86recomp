@@ -48,6 +48,9 @@ enum : uint32_t {
   // Vendor depth formats: INTZ is a D24S8 depth-stencil texture shaders can
   // sample (supported); RAWZ, DF24 and DF16 are not.
   D3DFMT_INTZ = 0x5A544E49,
+  // A render target that stores no colour: only the depth/stencil attachment
+  // matters. Used for depth-only and prepass rendering.
+  D3DFMT_NULL = 0x4C4C554E,
 };
 // D3DRESOURCETYPE
 enum : uint32_t {
@@ -193,6 +196,8 @@ struct Shader final : com::Tagged<com::TagOf("d3d9.Shader")> {
 struct Query final : com::Tagged<com::TagOf("d3d9.Query")> {
   uint32_t device = 0;
   uint32_t type = 0;
+  bool active = false;  // OCCLUSION: Issue(D3DISSUE_BEGIN) without END yet
+  bool issued = false;  // Issue(D3DISSUE_END) seen; GetData then has a result
 };
 
 // The implicit swap chain (GetSwapChain(0)): methods act on its device.

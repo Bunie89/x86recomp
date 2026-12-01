@@ -847,6 +847,8 @@ void UpdateFullscreenAll() {
 
 }  // namespace
 
+void SetMainThread() { g_main_thread_id = std::this_thread::get_id(); }
+
 bool OnMainThread() { return std::this_thread::get_id() == g_main_thread_id; }
 
 void EnsureSdlVideo() {

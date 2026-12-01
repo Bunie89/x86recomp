@@ -15,7 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -593,6 +596,130 @@ const std::vector<gfx::VertexInput>& InputsFor(Device& d,
   return l->inputs;
 }
 
+// Dev aid: <ID>_DRAW_STATE=dir logs one line per shader draw to
+// dir/draws.tsv: the presenting frame, entry point, the vertex/pixel
+// shaders' token hashes (FNV-1a, the <ID>_SHADER_DUMP file names),
+// primitive type and count, and which texture slots are bound.
+// <ID>_DRAW_STATE_PS is a comma-separated list of pixel-shader hashes;
+// draws with a listed shader additionally append the float/int/bool
+// constants the shaders read and the bound textures (slot, D3D and gfx
+// formats, size, levels) to dir/ps-<hash>.log. Game-agnostic: shaders are
+// named by bytecode hash, never by game content. Unbuffered, so a killed
+// run keeps what it wrote.
+uint64_t DrawShaderHash(const Shader& s) {
+  uint64_t h = 1469598103934665603ull;
+  for (uint32_t t : s.tokens)
+    for (int i = 0; i < 4; i++) h = (h ^ ((t >> (8 * i)) & 0xFF)) * 1099511628211ull;
+  return h;
+}
+
+struct DrawTrace {
+  FILE* draws = nullptr;
+  std::map<uint64_t, FILE*> ps;
+  std::map<const Shader*, std::pair<size_t, uint64_t>> hash;
+};
+
+DrawTrace& DrawTracer() {
+  static DrawTrace t;
+  static bool init = false;
+  if (!init) {
+    init = true;
+    const char* dir = Env("DRAW_STATE");
+    if (!dir || !*dir) return t;
+    char path[512];
+    std::snprintf(path, sizeof path, "%s/draws.tsv", dir);
+    t.draws = std::fopen(path, "w");
+    if (!t.draws) return t;
+    setvbuf(t.draws, nullptr, _IONBF, 0);
+    std::fprintf(t.draws, "frame\twhat\tvsfnv\tpsfnv\tprim\tprimitives\ttexmask\n");
+    if (const char* list = Env("DRAW_STATE_PS"); list && *list) {
+      std::string rest = list;
+      while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string item = rest.substr(0, comma);
+        rest = comma == std::string::npos ? std::string() : rest.substr(comma + 1);
+        if (item.empty()) continue;
+        const uint64_t h = std::strtoull(item.c_str(), nullptr, 16);
+        std::snprintf(path, sizeof path, "%s/ps-%016llx.log", dir, (unsigned long long)h);
+        if (FILE* f = std::fopen(path, "w")) {
+          setvbuf(f, nullptr, _IONBF, 0);
+          t.ps[h] = f;
+        }
+      }
+    }
+  }
+  return t;
+}
+
+void TraceDraw(Device& d, const gfx::ShaderDraw& sd, const char* what, const Shader* vs,
+               const Shader* ps) {
+  DrawTrace& t = DrawTracer();
+  if (!t.draws || (!vs && !ps)) return;
+  auto hash_of = [&](const Shader* s) {
+    if (!s) return uint64_t(0);
+    auto [it, fresh] = t.hash.try_emplace(s, std::make_pair(s->tokens.size(), 0));
+    if (fresh || it->second.first != s->tokens.size()) {
+      it->second.first = s->tokens.size();
+      it->second.second = DrawShaderHash(*s);
+    }
+    return it->second.second;
+  };
+  const uint64_t vh = hash_of(vs), ph = hash_of(ps);
+  uint32_t mask = 0;
+  for (int i = 0; i < 20; i++)
+    if (d.textures[i].obj) mask |= 1u << i;
+  std::fprintf(t.draws, "%llu\t%s\t%016llx\t%016llx\t%u\t%u\t%05x\n",
+               (unsigned long long)d.gfx->FrameSerial(), what, (unsigned long long)vh,
+               (unsigned long long)ph, sd.prim, sd.primitives, mask);
+  if (ph == 0) return;
+  auto it = t.ps.find(ph);
+  if (it == t.ps.end()) return;
+  FILE* f = it->second;
+  std::fprintf(f, "frame %llu %s prim %u x %u vsfnv %016llx psfnv %016llx\n",
+               (unsigned long long)d.gfx->FrameSerial(), what, sd.prim, sd.primitives,
+               (unsigned long long)vh, (unsigned long long)ph);
+  const Shader* stages[2] = {vs, ps};
+  for (int stage = 0; stage < 2; stage++) {
+    const Shader* s = stages[stage];
+    if (!s || !s->program) continue;
+    const float (*c)[4] = stage ? d.ps_f : d.vs_f;
+    const int n = stage ? 224 : 256;
+    std::fprintf(f, "  %s floats:", stage ? "ps" : "vs");
+    for (int r = 0; r < n; r++)
+      if (s->program->float_reads[r])
+        std::fprintf(f, " c%d=(%.6g,%.6g,%.6g,%.6g)", r, c[r][0], c[r][1], c[r][2], c[r][3]);
+    std::fprintf(f, "\n");
+  }
+  std::fprintf(f, "  ps int:");
+  for (int r = 0; r < 16; r++)
+    std::fprintf(f, " i%d=(%d,%d,%d,%d)", r, d.ps_i[r][0], d.ps_i[r][1], d.ps_i[r][2], d.ps_i[r][3]);
+  std::fprintf(f, "\n  ps bool:");
+  for (int r = 0; r < 16; r++) std::fprintf(f, " b%d=%d", r, d.ps_b[r] != 0);
+  std::fprintf(f, "\n");
+  static const bool peek = [] {
+    const char* e = Env("TEX_PEEK");
+    return e && *e && *e != '0';
+  }();
+  for (int i = 0; i < 20; i++) {
+    const Texture* tex = d.textures[i].obj;
+    if (!tex) continue;
+    std::fprintf(f, "  s%d: %ux%u d3dfmt %u gfxfmt %d levels %u%s", i, tex->width, tex->height,
+                 tex->format, (int)tex->fmt, tex->levels, i >= 16 ? " (vs)" : "");
+    if (peek && tex->levels && !tex->cube) {
+      const Texture::Level& l0 = tex->lv[0];
+      if (l0.mem && l0.size) {
+        const uint8_t* p = GPtr(l0.mem);
+        uint64_t nz = 0;
+        for (uint32_t k = 0; k < l0.size; k++) nz += p[k] != 0;
+        std::fprintf(f, " nz %llu/%u", (unsigned long long)nz, l0.size);
+      } else {
+        std::fprintf(f, " nz n/a");
+      }
+    }
+    std::fprintf(f, "\n");
+  }
+}
+
 // Completes `sd` (primitive, counts, and any streams already given) from
 // the device's bindings and draws it (timed for <ID>_PERF).
 void Draw(Device& d, gfx::ShaderDraw& sd, const char* what) {
@@ -617,6 +744,7 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
     DrawFixed(d, sd, what);
     return;
   }
+  TraceDraw(d, sd, what, vs, ps);
   // The fixed-function pixel stage after a vertex shader: a pixel shader in
   // its place.
   const Device::FfVertexShader* ffp = nullptr;

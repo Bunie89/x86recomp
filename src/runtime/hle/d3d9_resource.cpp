@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -173,6 +174,7 @@ constexpr GUID kIID_IDirect3DIndexBuffer9 = {0x7C9DD65E, 0xD3F7, 0x4529, {0xAC, 
 // D3DQUERYTYPE
 constexpr uint32_t D3DQUERYTYPE_EVENT = 8;
 constexpr uint32_t D3DISSUE_END = 0x1;
+constexpr uint32_t D3DISSUE_BEGIN = 0x2;
 
 uint32_t SurfaceVtable() {
   return com::Vtable(
@@ -355,10 +357,55 @@ uint32_t LockLevel(Texture& t, uint32_t face, uint32_t level, uint32_t out, uint
   return D3D_OK;
 }
 
+// Dev aid: <ID>_TEX_AUDIT=WxH (or *) reports the bytes a game supplies for a
+// texture level, at Fill or Unlock time: rectangle, pitch, total bytes, how
+// many are nonzero, and an FNV-1a hash. Game-agnostic: it names no asset.
+void AuditTextureBytes(const Texture& t, uint32_t level, int32_t left, int32_t top,
+                       int32_t right, int32_t bottom, const uint8_t* data,
+                       uint32_t pitch, const char* what) {
+  static const char* want = Env("TEX_AUDIT");
+  if (!want || !*want) return;
+  char dims[32];
+  std::snprintf(dims, sizeof dims, "%ux%u", t.width, t.height);
+  if (std::strcmp(want, "*") != 0 && std::strcmp(want, dims) != 0) return;
+  const uint32_t w = uint32_t(right - left), h = uint32_t(bottom - top);
+  const uint32_t row = gfx::RowPitch(t.fmt, w), rows = gfx::RowCount(t.fmt, h);
+  uint64_t nonzero = 0, hash = 1469598103934665603ull;
+  for (uint32_t y = 0; y < rows; y++) {
+    const uint8_t* p = data + size_t(y) * pitch;
+    for (uint32_t x = 0; x < row; x++) {
+      nonzero += p[x] != 0;
+      hash = (hash ^ p[x]) * 1099511628211ull;
+    }
+  }
+  const uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count());
+  std::fprintf(stderr,
+               "d3d9: texaudit t=%llu %s %ux%u fmt %X lvl %u rect %d,%d-%d,%d pitch %u "
+               "bytes %llu nonzero %llu fnv %016llx\n",
+               (unsigned long long)ms, what, t.width, t.height, t.format, level, left,
+               top, right, bottom, pitch, (unsigned long long)(uint64_t(rows) * row),
+               (unsigned long long)nonzero, (unsigned long long)hash);
+}
+
 uint32_t UnlockLevel(Texture& t, uint32_t face, uint32_t level) {
   if (level >= t.levels || face >= t.Faces() || !t.At(face, level).locked)
     return D3DERR_INVALIDCALL;
   Texture::Level& l = t.At(face, level);
+  if (!l.lock_readonly && l.locked_rect.right > l.locked_rect.left &&
+      l.locked_rect.bottom > l.locked_rect.top) {
+    // The guest wrote through the pointer LockLevel returned, so the data
+    // starts at the rectangle's offset into the level.
+    const gfx::Rect& r = l.locked_rect;
+    uint32_t off;
+    if (gfx::IsCompressed(t.fmt))
+      off = uint32_t(r.top / 4) * l.pitch + uint32_t(r.left / 4) * gfx::RowPitch(t.fmt, 4);
+    else
+      off = uint32_t(r.top) * l.pitch + uint32_t(r.left) * gfx::BitsPerPixel(t.fmt) / 8;
+    AuditTextureBytes(t, level, r.left, r.top, r.right, r.bottom,
+                      GPtr(l.mem + off), l.pitch, "unlock");
+  }
   l.locked = false;
   if (t.tex && !l.lock_readonly) UploadLevel(t, face, level, l.locked_rect);
   return D3D_OK;
@@ -501,11 +548,20 @@ uint32_t NewTexture(Device& d, uint32_t device, bool cube, uint32_t w, uint32_t 
                     uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool,
                     uint32_t* out) {
   *out = 0;
-  gfx::Format f = FormatFromD3D(fmt);
+  // D3DFMT_NULL is a render-target texture with no colour storage; the
+  // backend still needs an attachment so the depth-only pass keeps its
+  // render area. It is never sampled.
+  const bool null_color = fmt == D3DFMT_NULL &&
+                          (usage & D3DUSAGE_RENDERTARGET) &&
+                          pool == D3DPOOL_DEFAULT && !cube;
+  gfx::Format f = fmt == D3DFMT_NULL ? FormatFromD3D(D3DFMT_A8R8G8B8)
+                                     : FormatFromD3D(fmt);
   const bool intz = fmt == D3DFMT_INTZ && (usage & D3DUSAGE_DEPTHSTENCIL) &&
                     pool == D3DPOOL_DEFAULT && !cube;
   if (intz) levels = 1;
-  if (!w || !h || f == gfx::Format::Unknown || (IsDepthFormat(f) && !intz) ||
+  if (!w || !h || f == gfx::Format::Unknown ||
+      (fmt == D3DFMT_NULL && !null_color) ||
+      (IsDepthFormat(f) && !intz) ||
       ((usage & D3DUSAGE_RENDERTARGET) && (pool != D3DPOOL_DEFAULT || cube))) {
     WarnF("d3d9: Create%sTexture %ux%u fmt %X usage %X pool %u: not supported\n",
           cube ? "Cube" : "", w, h, fmt, usage, pool);
@@ -552,6 +608,7 @@ uint32_t NewTexture(Device& d, uint32_t device, bool cube, uint32_t w, uint32_t 
 bool FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
                uint32_t pitch) {
   Texture::Level& l = t.At(face, level);
+  AuditTextureBytes(t, level, 0, 0, int32_t(l.w), int32_t(l.h), src, pitch, "fill");
   if (!LevelMem(t, l) || !RenameLevelIfInUse(t, l)) return false;
   uint32_t row = gfx::RowPitch(t.fmt, l.w), rows = gfx::RowCount(t.fmt, l.h);
   for (uint32_t y = 0; y < rows; y++)
@@ -659,6 +716,9 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateSurface", D3DDev9_UpdateSurface, 
   const uint32_t block_bytes = gfx::RowPitch(fmt, block);
   const uint8_t* input = GPtr(memory + area.top / block * pitch +
                               area.left / block * block_bytes);
+  if (dst->texture)
+    AuditTextureBytes(*dst->texture, dst->level, 0, 0, width, height, input, pitch,
+                      "surface");
   if (!to) {
     if (dst->kind == Surface::Kind::RenderTarget) {
       if (!dst->tex) return D3DERR_INVALIDCALL;
@@ -701,7 +761,10 @@ uint32_t NewSurface(Device& d, uint32_t device, Surface::Kind kind, uint32_t w,
   s->kind = kind;
   s->device = device;
   s->desc = {fmt, D3DRTYPE_SURFACE, usage, pool, 0, 0, w, h};
-  gfx::Format f = FormatFromD3D(fmt);
+  // A NULL target stores no colour; give the backend a real attachment so the
+  // depth-only pass keeps its render area, and never read its contents.
+  gfx::Format f = fmt == D3DFMT_NULL ? FormatFromD3D(D3DFMT_A8R8G8B8)
+                                     : FormatFromD3D(fmt);
   switch (kind) {
     case Surface::Kind::DepthStencil:
       s->depth = d.gfx->CreateDepth(int(w), int(h), f);
@@ -991,10 +1054,13 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreatePixelShader", D3DDev9_CreatePixel
 }
 
 // (Type, ppQuery): null ppQuery only asks whether the type is supported.
-// Only EVENT so far: it is signalled at once (draws are not tracked).
+// EVENT is signalled at once; OCCLUSION reports every pixel visible, the
+// conservative result that never culls an object (draws are not tracked).
+constexpr uint32_t D3DQUERYTYPE_OCCLUSION = 9;
+
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateQuery", D3DDev9_CreateQuery, 3) {
   uint32_t type = Arg(c, 1), out = Arg(c, 2);
-  if (type != D3DQUERYTYPE_EVENT) {
+  if (type != D3DQUERYTYPE_EVENT && type != D3DQUERYTYPE_OCCLUSION) {
     RECOMP_TRACE("  CreateQuery type %u: not available\n", type);
     if (out) Wr32(out, 0);
     return D3DERR_NOTAVAILABLE;
@@ -1578,14 +1644,38 @@ HLE_NAMED("d3d9.dll", "IDirect3DQuery9::GetType", D3DQuery9_GetType, 1) {
   return Obj<Query>(c, "IDirect3DQuery9")->type;
 }
 HLE_NAMED("d3d9.dll", "IDirect3DQuery9::GetDataSize", D3DQuery9_GetDataSize, 1) {
-  return sizeof(BOOL);  // EVENT
+  return sizeof(BOOL);  // EVENT and OCCLUSION are both one DWORD
 }
 HLE_NAMED("d3d9.dll", "IDirect3DQuery9::Issue", D3DQuery9_Issue, 2) {
-  return Arg(c, 1) == D3DISSUE_END ? D3D_OK : D3DERR_INVALIDCALL;
+  Query* q = Obj<Query>(c, "IDirect3DQuery9");
+  const uint32_t flags = Arg(c, 1);
+  if (flags == D3DISSUE_BEGIN) {
+    // Occlusion queries bracket a range of draws; an event query has no begin.
+    if (q->type != D3DQUERYTYPE_OCCLUSION) return D3DERR_INVALIDCALL;
+    q->active = true;
+    q->issued = false;
+    return D3D_OK;
+  }
+  if (flags == D3DISSUE_END) {
+    q->active = false;
+    q->issued = true;
+    return D3D_OK;
+  }
+  return D3DERR_INVALIDCALL;
 }
-// (pData, dwSize, dwGetDataFlags): an EVENT is always signalled.
+// (pData, dwSize, dwGetDataFlags): an EVENT is already signalled, and an
+// OCCLUSION result is every pixel of the viewport, so nothing is culled.
 HLE_NAMED("d3d9.dll", "IDirect3DQuery9::GetData", D3DQuery9_GetData, 4) {
-  if (Arg(c, 1) && Arg(c, 2) >= sizeof(BOOL)) Wr32(Arg(c, 1), 1);
+  Query* q = Obj<Query>(c, "IDirect3DQuery9");
+  if (q->active) return D3DERR_NOTAVAILABLE;
+  if (!Arg(c, 1) || Arg(c, 2) < sizeof(BOOL) || !q->issued) return D3DERR_INVALIDCALL;
+  uint32_t pixels = 1;
+  if (q->type == D3DQUERYTYPE_OCCLUSION) {
+    Device* d = DeviceOf(q->device);
+    const uint64_t area = d ? uint64_t(d->viewport.Width) * d->viewport.Height : 0;
+    pixels = area ? uint32_t(std::min<uint64_t>(area, 0xFFFFFFFFu)) : 0xFFFFFFFFu;
+  }
+  Wr32(Arg(c, 1), pixels);
   return D3D_OK;
 }
 

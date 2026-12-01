@@ -30,7 +30,10 @@ uint32_t DcForWindow(uint32_t hwnd);
 uint32_t WindowForDc(uint32_t hdc);
 
 // Whether the caller is the guest's main thread (the one SDL's video and
-// events belong to).
+// events belong to). Set when that thread actually starts, rather than at
+// static init: a process launched by an injector can initialise this module
+// on a different host thread than the one that runs the guest entry point.
+void SetMainThread();
 bool OnMainThread();
 
 // Ensures SDL video is initialised (main thread only).

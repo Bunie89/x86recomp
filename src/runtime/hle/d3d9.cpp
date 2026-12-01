@@ -81,8 +81,8 @@ bool IsBackBufferFormat(uint32_t f) {
 }
 
 bool IsRenderTargetFormat(uint32_t f) {
-  return IsBackBufferFormat(f) || f == D3DFMT_A16B16G16R16 ||
-         gfx::IsFloat(FormatFromD3D(f));
+  return f == D3DFMT_NULL || IsBackBufferFormat(f) || f == D3DFMT_L8 ||
+         f == D3DFMT_A16B16G16R16 || gfx::IsFloat(FormatFromD3D(f));
 }
 
 namespace {
@@ -548,8 +548,21 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceType", D3D9_CheckDeviceType, 6) {
 // (Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat)
 HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceFormat", D3D9_CheckDeviceFormat, 7) {
   uint32_t usage = Arg(c, 4), rtype = Arg(c, 5), fmt = Arg(c, 6);
+  if (fmt == D3DFMT_NULL) {
+    // A colour-less render target: only the depth/stencil attachment is used.
+    const bool ok = Arg(c, 1) == 0 && (usage & D3DUSAGE_RENDERTARGET) &&
+                    (rtype == D3DRTYPE_SURFACE || rtype == D3DRTYPE_TEXTURE) &&
+                    !(usage & D3DUSAGE_DEPTHSTENCIL);
+    RECOMP_TRACE("  CheckDeviceFormat(usage %X, rtype %u, fmt NULL) -> %s\n", usage,
+                 rtype, ok ? "ok" : "not available");
+    return ok ? D3D_OK : D3DERR_NOTAVAILABLE;
+  }
   gfx::Format f = FormatFromD3D(fmt);
   bool ok = Arg(c, 1) == 0 && f != gfx::Format::Unknown && f != gfx::Format::P8;
+  // D32 depth surfaces are not a format the host implementation exposes (as
+  // DXVK and current drivers: D24S8 is the supported 32-bit depth). Saying
+  // yes would let a title pick a depth buffer the backend cannot create.
+  if (ok && fmt == D3DFMT_D32 && rtype == D3DRTYPE_SURFACE) ok = false;
   if (ok && IsDepthFormat(f))
     ok = (usage & D3DUSAGE_DEPTHSTENCIL) &&
          (rtype == D3DRTYPE_SURFACE || (rtype == D3DRTYPE_TEXTURE && fmt == D3DFMT_INTZ));
@@ -559,10 +572,9 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceFormat", D3D9_CheckDeviceFormat, 7
   if (ok && (usage & (D3DUSAGE_QUERY_SRGBREAD | D3DUSAGE_QUERY_SRGBWRITE)))
     ok = false;
   // Vertex shaders sample textures through the same translation as pixel
-  // shaders (GTA IV's vehicle deformation reads its damage from an
-  // A32B32G32R32F target this way and is off without it). Not the block
-  // compressed ones, as on D3D9 hardware.
-  if (ok && (usage & D3DUSAGE_QUERY_VERTEXTEXTURE) && gfx::IsCompressed(f)) ok = false;
+  // shaders, including block-compressed formats: the host backend can do it
+  // even though D3D9-era hardware could not, and titles probe for it to pick
+  // a rendering tier.
   if (ok && rtype != D3DRTYPE_SURFACE && rtype != D3DRTYPE_TEXTURE &&
       rtype != D3DRTYPE_CUBETEXTURE)
     ok = false;
@@ -585,7 +597,9 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceMultiSampleType", D3D9_CheckDevice
 
 // (Adapter, DeviceType, AdapterFormat, RenderTargetFormat, DepthStencilFormat)
 HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDepthStencilMatch", D3D9_CheckDepthStencilMatch, 6) {
-  return IsDepthFormat(FormatFromD3D(Arg(c, 5))) && IsRenderTargetFormat(Arg(c, 4))
+  const uint32_t depth = Arg(c, 5);
+  return depth != D3DFMT_D32 && IsDepthFormat(FormatFromD3D(depth)) &&
+                 IsRenderTargetFormat(Arg(c, 4))
              ? D3D_OK
              : D3DERR_NOTAVAILABLE;
 }

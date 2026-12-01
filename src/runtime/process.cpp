@@ -18,6 +18,7 @@
 #include "runtime/hle/com.h"
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
+#include "runtime/hle/user32_window.h"
 #include "runtime/hle/win32.h"
 #include "runtime/lifted.h"
 #include "runtime/log.h"
@@ -360,6 +361,7 @@ void GuestMainTrampoline() {
 }  // namespace
 
 static uint32_t RunOnMainThread(Thread* t, gaddr entry) {
+  SetMainThread();
   g_main_thread = t;
   g_main_entry = entry;
   platform::RunOnStack(kHostStack, GuestMainTrampoline);
