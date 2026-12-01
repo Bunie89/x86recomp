@@ -617,6 +617,49 @@ bool FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
   return true;
 }
 
+// Common destination path for D3DX surface uploads. The caller supplies
+// tightly packed, independently owned source rows in the destination format.
+uint32_t WriteSurfacePixels(Surface& dst, const gfx::Rect& r, const uint8_t* src,
+                            uint32_t pitch) {
+  const gfx::Format fmt = FormatFromD3D(dst.desc.Format);
+  if (fmt == gfx::Format::Unknown || IsDepthFormat(fmt) ||
+      !LockRectValid(r, dst.desc.Width, dst.desc.Height, fmt)) return D3DERR_INVALIDCALL;
+  const uint32_t row = gfx::RowPitch(fmt, r.right - r.left);
+  const uint32_t rows = gfx::RowCount(fmt, r.bottom - r.top);
+  const uint32_t block = gfx::IsCompressed(fmt) ? 4 : 1;
+  const uint32_t unit = gfx::RowPitch(fmt, block);
+  if (!src || pitch < row) return D3DERR_INVALIDCALL;
+  if (dst.kind == Surface::Kind::TextureLevel && dst.texture) {
+    Texture& t = *dst.texture;
+    auto& l = t.At(dst.face, dst.level);
+    if (l.locked) return D3DERR_INVALIDCALL;
+    if (!l.mem && t.tex && (t.usage & D3DUSAGE_RENDERTARGET)) {
+      auto* g = DeviceOf(t.device)->gfx.get();
+      if (t.cube) g->UpdateCubeTexture(t.tex, dst.face, dst.level, r, src, pitch);
+      else g->UpdateTexture(t.tex, dst.level, r, src, pitch);
+      return D3D_OK;
+    }
+    if (!LevelMem(t, l) || !RenameLevelIfInUse(t, l)) return E_OUTOFMEMORY;
+    uint8_t* out = GPtr(l.mem + uint32_t(r.top) / block * l.pitch +
+                        uint32_t(r.left) / block * unit);
+    for (uint32_t y = 0; y < rows; ++y)
+      std::memcpy(out + size_t(y) * l.pitch, src + size_t(y) * pitch, row);
+    if (t.tex) UploadLevel(t, dst.face, dst.level, r);
+  } else if (dst.kind == Surface::Kind::Offscreen) {
+    if (dst.locked) return D3DERR_INVALIDCALL;
+    if (!dst.mem) return E_OUTOFMEMORY;
+    uint8_t* out = GPtr(dst.mem + uint32_t(r.top) / block * dst.pitch +
+                        uint32_t(r.left) / block * unit);
+    for (uint32_t y = 0; y < rows; ++y)
+      std::memcpy(out + size_t(y) * dst.pitch, src + size_t(y) * pitch, row);
+  } else if (dst.kind == Surface::Kind::RenderTarget && dst.tex && !gfx::IsCompressed(fmt)) {
+    DeviceOf(dst.device)->gfx->UpdateTexture(dst.tex, 0, r, src, pitch);
+  } else {
+    return D3DERR_INVALIDCALL;
+  }
+  return D3D_OK;
+}
+
 // UpdateTexture: matching SYSTEMMEM levels to DEFAULT levels. Dirty
 // rectangles are not tracked yet; upload complete initialized levels.
 // Keep existing destination shadows coherent and allocate shadows for

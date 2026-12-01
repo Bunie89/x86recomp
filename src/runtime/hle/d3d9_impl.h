@@ -430,6 +430,11 @@ std::vector<uint32_t> TranslatedFunction(const hlsl::Program& p);
 // The Program in such a function; null for any other function.
 std::shared_ptr<const hlsl::Program> ReadTranslated(const std::vector<uint32_t>& tokens);
 
+// Copies independently owned source rows into a surface with normal
+// allocation, lock exclusion and GPU lifetime accounting.
+uint32_t WriteSurfacePixels(Surface& dst, const gfx::Rect& r, const uint8_t* src,
+                            uint32_t pitch);
+
 // Replaces a whole level's pixels (rows of `pitch` bytes, in the
 // texture's format) and uploads them: D3DX loaders.
 bool FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
