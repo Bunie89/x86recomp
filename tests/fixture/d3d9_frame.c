@@ -137,6 +137,38 @@ static void TestUpdateTexture(IDirect3DDevice9* device) {
   src->lpVtbl->Release(src);
 }
 
+// Query contract tests: do not assert a fabricated sample count is a
+// hardware result. An ended query must not change when the viewport changes.
+static void TestQueries(IDirect3DDevice9* device) {
+  IDirect3DQuery9 *event = 0, *occ = 0;
+  DWORD result = 0, before = 0;
+  D3DVIEWPORT9 original, changed;
+  if (FAILED(device->lpVtbl->CreateQuery(device, D3DQUERYTYPE_EVENT, &event)) ||
+      FAILED(event->lpVtbl->Issue(event, D3DISSUE_END)) ||
+      event->lpVtbl->GetData(event, 0, 0, D3DGETDATA_FLUSH) != D3D_OK ||
+      event->lpVtbl->GetData(event, &result, sizeof(result), 0) != D3D_OK ||
+      result != TRUE) ExitProcess(42);
+  if (event->lpVtbl->GetData(event, &result, 1, 0) != D3DERR_INVALIDCALL ||
+      event->lpVtbl->GetData(event, 0, sizeof(result), 0) != D3DERR_INVALIDCALL ||
+      event->lpVtbl->Issue(event, D3DISSUE_BEGIN) != D3DERR_INVALIDCALL) ExitProcess(43);
+  if (FAILED(device->lpVtbl->CreateQuery(device, D3DQUERYTYPE_OCCLUSION, &occ)) ||
+      FAILED(occ->lpVtbl->Issue(occ, D3DISSUE_BEGIN)) ||
+      !FAILED(occ->lpVtbl->GetData(occ, 0, 0, 0)) ||
+      FAILED(occ->lpVtbl->Issue(occ, D3DISSUE_END)) ||
+      occ->lpVtbl->GetData(occ, &before, sizeof(before), D3DGETDATA_FLUSH) != D3D_OK)
+    ExitProcess(44);
+  if (FAILED(device->lpVtbl->GetViewport(device, &original))) ExitProcess(45);
+  changed = original;
+  changed.Width = original.Width > 1 ? original.Width / 2 : 1;
+  if (FAILED(device->lpVtbl->SetViewport(device, &changed)) ||
+      occ->lpVtbl->GetData(occ, 0, 0, 0) != D3D_OK ||
+      occ->lpVtbl->GetData(occ, &result, sizeof(result), 0) != D3D_OK ||
+      result != before ||
+      FAILED(device->lpVtbl->SetViewport(device, &original))) ExitProcess(45);
+  event->lpVtbl->Release(event);
+  occ->lpVtbl->Release(occ);
+}
+
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
                                 0, 0, 0, 0);
@@ -164,6 +196,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
   TestReadback(device);
   TestUpdateTexture(device);
+  TestQueries(device);
 
   // The vertex shader reads clip-space POSITION from stream 0, passes it
   // through and takes its colour from c0; the pixel shader scales it by

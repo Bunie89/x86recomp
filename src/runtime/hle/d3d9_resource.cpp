@@ -1696,29 +1696,29 @@ HLE_NAMED("d3d9.dll", "IDirect3DQuery9::Issue", D3DQuery9_Issue, 2) {
     // Occlusion queries bracket a range of draws; an event query has no begin.
     if (q->type != D3DQUERYTYPE_OCCLUSION) return D3DERR_INVALIDCALL;
     q->active = true;
-    q->issued = false;
     return D3D_OK;
   }
   if (flags == D3DISSUE_END) {
     q->active = false;
-    q->issued = true;
+    q->result = 1;
+    if (q->type == D3DQUERYTYPE_OCCLUSION) {
+      const Device* d = DeviceOf(q->device);
+      const uint64_t area = uint64_t(d->viewport.Width) * d->viewport.Height;
+      q->result = uint32_t(std::min<uint64_t>(area ? area : 1, UINT32_MAX));
+    }
     return D3D_OK;
   }
   return D3DERR_INVALIDCALL;
 }
-// (pData, dwSize, dwGetDataFlags): an EVENT is already signalled, and an
-// OCCLUSION result is every pixel of the viewport, so nothing is culled.
+// Compatibility fallback: results are immediately available, not actual GPU
+// completion or sample counts. Zero-size calls poll without writing memory.
+// Newly created queries are idle/signaled; choose deterministic initial data.
 HLE_NAMED("d3d9.dll", "IDirect3DQuery9::GetData", D3DQuery9_GetData, 4) {
   Query* q = Obj<Query>(c, "IDirect3DQuery9");
-  if (q->active) return D3DERR_NOTAVAILABLE;
-  if (!Arg(c, 1) || Arg(c, 2) < sizeof(BOOL) || !q->issued) return D3DERR_INVALIDCALL;
-  uint32_t pixels = 1;
-  if (q->type == D3DQUERYTYPE_OCCLUSION) {
-    Device* d = DeviceOf(q->device);
-    const uint64_t area = d ? uint64_t(d->viewport.Width) * d->viewport.Height : 0;
-    pixels = area ? uint32_t(std::min<uint64_t>(area, 0xFFFFFFFFu)) : 0xFFFFFFFFu;
-  }
-  Wr32(Arg(c, 1), pixels);
+  const uint32_t data = Arg(c, 1), size = Arg(c, 2), flags = Arg(c, 3);
+  if (q->active || (flags & ~1u) || (size && (!data || size < sizeof(DWORD))))
+    return D3DERR_INVALIDCALL;
+  if (size) Wr32(data, q->result);
   return D3D_OK;
 }
 

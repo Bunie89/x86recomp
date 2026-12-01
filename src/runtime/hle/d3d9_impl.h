@@ -197,7 +197,7 @@ struct Query final : com::Tagged<com::TagOf("d3d9.Query")> {
   uint32_t device = 0;
   uint32_t type = 0;
   bool active = false;  // OCCLUSION: Issue(D3DISSUE_BEGIN) without END yet
-  bool issued = false;  // Issue(D3DISSUE_END) seen; GetData then has a result
+  uint32_t result = 0;  // stable until another Issue(END); conservative fallback
 };
 
 // The implicit swap chain (GetSwapChain(0)): methods act on its device.
