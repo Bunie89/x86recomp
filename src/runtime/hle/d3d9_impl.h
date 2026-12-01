@@ -186,6 +186,7 @@ struct Shader final : com::Tagged<com::TagOf("d3d9.Shader")> {
   uint32_t device = 0;
   bool pixel = false;
   std::vector<uint32_t> tokens;  // the function, END token included
+  uint64_t trace_hash = 0;  // computed once, after token fixups
   // A function D3DXCompileShader translated (TranslatedFunction), and
   // the gfx shader made from it.
   std::shared_ptr<const hlsl::Program> program;

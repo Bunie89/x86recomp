@@ -1016,6 +1016,12 @@ uint32_t CreateShader(Ctx& c, bool pixel) {
   s->pixel = pixel;
   s->tokens = ReadFunction(Arg(c, 1));
   if (const auto fix = recomp::Game().shader_tokens) fix(s->tokens);
+  // Preserve the existing shader dump hash convention (including its
+  // historical offset basis), so diagnostic filenames remain compatible.
+  s->trace_hash = 1469598103934665603ull;
+  for (uint32_t t : s->tokens)
+    for (int i = 0; i < 4; ++i)
+      s->trace_hash = (s->trace_hash ^ ((t >> (8 * i)) & 0xFF)) * 1099511628211ull;
   // A pixel shader that reads the traced shadow mask (the game's hook says
   // which), while shadows are traced.
   gfx::RayShadow shadow;
