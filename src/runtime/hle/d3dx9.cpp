@@ -574,6 +574,11 @@ HLE("d3dx9_42.dll", D3DXLoadSurfaceFromMemory, 10) {
                             temp.data(), uint32_t(row));
 }
 
+// The same API is exported by both supported D3DX9 versions.
+HLE_NAMED("d3dx9_35.dll", "D3DXLoadSurfaceFromMemory", D3DXLoadSurfaceFromMemory35, 10) {
+  return hle_D3DXLoadSurfaceFromMemory(c);
+}
+
 // D3DXFillTexture(Texture, pFunction, pUserData): evaluate a guest
 // LPD3DXFILL2D callback for every texel. The callback gets a D3DXVECTOR4
 // output, a D3DXVECTOR2 texcoord and a D3DXVECTOR2 texel size. Filling a

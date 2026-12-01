@@ -169,6 +169,64 @@ static void TestQueries(IDirect3DDevice9* device) {
   occ->lpVtbl->Release(occ);
 }
 
+// DXT1 copies are exact block copies, including 2x2 and 1x1 mips.
+// The two source blocks have deliberately different bit patterns.
+static void TestCompressedUpload(IDirect3DDevice9* device) {
+  static const BYTE blocks[16] = {0x00,0xf8,0xe0,0x07,0x11,0x22,0x33,0x44,
+                                  0x1f,0x00,0xff,0xff,0x55,0x66,0x77,0x88};
+  IDirect3DTexture9* texture = 0;
+  if (FAILED(device->lpVtbl->CreateTexture(device, 4, 4, 3, 0, D3DFMT_DXT1,
+             D3DPOOL_SYSTEMMEM, &texture, 0))) ExitProcess(46);
+  for (UINT level = 0; level < 3; ++level) {
+    IDirect3DSurface9* surface = 0;
+    D3DLOCKED_RECT lock;
+    LONG size = 4 >> level;
+    RECT source = {4, 0, 4 + size, size};
+    if (FAILED(texture->lpVtbl->GetSurfaceLevel(texture, level, &surface)) ||
+        FAILED(surface->lpVtbl->LockRect(surface, &lock, 0, 0))) ExitProcess(47);
+    if (D3DXLoadSurfaceFromMemory(surface, 0, 0, blocks, D3DFMT_DXT1, 16,
+                                 0, &source, D3DX_FILTER_NONE, 0) != D3DERR_INVALIDCALL ||
+        FAILED(surface->lpVtbl->UnlockRect(surface))) ExitProcess(48);
+    // Row pitch must cover the source origin as well as the copied block.
+    if (D3DXLoadSurfaceFromMemory(surface, 0, 0, blocks, D3DFMT_DXT1, 8,
+                                 0, &source, D3DX_FILTER_NONE, 0) != D3DERR_INVALIDCALL)
+      ExitProcess(49);
+    RECT huge = {4, 0x40000000L, 4 + size, 0x40000000L + size};
+    if (D3DXLoadSurfaceFromMemory(surface, 0, 0, blocks, D3DFMT_DXT1, 16,
+                                 0, &huge, D3DX_FILTER_NONE, 0) != D3DERR_INVALIDCALL)
+      ExitProcess(50);
+    if (FAILED(D3DXLoadSurfaceFromMemory(surface, 0, 0, blocks, D3DFMT_DXT1, 16,
+                                        0, &source, D3DX_FILTER_NONE, 0)) ||
+        FAILED(surface->lpVtbl->LockRect(surface, &lock, 0, D3DLOCK_READONLY)))
+      ExitProcess(51);
+    for (int i = 0; i < 8; ++i)
+      if (((const BYTE*)lock.pBits)[i] != blocks[i + 8]) ExitProcess(52);
+    surface->lpVtbl->UnlockRect(surface);
+    surface->lpVtbl->Release(surface);
+  }
+  texture->lpVtbl->Release(texture);
+}
+
+// NULL textures are not sampleable and must not alter guest color masks.
+static void TestNullTarget(IDirect3DDevice9* device) {
+  const D3DFORMAT nullfmt = (D3DFORMAT)MAKEFOURCC('N','U','L','L');
+  IDirect3DTexture9* texture = 0;
+  IDirect3DSurface9 *surface = 0, *back = 0;
+  DWORD mask = 0;
+  if (FAILED(device->lpVtbl->GetRenderTarget(device, 0, &back)) ||
+      FAILED(device->lpVtbl->CreateTexture(device, 64, 64, 1,
+          D3DUSAGE_RENDERTARGET, nullfmt, D3DPOOL_DEFAULT, &texture, 0)) ||
+      FAILED(texture->lpVtbl->GetSurfaceLevel(texture, 0, &surface))) ExitProcess(53);
+  if (device->lpVtbl->SetTexture(device, 0, (IDirect3DBaseTexture9*)texture) != D3DERR_INVALIDCALL ||
+      FAILED(device->lpVtbl->SetRenderTarget(device, 0, surface)) ||
+      FAILED(device->lpVtbl->GetRenderState(device, D3DRS_COLORWRITEENABLE, &mask)) ||
+      mask != 15 ||
+      FAILED(device->lpVtbl->SetRenderTarget(device, 0, back))) ExitProcess(54);
+  surface->lpVtbl->Release(surface);
+  texture->lpVtbl->Release(texture);
+  back->lpVtbl->Release(back);
+}
+
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
                                 0, 0, 0, 0);
@@ -197,6 +255,8 @@ void entry(void) {
   TestReadback(device);
   TestUpdateTexture(device);
   TestQueries(device);
+  TestCompressedUpload(device);
+  TestNullTarget(device);
 
   // The vertex shader reads clip-space POSITION from stream 0, passes it
   // through and takes its colour from c0; the pixel shader scales it by
