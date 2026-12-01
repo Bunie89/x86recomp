@@ -766,7 +766,10 @@ uint32_t FileRange(uint32_t handle, uint64_t first, uint64_t count,
   FileAccess f(handle);
   if (!f.file || !f.file->ranges) { SetLastError(kErrorInvalidHandle); return 0; }
   if (!(f.file->access & 0xC0000000u)) { SetLastError(kErrorAccessDenied); return 0; }
-  if (!count || count > UINT64_MAX - first) { SetLastError(kErrorInvalidParameter); return 0; }
+  // Windows accepts a zero-length lock and its matching zero-length
+  // unlock. Keep the same bookkeeping; a zero-length range never overlaps
+  // another (the conflict tests are strict), and normal I/O is unaffected.
+  if (count > UINT64_MAX - first) { SetLastError(kErrorInvalidParameter); return 0; }
   auto& v = f.file->ranges->ranges;
   const uint64_t end = first + count;
   if (unlock) {

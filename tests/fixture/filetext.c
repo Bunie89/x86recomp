@@ -116,7 +116,10 @@ __attribute__((always_inline)) static inline void check_locks(void) {
       !CloseHandle(a) || LockFile(b, 1, 0, 2, 0) || GetLastError() != 33)
     ExitThread(29);
   if (!CloseHandle(dup) || !LockFile(b, 1, 0, 2, 0) ||
-      !UnlockFile(b, 1, 0, 2, 0) || !CloseHandle(b)) ExitThread(30);
+      !UnlockFile(b, 1, 0, 2, 0) ||
+      // Windows accepts a zero-length lock and its exact unlock.
+      !LockFile(b, 64, 0, 0, 0) || !UnlockFile(b, 64, 0, 0, 0) ||
+      !CloseHandle(b)) ExitThread(30);
 }
 
 __declspec(noreturn) void entry(void) {

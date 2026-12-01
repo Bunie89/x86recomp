@@ -262,7 +262,7 @@ Native D3D9 reference forwarding and real-game pixel comparisons remain outstand
 
 ## Sixth pass: texture synchronization, file ranges, GPU regression coverage and CI
 
-Last locally verified checkpoint: `archive/windows-x64-resource-verified` at `165a78782e3fea4981a763c3dad8aad80b7fe3ba` (56/56 tests and first-level intro, as recorded in the fifth pass). Subsequent source-level changes are **not yet locally verified**.
+Last locally verified checkpoint: `archive/windows-x64-resource-verified` at `165a78782e3fea4981a763c3dad8aad80b7fe3ba` (56/56 tests and first-level intro, as recorded in the fifth pass). The combined changes below were then locally verified at `3892f3c`: 56/56 tests, green hosted CI and a new real-game smoke run (see "Local verification result").
 
 - `3806f56`: UpdateTexture checks device/format/mip dimensions and locked resources before writing, matches source dimensions instead of just level count, keeps existing/dynamic destination shadows coherent, and refuses unsafe shared-memory renames. FillLevel returns failure and D3DX loader releases the failed texture. Whole initialized levels are still uploaded; exact dirty-region tracking and autogen semantics are not complete.
 - `7a61e56`, `b2932fd`: per-guest-path shared/exclusive range locks, exact unlock, read/write/ReadFileEx conflict enforcement, duplicate file-object lifetime and release outside the handle table mutex. Filetext fixture exit 21–30 tests these cases. This is guest-local synchronous bookkeeping: overlapping LockFileEx fails immediately even without FAIL_IMMEDIATELY; true async blocking/cancellation, sharing flags, cross-process and alias identity, mappings and non-HLE I/O are not modeled. Compare the duplicate and shared-lock semantics against native Win32 where practical.
@@ -277,6 +277,49 @@ Last locally verified checkpoint: `archive/windows-x64-resource-verified` at `16
 2. Check the new guest exit codes; if the GPU test fails, print actual/expected colors and capture the earliest incorrect operation. Validate mip copy/lock-shadow behavior against native D3D9; exercise standalone render-target UpdateSurface and the actual Vulkan texture readback. Validate both successful and failed range operations against Win32. Do not weaken expected results or remove tests merely to pass.
 3. Repeat GPU tests under Vulkan validation when available. Check the ring across wrap, growth, target switches, multiple textures and readback fences. Record whether native GPU tests actually executed. Run the game smoke test with enhancements off and compare captured frames and load timings against 165a787 and the original game. Do not modify original assets.
 4. Review GitHub Actions runs, fix package/toolchain or headless-specific issues without silently excluding CPU or shader tests, and upload/report logs. Commit changes and results to this branch.
+
+### Local verification result
+
+The branch was fast-forwarded to `3892f3c4f7e54c9adb256e83f77b34a57b40d746`
+with `archive/windows-x64-resource-verified` left at `165a787`.
+`build/win64` (RelWithDebInfo) rebuilt and the complete CTest suite passed
+**56/56** in 68.77 s. The GPU and D3D9 tests actually executed rather than
+being skipped: `gpu_frame` (10/10 Vulkan checks), `runtime_d3d9_frame_fixture`
+(exit codes 31-41, including mip matching, lock shadows, standalone partial
+copies and untouched pixels), `runtime_filetext_fixture`, `win32_text`,
+`lift_semantics`, `x87_fast`, `hlsl_bytecode`, `hlsl_capture_position` and
+the rest of the HLSL suite. A separate 10-run `gpu_frame` and 5-run D3D9
+fixture pass under `VK_LAYER_KHRONOS_validation` produced no validation
+diagnostics.
+
+GitHub Actions run
+[46539403759](https://github.com/JTM-rootstorm/x86recomp/actions/runs/46539403759)
+is green at `3892f3c`: 53/53 headless tests. The workflow deliberately
+omits `gpu_frame`, `runtime_d3d9_frame_fixture` and
+`runtime_wide_window_fixture`; those are covered by the local runs above.
+
+A zero-length byte-range lock differs from the previous implementation:
+native `LockFile`/`UnlockFile` with a count of 0 succeed without taking a
+range, and the guest state now matches that. `filetext.c` exercises the
+case, and `kernel32_file.cpp` tracks it without an exclusive owner. Native
+Win32 probes also confirmed exclusive and shared conflicts, exact unlock,
+owner-only unlock, duplicate-handle lifetime and the zero-length rule.
+Native D3D9 probes on the NVIDIA adapter confirmed valid mip-subchain
+`UpdateTexture` and partial `UpdateSurface` placement. Native accepts some
+mismatched or locked `UpdateTexture` calls with `D3D_OK` but leaves a
+render-target destination unchanged; the runtime keeps rejecting them
+because accepting a no-op would hide a real state error.
+
+The real-game smoke test (the separate game project, anti-aliasing,
+anisotropy, ray tracing and scaling off) reached the first-level intro
+movie. The earlier 12.3 s level-load hitch class remains; no fatal error,
+COM lifetime failure or asset modification occurred. Two game-side gaps
+remain visible and are not caused by this pass: audio is silent because
+the game project supplies a silent XAudio2 compatibility graph, and the
+interior room shell is black while characters and props render. The shell
+is not culled (a magenta override fills it), so it is being investigated
+as a shared D3D9/HLSL/Vulkan accuracy issue before any game-specific
+workaround is considered.
 
 ### Deliberately deferred
 
