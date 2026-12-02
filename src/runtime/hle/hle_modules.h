@@ -1,0 +1,336 @@
+#pragma once
+// Thread-safe state behind HLE import resolution: host companion loading,
+// handler/data definitions and declared export tables.
+//
+// This is header-only so tests exercise exactly the classes the runtime
+// uses. Nothing here touches guest memory; hle.cpp supplies the addresses
+// and the Windows loader call.
+//
+// Locking rules:
+//   - No registry lock is held across LoadLibraryW. A companion DLL's
+//     static initialisers call Registrar/DataExport/Exports, which take
+//     those locks; holding one while loading would deadlock under the
+//     Windows loader lock.
+//   - The companion entry lock is never held across the loader call for
+//     the same reason, and a call from the loading thread returns
+//     LoadResult::kInProgress instead of waiting (re-entrant DllMain).
+//   - Published definitions are immutable and are never erased, so a
+//     pointer returned by Find stays valid for the process lifetime.
+//   - Lock order is outer container -> per-entry (CompanionModules,
+//     DataExports). Registries are leaves.
+
+#include <condition_variable>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace recomp::hle::detail {
+
+using ExportKey = std::pair<std::string, std::string>;
+
+// The host module that provides a guest DLL's handlers, if any. Several
+// guest names may share one host module (d3d9 and d3dx9_35 are the same
+// implementation library). The argument is already normalised by
+// NormaliseDll; this table's keys are lower case.
+inline const char* CompanionHostFor(const std::string& dll) {
+  static const std::map<std::string, const char*> hosts = {
+      {"wmvcore.dll", "librecomp_wmvcore.dll"},
+      {"binkw32.dll", "librecomp_bink.dll"},
+      {"mss32.dll", "librecomp_mss32.dll"},
+      {"dsound.dll", "librecomp_dsound.dll"},
+      {"d3d9.dll", "librecomp_d3d9.dll"},
+      {"d3dx9_35.dll", "librecomp_d3d9.dll"},
+      {"d3dx9_42.dll", "librecomp_d3d9.dll"},
+      {"d3d8.dll", "librecomp_d3d8.dll"},
+      {"ddraw.dll", "librecomp_d3d7.dll"},
+      {"opengl32.dll", "librecomp_opengl.dll"},
+      {"xinput1_3.dll", "librecomp_xinput.dll"},
+      {"xinput1_4.dll", "librecomp_xinput.dll"},
+      {"xinput9_1_0.dll", "librecomp_xinput.dll"},
+      {"dinput8.dll", "librecomp_dinput8.dll"},
+      {"ucrtbase.dll", "librecomp_ucrt.dll"},
+      {"msvcp140.dll", "librecomp_ucrt.dll"},
+      {"vcruntime140.dll", "librecomp_ucrt.dll"},
+      {"dbghelp.dll", "librecomp_dbghelp.dll"},
+      {"xlive.dll", "librecomp_xlive.dll"},
+      {"sdl2.dll", "librecomp_sdl2.dll"},
+      {"galaxy64.dll", "librecomp_online.dll"},
+  };
+  auto it = hosts.find(dll);
+  return it == hosts.end() ? nullptr : it->second;
+}
+
+enum class LoadState {
+  kUnloaded,
+  kLoading,
+  kLoaded,
+  kFailed,
+};
+
+enum class LoadResult {
+  kLoaded,
+  kFailed,
+  kNoCompanion,
+  kInProgress,  // the calling thread is already loading this host module
+};
+
+struct LoadFailure {
+  unsigned long code = 0;
+  std::string detail;
+};
+
+// One load state per host module, shared by every guest DLL name that maps
+// to it. The loader is called exactly once on success or failure; callers
+// that arrive while it runs wait for registration to finish before they
+// search the handler registry.
+class CompanionModules {
+ public:
+  using Loader = std::function<bool(LoadFailure&)>;
+
+  LoadResult Load(const std::string& host, const Loader& loader,
+                  LoadFailure* failure = nullptr) {
+    Entry* entry = EntryFor(host);
+    std::unique_lock<std::mutex> lock(entry->mu);
+    for (;;) {
+      switch (entry->state) {
+        case LoadState::kLoaded:
+          return LoadResult::kLoaded;
+        case LoadState::kFailed:
+          if (failure) *failure = entry->failure;
+          return LoadResult::kFailed;
+        case LoadState::kUnloaded:
+          entry->state = LoadState::kLoading;
+          entry->owner = std::this_thread::get_id();
+          break;
+        case LoadState::kLoading:
+          // A DllMain/static initialiser that reaches another import from
+          // this same host must not wait for itself. Report progress; the
+          // caller can still find handlers registered before the import.
+          if (entry->owner == std::this_thread::get_id())
+            return LoadResult::kInProgress;
+          entry->waiters++;
+          entry->cv.wait(lock,
+                         [entry] { return entry->state != LoadState::kLoading; });
+          entry->waiters--;
+          continue;
+      }
+      break;
+    }
+    lock.unlock();
+
+    LoadFailure load_failure;
+    bool ok = false;
+    try {
+      ok = loader(load_failure);
+    } catch (const std::exception& e) {
+      load_failure.detail = std::string("loader threw: ") + e.what();
+    } catch (...) {
+      load_failure.detail = "loader threw an unknown exception";
+    }
+
+    lock.lock();
+    entry->state = ok ? LoadState::kLoaded : LoadState::kFailed;
+    entry->failure = load_failure;
+    entry->owner = std::thread::id{};
+    lock.unlock();
+    entry->cv.notify_all();
+    if (!ok && failure) *failure = load_failure;
+    return ok ? LoadResult::kLoaded : LoadResult::kFailed;
+  }
+
+  LoadState State(const std::string& host) const {
+    std::lock_guard<std::mutex> outer(mu_);
+    auto it = entries_.find(host);
+    if (it == entries_.end()) return LoadState::kUnloaded;
+    std::lock_guard<std::mutex> inner(it->second->mu);
+    return it->second->state;
+  }
+
+  // Number of callers waiting for this host's loader to finish. Used by
+  // the concurrency test to prove they really waited; also useful in a
+  // hang dump.
+  size_t Waiters(const std::string& host) const {
+    std::lock_guard<std::mutex> outer(mu_);
+    auto it = entries_.find(host);
+    if (it == entries_.end()) return 0;
+    std::lock_guard<std::mutex> inner(it->second->mu);
+    return it->second->waiters;
+  }
+
+ private:
+  struct Entry {
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    LoadState state = LoadState::kUnloaded;
+    std::thread::id owner;
+    size_t waiters = 0;
+    LoadFailure failure;
+  };
+
+  Entry* EntryFor(const std::string& host) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& entry = entries_[host];
+    if (!entry) entry = std::make_unique<Entry>();
+    return entry.get();
+  }
+
+  mutable std::mutex mu_;
+  std::map<std::string, std::unique_ptr<Entry>> entries_;
+};
+
+// A definition table whose entries are published once and never changed.
+// Find may return a pointer after releasing the lock: map nodes are
+// stable and no operation erases or assigns an existing value, so the
+// pointer and its contents remain valid for the process lifetime.
+template <typename T>
+class KeyedRegistry {
+ public:
+  // False if the key was already present; the first definition wins.
+  bool Insert(ExportKey key, T value) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    auto [it, inserted] = values_.try_emplace(std::move(key), std::move(value));
+    (void)it;
+    return inserted;
+  }
+
+  const T* Find(const ExportKey& key) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    auto it = values_.find(key);
+    return it == values_.end() ? nullptr : &it->second;
+  }
+
+  bool Contains(const ExportKey& key) const { return Find(key) != nullptr; }
+
+  size_t Size() const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return values_.size();
+  }
+
+ private:
+  mutable std::shared_mutex mu_;
+  std::map<ExportKey, T> values_;
+};
+
+// The advertised export tables of provided DLLs, for games that resolve
+// every entry point up front.
+class DeclaredExportSet {
+ public:
+  void Add(const std::string& dll, const std::string& name) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    names_[dll].insert(name);
+  }
+
+  bool Contains(const std::string& dll, const std::string& name) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    auto it = names_.find(dll);
+    return it != names_.end() && it->second.count(name) != 0;
+  }
+
+ private:
+  mutable std::shared_mutex mu_;
+  std::map<std::string, std::set<std::string>> names_;
+};
+
+struct DataDef {
+  uint32_t size = 0;
+  void (*init)(uint64_t) = nullptr;
+};
+
+// Guest addresses for data exports, allocated on first use. Two callers
+// asking for the same export get the same address; its init runs once and
+// completes before either returns. Init runs without the allocation lock,
+// so it may ask for another data export (or even this one, which returns
+// the address being initialised rather than deadlocking).
+class DataExports {
+ public:
+  void Add(const ExportKey& key, DataDef def) { definitions_.Insert(key, def); }
+
+  bool Contains(const ExportKey& key) const { return definitions_.Contains(key); }
+
+  // 0 means "not a data export" or "region exhausted"; `exhausted`
+  // distinguishes them. `limit` is one past the last usable byte.
+  uint64_t Address(const ExportKey& key, uint64_t base, uint64_t limit,
+                   bool* exhausted = nullptr) {
+    if (exhausted) *exhausted = false;
+    const DataDef* def = definitions_.Find(key);
+    if (!def) return 0;
+
+    std::unique_lock<std::mutex> lock(mu_);
+    auto it = placements_.find(key);
+    if (it != placements_.end()) {
+      Placement& p = it->second;
+      if (p.ready) return p.address;
+      if (p.owner == std::this_thread::get_id()) return p.address;
+      p.waiters++;
+      cv_.wait(lock, [&p] { return p.ready; });
+      p.waiters--;
+      return p.address;
+    }
+
+    if (!next_) next_ = base;
+    const uint64_t address = next_;
+    const uint64_t bytes = def->size ? def->size : 1;
+    if (address > limit || bytes > limit - address) {
+      if (exhausted) *exhausted = true;
+      return 0;
+    }
+    const uint64_t raw_end = address + bytes;
+    const uint64_t end = (raw_end + 15) & ~uint64_t(15);
+    if (raw_end < address || end < raw_end || end > limit) {
+      if (exhausted) *exhausted = true;
+      return 0;
+    }
+    next_ = end;
+
+    Placement& p = placements_[key];
+    p.address = address;
+    p.owner = std::this_thread::get_id();
+    lock.unlock();
+    std::exception_ptr init_failure;
+    try {
+      if (def->init) def->init(address);
+    } catch (...) {
+      init_failure = std::current_exception();
+    }
+    lock.lock();
+    p.ready = true;
+    p.owner = std::thread::id{};
+    lock.unlock();
+    cv_.notify_all();
+    // The address is published either way so waiters cannot hang; the
+    // exception still reaches the thread whose init failed.
+    if (init_failure) std::rethrow_exception(init_failure);
+    return address;
+  }
+
+  // For the concurrency test and hang diagnostics.
+  size_t Waiters(const ExportKey& key) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = placements_.find(key);
+    return it == placements_.end() ? 0 : it->second.waiters;
+  }
+
+ private:
+  struct Placement {
+    uint64_t address = 0;
+    bool ready = false;
+    std::thread::id owner;
+    size_t waiters = 0;
+  };
+
+  KeyedRegistry<DataDef> definitions_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::map<ExportKey, Placement> placements_;
+  uint64_t next_ = 0;
+};
+
+}  // namespace recomp::hle::detail

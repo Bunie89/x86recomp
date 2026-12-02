@@ -338,7 +338,15 @@ void entry(void) {
                                 0, 0, 0, 0);
   if (!window) ExitProcess(1);
 
-  IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+  // Resolving a real export before any import has been called must load the
+  // companion module and return a callable thunk.
+  HMODULE d3d9_module = GetModuleHandleA("d3d9.dll");
+  IDirect3D9* (WINAPI* create_d3d9)(UINT) =
+      (IDirect3D9 * (WINAPI*)(UINT))(void*)(
+          d3d9_module ? GetProcAddress(d3d9_module, "Direct3DCreate9") : 0);
+  if (!create_d3d9) ExitProcess(69);
+
+  IDirect3D9* d3d = create_d3d9(D3D_SDK_VERSION);
   if (!d3d) ExitProcess(2);
 
   D3DPRESENT_PARAMETERS pp = {0};

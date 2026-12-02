@@ -181,6 +181,18 @@ target_include_directories(win32_text_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(win32_text_test PRIVATE cxx_std_20)
 add_test(NAME win32_text COMMAND win32_text_test)
 
+# hle_modules_test: companion load state and the handler/declared/data
+# registries (runtime/hle/hle_modules.h): one load per host module, callers
+# wait for registration, failed loads are remembered, re-entrant loading
+# reports progress instead of deadlocking, published definitions stay
+# valid, and concurrent readers/writers are synchronised; portable.
+add_executable(hle_modules_test hle_modules_test.cpp)
+target_include_directories(hle_modules_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(hle_modules_test PRIVATE cxx_std_20)
+target_link_libraries(hle_modules_test PRIVATE Threads::Threads)
+add_test(NAME hle_modules COMMAND hle_modules_test)
+set_tests_properties(hle_modules PROPERTIES TIMEOUT 120)
+
 # display_modes_test: the display mode list (hle/display_modes.h) for
 # landscape and portrait desktops with a port's extra sizes, and the
 # parser of <ID>_DISPLAY_EXTRA_MODES; portable.

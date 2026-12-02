@@ -6,16 +6,15 @@
 
 #include <algorithm>
 #include <atomic>
-#include <filesystem>
-#include <map>
-#include <mutex>
-#include <set>
 #include <deque>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <typeinfo>
 #include <vector>
 
 #include "runtime/hle/com.h"
+#include "runtime/hle/hle_modules.h"
 #include "runtime/hle/win32.h"
 #include "runtime/log.h"
 #include "runtime/watchdog.h"
@@ -36,22 +35,35 @@ thread_local int t_hle_depth = 0;
 
 namespace {
 
-std::map<std::pair<std::string, std::string>, Def>& Registry() {
-  static std::map<std::pair<std::string, std::string>, Def> r;
+// Handler definitions, published once when a companion module's static
+// initialisers run. Entries are immutable after publication: CallThunk
+// caches a pointer to one in its slot, so replacing the value in place
+// would race with every resolved call through that thunk.
+detail::KeyedRegistry<Def>& Handlers() {
+  static detail::KeyedRegistry<Def> r;
   return r;
 }
 
 // Real export tables of provided DLLs whose games fetch every entry point
 // up front (see Exports in hle.h).
-std::map<std::string, std::set<std::string>>& DeclaredExports() {
-  static std::map<std::string, std::set<std::string>> e;
+detail::DeclaredExportSet& DeclaredExports() {
+  static detail::DeclaredExportSet e;
   return e;
+}
+
+detail::DataExports& DataExportTable() {
+  static detail::DataExports e;
+  return e;
+}
+
+const Def* FindHandler(const std::string& dll, const std::string& name) {
+  return Handlers().Find({dll, name});
 }
 
 struct Slot {
   std::string dll, name;
   // nullptr: unimplemented. Set atomically: a Windows HLE module may still
-  // be loaded on the first call (LoadCompanion below).
+  // be loaded on the first call (EnsureCompanion below).
   std::atomic<const Def*> def{nullptr};
   // DirectDraw/Direct3D 7 entry points run under one process-wide lock,
   // like DirectDraw with DDSCL_MULTITHREADED (which the game requests):
@@ -93,60 +105,47 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
       return ThunkBase() + uint32_t(i) * kThunkStride;
   if (g_slots.size() >= kMaxSlots) FatalF("thunk region exhausted");
   gaddr thunk = ThunkBase() + uint32_t(g_slots.size()) * kThunkStride;
-  auto it = Registry().find({dll, name});
+  const Def* def = FindHandler(dll, name);
   g_slots.emplace_back();
   Slot& slot = g_slots.back();
   slot.dll = dll;
   slot.name = name;
-  slot.def.store(it == Registry().end() ? nullptr : &it->second,
-                 std::memory_order_relaxed);
+  slot.def.store(def, std::memory_order_relaxed);
   slot.graphics = dll == "ddraw.dll";
   g_slot_table[g_slots.size() - 1].store(&g_slots.back(),
                                          std::memory_order_release);
   return thunk;
 }
 
-struct DataDef {
-  uint32_t size;
-  void (*init)(gaddr);
-};
-std::map<std::pair<std::string, std::string>, DataDef>& DataRegistry() {
-  static std::map<std::pair<std::string, std::string>, DataDef> r;
-  return r;
-}
-
 // The guest address of a data export (allocated and initialised on first
 // use), or 0 if dll!name is not one.
 gaddr DataAddress(const std::string& dll, const std::string& name) {
-  static std::mutex mu;
-  static std::map<std::pair<std::string, std::string>, gaddr> placed;
-  static gaddr next = 0;
-  auto it = DataRegistry().find({dll, name});
-  if (it == DataRegistry().end()) return 0;
-  std::lock_guard<std::mutex> l(mu);
-  gaddr& a = placed[{dll, name}];
-  if (a) return a;
-  if (!next) next = ThunkBase() + kDataExportOffset;
-  a = next;
-  next = (next + it->second.size + 15) & ~15ull;
-  if (next > ThunkBase() + kThunkRegionSize - 0x1000) FatalF("data export region exhausted");
-  if (it->second.init) it->second.init(a);
+  bool exhausted = false;
+  const gaddr a = DataExportTable().Address(
+      {dll, name}, ThunkBase() + kDataExportOffset,
+      ThunkBase() + kThunkRegionSize - 0x1000, &exhausted);
+  if (exhausted) FatalF("data export region exhausted");
   return a;
 }
 
 }  // namespace
 
 Registrar::Registrar(const char* dll, const char* name, int nargs, Fn fn, bool x64) {
-  Registry()[{dll, name}] = Def{nargs, fn, x64};
+  const Def def{nargs, fn, x64};
+  if (!Handlers().Insert({dll, name}, def)) {
+    const Def* old = FindHandler(dll, name);
+    if (old && (old->nargs != nargs || old->fn != fn || old->x64 != x64))
+      WarnF("hle: duplicate handler %s!%s with a different definition; keeping the first\n",
+            dll, name);
+  }
 }
 
 DataExport::DataExport(const char* dll, const char* name, uint32_t size, void (*init)(gaddr)) {
-  DataRegistry()[{dll, name}] = DataDef{size, init};
+  DataExportTable().Add({dll, name}, detail::DataDef{size, init});
 }
 
 Exports::Exports(const char* dll, std::initializer_list<const char*> names) {
-  auto& s = DeclaredExports()[dll];
-  for (const char* n : names) s.insert(n);
+  for (const char* n : names) DeclaredExports().Add(dll, n);
 }
 
 std::string NormaliseDll(std::string dll) {
@@ -163,64 +162,64 @@ std::string NormaliseDll(std::string dll) {
 gaddr ImportThunk(const std::string& dll, const std::string& name) {
   std::string n = NormaliseDll(dll);
   if (gaddr data = DataAddress(n, name)) return data;
-  if (!Registry().count({n, name}))
+  if (!FindHandler(n, name))
     RECOMP_TRACE("hle: import %s!%s has no handler\n", n.c_str(), name.c_str());
   return AddSlot(n, name);
 }
 
-#if defined(_WIN32)
-// The host module that provides a guest DLL's handlers. HLE modules are
-// separate DLLs; nothing in a game refers to their symbols, so the PE
-// loader would not load them. Load one when its first import is called.
-const char* CompanionModule(const std::string& dll) {
-  static const std::map<std::string, const char*> modules = {
-      {"wmvcore.dll", "librecomp_wmvcore.dll"},
-      {"binkw32.dll", "librecomp_bink.dll"},
-      {"mss32.dll", "librecomp_mss32.dll"},
-      {"dsound.dll", "librecomp_dsound.dll"},
-      {"d3d9.dll", "librecomp_d3d9.dll"},
-      {"d3dx9_35.dll", "librecomp_d3d9.dll"},
-      {"d3dx9_42.dll", "librecomp_d3d9.dll"},
-      {"d3d8.dll", "librecomp_d3d8.dll"},
-      {"ddraw.dll", "librecomp_d3d7.dll"},
-      {"opengl32.dll", "librecomp_opengl.dll"},
-      {"xinput1_3.dll", "librecomp_xinput.dll"},
-      {"xinput1_4.dll", "librecomp_xinput.dll"},
-      {"xinput9_1_0.dll", "librecomp_xinput.dll"},
-      {"dinput8.dll", "librecomp_dinput8.dll"},
-      {"ucrtbase.dll", "librecomp_ucrt.dll"},
-      {"msvcp140.dll", "librecomp_ucrt.dll"},
-      {"vcruntime140.dll", "librecomp_ucrt.dll"},
-      {"dbghelp.dll", "librecomp_dbghelp.dll"},
-      {"xlive.dll", "librecomp_xlive.dll"},
-      {"sdl2.dll", "librecomp_sdl2.dll"},
-      {"galaxy64.dll", "librecomp_online.dll"},
-  };
-  auto it = modules.find(dll);
-  return it == modules.end() ? nullptr : it->second;
+detail::CompanionModules& Companions() {
+  static detail::CompanionModules modules;
+  return modules;
 }
 
-// Loads the HLE module beside this executable, once. False if there is no
-// such module, or it is already loaded (its registrations then exist).
-bool LoadCompanion(const std::string& dll) {
-  static std::mutex mu;
-  static std::set<std::string> tried;
-  const char* host = CompanionModule(dll);
-  if (!host) return false;
-  {
-    std::lock_guard<std::mutex> l(mu);
-    if (!tried.insert(dll).second) return false;
-  }
-  wchar_t exe[MAX_PATH] = {};
-  const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  if (!n || n >= MAX_PATH) return false;
-  std::filesystem::path path(exe);
-  path = path.parent_path() / host;
-  return LoadLibraryW(path.c_str()) != nullptr;
-}
+// Loads the HLE module beside this executable, once per host module.
+// Guest DLL names that share a host module wait on the same entry. The
+// result distinguishes success, failure, no companion and a re-entrant
+// call from the loading thread.
+detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* failure) {
+#if !defined(_WIN32)
+  // Elsewhere the HLE modules are linked into the game and their
+  // registrars have already run; there is nothing to load.
+  (void)dll;
+  (void)failure;
+  return detail::LoadResult::kNoCompanion;
 #else
-bool LoadCompanion(const std::string&) { return false; }
+  const char* host = detail::CompanionHostFor(dll);
+  if (!host) return detail::LoadResult::kNoCompanion;
+  return Companions().Load(host, [host](detail::LoadFailure& f) {
+    std::wstring exe(MAX_PATH, L'\0');
+    for (;;) {
+      const DWORD n = GetModuleFileNameW(nullptr, exe.data(), DWORD(exe.size()));
+      if (!n) {
+        f.code = GetLastError();
+        f.detail = "GetModuleFileNameW failed";
+        return false;
+      }
+      if (n < exe.size()) {
+        exe.resize(n);
+        break;
+      }
+      if (exe.size() >= 32768) {
+        f.code = ERROR_INSUFFICIENT_BUFFER;
+        f.detail = "executable path is too long";
+        return false;
+      }
+      exe.resize(exe.size() * 2);
+    }
+    std::filesystem::path path(exe);
+    path = path.parent_path() / host;
+    if (LoadLibraryW(path.c_str())) {
+      RECOMP_TRACE("hle: loaded companion %s\n", host);
+      return true;
+    }
+    f.code = GetLastError();
+    f.detail = path.string();
+    WarnF("hle: cannot load companion %s (%s), error %lu\n", host,
+          f.detail.c_str(), f.code);
+    return false;
+  }, failure);
 #endif
+}
 
 void CallThunk(Ctx& c, gaddr thunk) {
   const bool x64 = g_proc->x64;
@@ -236,13 +235,26 @@ void CallThunk(Ctx& c, gaddr thunk) {
   const Def* def = s->def.load(std::memory_order_acquire);
   if (!def) {
     // The companion may already be loaded (d3d9.dll and d3dx9_35.dll share
-    // one), in which case LoadCompanion does nothing. Its registrations are
-    // still there, so always consult the registry after the attempt.
-    LoadCompanion(s->dll);
-    auto it = Registry().find({s->dll, s->name});
-    if (it != Registry().end()) {
-      const_cast<Slot*>(s)->def.store(&it->second, std::memory_order_release);
-      def = &it->second;
+    // one), or another thread may be loading it now. Wait for its
+    // registration to finish, then consult the registry: a handler can be
+    // registered after AddSlot created this slot but before its first call.
+    detail::LoadFailure failure;
+    const detail::LoadResult loaded = EnsureCompanion(s->dll, &failure);
+    def = FindHandler(s->dll, s->name);
+    if (def) {
+      const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
+    } else if (loaded == detail::LoadResult::kFailed) {
+      const char* host = detail::CompanionHostFor(s->dll);
+      FatalF("unimplemented import %s!%s called (return address %08llX): companion %s "
+             "failed to load (%s, error %lu)",
+             s->dll.c_str(), s->name.c_str(), ret, host ? host : "?",
+             failure.detail.empty() ? "no detail" : failure.detail.c_str(),
+             failure.code);
+    } else if (loaded == detail::LoadResult::kInProgress) {
+      const char* host = detail::CompanionHostFor(s->dll);
+      FatalF("unimplemented import %s!%s called (return address %08llX): companion %s is "
+             "still loading on this thread (import called from module initialization)",
+             s->dll.c_str(), s->name.c_str(), ret, host ? host : "?");
     }
   }
   if (!def) {
@@ -346,17 +358,28 @@ gaddr ProcAddress(gaddr hmodule, const std::string& name) {
   const auto& k = KnownDlls();
   gaddr idx = (hmodule - ModuleRegion()) / 0x10000;
   if (hmodule < ModuleRegion() || idx >= k.size()) return 0;
-  if (gaddr data = DataAddress(k[idx], name)) return data;
   const std::string& dll = k[idx];
-  if (!Registry().count({dll, name})) {
-    auto ex = DeclaredExports().find(dll);
-    if (ex != DeclaredExports().end() && ex->second.count(name))
-      return AddSlot(dll, name);  // a real export; fatal if ever called
+  if (gaddr data = DataAddress(dll, name)) return data;
+  if (FindHandler(dll, name)) return AddSlot(dll, name);
+  // Resolution must not depend on whether some earlier import already
+  // caused the companion to load. Load it now, then look again.
+  detail::LoadFailure failure;
+  const detail::LoadResult loaded = EnsureCompanion(dll, &failure);
+  if (gaddr data = DataAddress(dll, name)) return data;
+  if (FindHandler(dll, name)) return AddSlot(dll, name);
+  if (DeclaredExports().Contains(dll, name))
+    return AddSlot(dll, name);  // a real export; fatal if ever called
+  if (loaded == detail::LoadResult::kFailed) {
+    const char* host = detail::CompanionHostFor(dll);
+    WarnF("GetProcAddress(%s, %s): companion %s failed to load (%s, error %lu), "
+          "returning NULL\n",
+          dll.c_str(), name.c_str(), host ? host : "?",
+          failure.detail.empty() ? "no detail" : failure.detail.c_str(), failure.code);
+  } else {
     WarnF("GetProcAddress(%s, %s): not implemented, returning NULL\n",
           dll.c_str(), name.c_str());
-    return 0;
   }
-  return AddSlot(dll, name);
+  return 0;
 }
 
 gaddr ThunkFor(const std::string& dll, const std::string& name) {
