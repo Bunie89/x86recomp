@@ -585,11 +585,13 @@ runtime uses without a guest process.
   one atomic table load and one atomic `Def` load with no lock. Only an
   unresolved slot enters `CompanionModules`, and `AddSlot` takes the
   handler registry's shared lock once when it creates a new thunk.
-- **`ProcAddress` now loads the companion before reporting an export
-  missing**, then rechecks data exports, handlers and declared exports.
-  Resolution no longer depends on whether an earlier import happened to
-  load the module. A failed load is reported with the host module name,
-  path and error code before returning NULL.
+- **`ProcAddress` now waits for the companion load before resolving an
+  export**, then checks data exports, handlers and declared exports. A
+  handler that is registered early, while other static initialisers of
+  its module are still running, is therefore not handed out before the
+  module finishes loading. Resolution no longer depends on whether an
+  earlier import happened to load the module. A failed load is reported
+  with the host module name, path and error code before returning NULL.
 - **Diagnostics**: an unimplemented call from a failed companion names the
   host module, failure detail and error code; a re-entrant import from a
   still-loading companion is a named fatal error rather than a hang.
@@ -628,7 +630,7 @@ with a known state:
 
 The standalone test was also run 50 times in a row with no failure.
 
-The complete native Windows x64 suite passed **57/57 in 90.22 s**
+The complete native Windows x64 suite passed **57/57 in 94.61 s**
 (`build/win64`, RelWithDebInfo, UCRT GCC 16.2.0 for C and Clang 23.1.5
 for C++). `runtime_d3d9_frame_fixture` still passes, including the
 shared-companion sequence where `D3DXLoadSurfaceFromMemory` runs before

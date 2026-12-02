@@ -359,10 +359,10 @@ gaddr ProcAddress(gaddr hmodule, const std::string& name) {
   gaddr idx = (hmodule - ModuleRegion()) / 0x10000;
   if (hmodule < ModuleRegion() || idx >= k.size()) return 0;
   const std::string& dll = k[idx];
-  if (gaddr data = DataAddress(dll, name)) return data;
-  if (FindHandler(dll, name)) return AddSlot(dll, name);
-  // Resolution must not depend on whether some earlier import already
-  // caused the companion to load. Load it now, then look again.
+  // Resolve only after the companion has finished loading: a handler may
+  // already be registered while its module's other static initialisers are
+  // still running. Resolution must not depend on whether some earlier
+  // import already caused the module to load.
   detail::LoadFailure failure;
   const detail::LoadResult loaded = EnsureCompanion(dll, &failure);
   if (gaddr data = DataAddress(dll, name)) return data;
