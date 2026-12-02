@@ -175,9 +175,13 @@ class CompanionModules {
       std::lock_guard<std::mutex> load_gate(load_gate_);
       ok = loader(load_failure);
     } catch (const std::exception& e) {
-      load_failure.detail = std::string("loader threw: ") + e.what();
+      // Diagnostics must not prevent the terminal state from being set
+      // if the loader itself threw due to allocation failure.
+      try { load_failure.detail = std::string("loader threw: ") + e.what(); }
+      catch (...) {}
     } catch (...) {
-      load_failure.detail = "loader threw an unknown exception";
+      try { load_failure.detail = "loader threw an unknown exception"; }
+      catch (...) {}
     }
 
     lock.lock();

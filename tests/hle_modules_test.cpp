@@ -602,6 +602,62 @@ void TestFailedDataExport() {
         "all waiters and later callers observe persistent init failure");
 }
 
+// If two initialization callbacks enter simultaneously and each depends
+// on the other, returning a partial value or waiting indefinitely is wrong.
+// Force both placements to exist before the callbacks make that request.
+std::atomic<int>* g_cycle_entered = nullptr;
+Gate* g_cycle_probe = nullptr;
+Gate* g_cycle_hold = nullptr;
+std::atomic<int>* g_cycle_attempts = nullptr;
+
+void CycleProbe(const char* name) {
+  ++*g_cycle_entered;
+  g_cycle_probe->Wait();
+  try {
+    g_data_for_init->Address({"data.dll", name}, 0x1000, 0x10000);
+  } catch (...) {
+    ++*g_cycle_attempts;
+    g_cycle_hold->Wait(); // both exports remain incomplete until both probe
+    throw;
+  }
+  ++*g_cycle_attempts;
+  g_cycle_hold->Wait();
+}
+
+void InitCycleA(uint64_t) { CycleProbe("B"); }
+void InitCycleB(uint64_t) { CycleProbe("A"); }
+
+void TestDataDependencyCycle() {
+  DataExports data;
+  Gate probe, hold;
+  std::atomic<int> entered{0}, attempts{0}, failed{0};
+  g_data_for_init = &data;
+  g_cycle_entered = &entered;
+  g_cycle_probe = &probe;
+  g_cycle_hold = &hold;
+  g_cycle_attempts = &attempts;
+  data.Add({"data.dll", "A"}, DataDef{16, &InitCycleA});
+  data.Add({"data.dll", "B"}, DataDef{16, &InitCycleB});
+  auto resolve = [&](const char* key) {
+    try {
+      data.Address({"data.dll", key}, 0x1000, 0x10000);
+    } catch (const std::runtime_error&) {
+      ++failed;
+    }
+  };
+  std::thread a(resolve, "A"), b(resolve, "B");
+  Check(WaitFor([&] { return entered == 2; }), "both data initializers entered");
+  probe.Open();
+  Check(WaitFor([&] { return attempts == 2; }), "both cyclic dependencies refused");
+  hold.Open();
+  a.join();
+  b.join();
+  Check(failed == 2, "both initializers fail instead of deadlocking");
+  resolve("A");
+  resolve("B");
+  Check(failed == 4, "both cyclic failures remain visible to later callers");
+}
+
 void TestDataExports() {
   DataExports data;
   constexpr int kThreads = 6;
@@ -690,6 +746,7 @@ int main() {
   TestLoadStress();
   TestDataExports();
   TestFailedDataExport();
+  TestDataDependencyCycle();
   if (g_failures) {
     std::printf("%d failure(s)\n", g_failures);
     return 1;
