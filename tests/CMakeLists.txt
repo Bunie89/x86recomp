@@ -203,6 +203,9 @@ if(WIN32)
   #     companions that block in DllMain, fail after partial registration,
   #     throw from a data initializer, load a dependency, or are absent so a
   #     published static handler is used;
+  #   modules: the unified provided-DLL table, name normalization, pseudo
+  #     handle validation and the guest LoadLibrary/GetModuleHandle/
+  #     GetProcAddress path (dinput8's real companion);
   #   real-proc, real-d3d, real-audio, real-input: concurrent first
   #     GetProcAddress, and the production d3d8->d3d9, bink->mss32 and
   #     dinput8->xinput companions in bin/.
@@ -266,6 +269,8 @@ if(WIN32)
     COMMAND "${_hle_fixture_staged_exe}" dep)
   add_test(NAME hle_runtime_static_fallback
     COMMAND "${_hle_fixture_staged_exe}" static-fallback)
+  add_test(NAME hle_runtime_modules
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> modules)
   add_test(NAME hle_runtime_data_failure
     COMMAND "${CMAKE_COMMAND}"
             "-DEXE=${_hle_fixture_staged_exe}"
@@ -279,7 +284,7 @@ if(WIN32)
   add_test(NAME hle_runtime_real_input
     COMMAND $<TARGET_FILE:hle_runtime_fixture> real-input)
   set_tests_properties(hle_runtime_stage hle_runtime_fail_load
-    hle_runtime_dependency hle_runtime_static_fallback
+    hle_runtime_dependency hle_runtime_static_fallback hle_runtime_modules
     hle_runtime_data_failure hle_runtime_real_proc
     hle_runtime_real_d3d hle_runtime_real_audio hle_runtime_real_input
     PROPERTIES

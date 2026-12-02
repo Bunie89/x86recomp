@@ -86,19 +86,6 @@ std::atomic<uint64_t> g_companion_load_requests{0};
 constexpr size_t kMaxSlots = kDataExportOffset / kThunkStride;
 std::atomic<const Slot*> g_slot_table[kMaxSlots];
 
-// Pseudo HMODULEs for DLLs we provide. Real modules are guest pointers to
-// a PE header; nothing in the game dereferences these, so a recognisable
-// value outside the arena's used ranges is enough.
-const std::vector<std::string>& KnownDlls() {
-  static const std::vector<std::string> dlls = {
-      "kernel32.dll", "user32.dll",  "gdi32.dll",    "advapi32.dll",
-      "ole32.dll",    "version.dll", "winmm.dll",    "wsock32.dll",
-      "ddraw.dll",    "mss32.dll",   "binkw32.dll",  "dbghelp.dll",
-      "imm32.dll",    "shfolder.dll", "ntdll.dll",   "opengl32.dll",
-      "d3d9.dll",     "d3dx9_35.dll", "d3dx9_42.dll", "xinput1_3.dll"};
-  return dlls;
-}
-
 // The thunk region of this process's mode.
 gaddr ThunkBase() { return g_proc->x64 ? kThunkBase64 : kThunkBase; }
 gaddr ModuleRegion() { return g_proc->x64 ? kModuleRegion64 : kModuleRegion; }
@@ -213,12 +200,20 @@ detail::CompanionModules& Companions() {
   return modules;
 }
 
+size_t CompanionWaiters(const std::string& dll) {
+  const char* host = detail::CompanionHostFor(NormaliseDll(dll));
+  return host ? Companions().Waiters(host) : 0;
+}
+
+size_t CompanionLoadGateWaiters() {
+  return Companions().GateWaiters();
+}
+
 // Loads the HLE module beside this executable, once per host module.
 // Guest DLL names that share a host module wait on the same entry. The
 // result distinguishes success, failure, no companion and a re-entrant
 // call from the loading thread.
 detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* failure) {
-  g_companion_load_requests.fetch_add(1, std::memory_order_relaxed);
 #if !defined(_WIN32)
   // Elsewhere the HLE modules are linked into the game and their
   // registrars have already run; there is nothing to load.
@@ -228,6 +223,12 @@ detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* 
 #else
   const char* host = detail::CompanionHostFor(dll);
   if (!host) return detail::LoadResult::kNoCompanion;
+  // A settled host needs no loader request at all. Resolution checks the
+  // published registries first; this guards the remaining declared-export
+  // path so a successfully loaded companion is not counted as a new load.
+  if (Companions().State(host) == detail::LoadState::kLoaded)
+    return detail::LoadResult::kLoaded;
+  g_companion_load_requests.fetch_add(1, std::memory_order_relaxed);
   return Companions().Load(host, [host](detail::LoadFailure& f) {
     std::wstring exe(MAX_PATH, L'\0');
     for (;;) {
@@ -278,32 +279,35 @@ void CallThunk(Ctx& c, gaddr thunk) {
            (unsigned long long)thunk, ret);
   const Def* def = s->def.load(std::memory_order_acquire);
   if (!def) {
-    // The companion may already be loaded (d3d9.dll and d3dx9_35.dll share
-    // one), or another thread may be loading it now. Wait for its
-    // registration to finish, then consult the registry: a handler can be
-    // registered after AddSlot created this slot but before its first call.
-    detail::LoadFailure failure;
-    const detail::LoadResult loaded = EnsureCompanion(s->dll, &failure);
-    // A handler may already be published: the game's own static HLE module
-    // (for a guest DLL that also has a shared companion), another module
-    // registered under the same name, or a successfully loaded companion.
-    // Such a definition is complete even when the companion load failed or
-    // is still in progress, so use it before reporting that failure.
+    // A definition may have been published after AddSlot created this slot
+    // but before its first call: use it without consulting companion
+    // loading. A game's own static HLE module can implement a guest DLL that
+    // also has a shared companion, and that companion may be absent or fail.
     def = FindHandler(s->dll, s->name);
-    if (def) {
+    if (!def) {
+      // The companion may already be loaded (d3d9.dll and d3dx9_35.dll share
+      // one), or another thread may be loading it now. Wait for its
+      // registration to finish, then consult the registry again.
+      detail::LoadFailure failure;
+      const detail::LoadResult loaded = EnsureCompanion(s->dll, &failure);
+      def = FindHandler(s->dll, s->name);
+      if (def) {
+        const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
+      } else if (loaded == detail::LoadResult::kFailed) {
+        const char* host = detail::CompanionHostFor(s->dll);
+        FatalF("unimplemented import %s!%s called (return address %08llX): companion %s "
+               "failed to load (%s, error %lu)",
+               s->dll.c_str(), s->name.c_str(), ret, host ? host : "?",
+               failure.detail.empty() ? "no detail" : failure.detail.c_str(),
+               failure.code);
+      } else if (loaded == detail::LoadResult::kInProgress) {
+        const char* host = detail::CompanionHostFor(s->dll);
+        FatalF("unimplemented import %s!%s called (return address %08llX): companion %s is "
+               "not ready (import called during module initialization)",
+               s->dll.c_str(), s->name.c_str(), ret, host ? host : "?");
+      }
+    } else {
       const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
-    } else if (loaded == detail::LoadResult::kFailed) {
-      const char* host = detail::CompanionHostFor(s->dll);
-      FatalF("unimplemented import %s!%s called (return address %08llX): companion %s "
-             "failed to load (%s, error %lu)",
-             s->dll.c_str(), s->name.c_str(), ret, host ? host : "?",
-             failure.detail.empty() ? "no detail" : failure.detail.c_str(),
-             failure.code);
-    } else if (loaded == detail::LoadResult::kInProgress) {
-      const char* host = detail::CompanionHostFor(s->dll);
-      FatalF("unimplemented import %s!%s called (return address %08llX): companion %s is "
-             "not ready (import called during module initialization)",
-             s->dll.c_str(), s->name.c_str(), ret, host ? host : "?");
     }
   }
   if (!def) {
@@ -397,31 +401,52 @@ void CallThunk(Ctx& c, gaddr thunk) {
 
 gaddr ModuleHandle(const std::string& dll) {
   std::string n = NormaliseDll(dll);
-  const auto& k = KnownDlls();
-  auto it = std::find(k.begin(), k.end(), n);
-  if (it == k.end()) return 0;
-  return ModuleRegion() + uint32_t(it - k.begin()) * 0x10000;
+  const auto& provided = detail::ProvidedDlls();
+  const size_t slots = kModuleRegionSize / 0x10000;
+  if (provided.size() > slots)
+    FatalF("provided DLL table has %zu entries; the module region holds %zu",
+           provided.size(), slots);
+  for (size_t i = 0; i < provided.size(); i++)
+    if (n == provided[i].name) return ModuleRegion() + gaddr(i) * 0x10000;
+  return 0;
 }
 
 gaddr ProcAddress(gaddr hmodule, const std::string& name) {
-  const auto& k = KnownDlls();
-  gaddr idx = (hmodule - ModuleRegion()) / 0x10000;
-  if (hmodule < ModuleRegion() || idx >= k.size()) return 0;
-  const std::string& dll = k[idx];
-  // Resolve only after the companion has finished loading: a handler may
-  // already be registered while its module's other static initialisers are
-  // still running. Resolution must not depend on whether some earlier
-  // import already caused the module to load.
-  detail::LoadFailure failure;
-  const detail::LoadResult loaded = EnsureCompanion(dll, &failure);
-  // Published definitions are complete even if the companion failed or is
-  // still loading: a game may provide its own static handler for a DLL
-  // that also has a shared companion. Check them before reporting the
-  // companion state, as CallThunk does.
+  const auto& provided = detail::ProvidedDlls();
+  const gaddr region = ModuleRegion();
+  const gaddr offset = hmodule - region;
+  if (hmodule < region || offset % 0x10000 != 0 ||
+      offset / 0x10000 >= provided.size())
+    return 0;
+  const std::string& dll = provided[size_t(offset / 0x10000)].name;
+
+  // Published definitions are complete even if a companion failed or is
+  // still loading: a game may provide its own static handler for a DLL that
+  // also has a shared companion. Such a definition must not trigger another
+  // loader request. Check data first because a data import binds to its
+  // guest address, not a thunk.
   if (gaddr data = DataAddress(dll, name)) return data;
   if (FindHandler(dll, name)) return AddSlot(dll, name);
-  if (DeclaredExports().Contains(dll, name))
+
+  // A declared export is only an advertisement: the declaration may come
+  // from a static table while a companion supplies the real implementation.
+  // Do not let it prevent the load. If the DLL has no companion, there is
+  // nothing to load and the declaration is enough for GetProcAddress.
+  const bool declared = DeclaredExports().Contains(dll, name);
+  detail::LoadFailure failure;
+  detail::LoadResult loaded = detail::LoadResult::kNoCompanion;
+  if (detail::CompanionHostFor(dll)) {
+    loaded = EnsureCompanion(dll, &failure);
+    // Recheck everything after the load: the companion may have published a
+    // handler, a data export or the declaration itself.
+    if (gaddr data = DataAddress(dll, name)) return data;
+    if (FindHandler(dll, name)) return AddSlot(dll, name);
+    if (declared || DeclaredExports().Contains(dll, name))
+      return AddSlot(dll, name);  // a real export; fatal if ever called
+  } else if (declared) {
     return AddSlot(dll, name);  // a real export; fatal if ever called
+  }
+
   if (loaded == detail::LoadResult::kFailed) {
     const char* host = detail::CompanionHostFor(dll);
     WarnF("GetProcAddress(%s, %s): companion %s failed to load (%s, error %lu), "

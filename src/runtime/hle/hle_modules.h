@@ -20,6 +20,7 @@
 //   - Lock order is outer container -> per-entry (CompanionModules,
 //     DataExports). Registries are leaves.
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -38,36 +39,77 @@ namespace recomp::hle::detail {
 
 using ExportKey = std::pair<std::string, std::string>;
 
-// The host module that provides a guest DLL's handlers, if any. Several
-// guest names may share one host module (d3d9 and d3dx9_35 are the same
-// implementation library). The argument is already normalised by
-// NormaliseDll; this table's keys are lower case.
-inline const char* CompanionHostFor(const std::string& dll) {
-  static const std::map<std::string, const char*> hosts = {
-      {"wmvcore.dll", "librecomp_wmvcore.dll"},
-      {"binkw32.dll", "librecomp_bink.dll"},
+// Every guest DLL the runtime provides, in pseudo-module-handle order.
+// ModuleHandle assigns base + index * 0x10000, so entries keep their
+// positions: append new DLLs, never reorder them. `host` is the companion
+// beside the executable that supplies the guest's lazy handlers, or null
+// when the whole implementation lives in the runtime. Several guest names
+// may share one host (d3d9, d3dx9_35 and d3dx9_42 are one implementation
+// library; XInput 1.3, 1.4 and 9.1.0 are another). Names are lower case and
+// normalized by NormaliseDll before lookup.
+struct ProvidedDll {
+  const char* name;
+  const char* host;
+};
+
+inline const std::vector<ProvidedDll>& ProvidedDlls() {
+  static const std::vector<ProvidedDll> dlls = {
+      // The first twenty entries are the table the runtime has always had;
+      // their indices (and therefore pseudo-handle values) are preserved.
+      {"kernel32.dll", nullptr},
+      {"user32.dll", nullptr},
+      {"gdi32.dll", nullptr},
+      {"advapi32.dll", nullptr},
+      {"ole32.dll", nullptr},
+      {"version.dll", nullptr},
+      {"winmm.dll", nullptr},
+      {"wsock32.dll", nullptr},
+      {"ddraw.dll", "librecomp_d3d7.dll"},
       {"mss32.dll", "librecomp_mss32.dll"},
-      {"dsound.dll", "librecomp_dsound.dll"},
+      {"binkw32.dll", "librecomp_bink.dll"},
+      {"dbghelp.dll", "librecomp_dbghelp.dll"},
+      {"imm32.dll", nullptr},
+      {"shfolder.dll", nullptr},
+      {"ntdll.dll", nullptr},
+      {"opengl32.dll", "librecomp_opengl.dll"},
       {"d3d9.dll", "librecomp_d3d9.dll"},
       {"d3dx9_35.dll", "librecomp_d3d9.dll"},
       {"d3dx9_42.dll", "librecomp_d3d9.dll"},
-      {"d3d8.dll", "librecomp_d3d8.dll"},
-      {"ddraw.dll", "librecomp_d3d7.dll"},
-      {"opengl32.dll", "librecomp_opengl.dll"},
       {"xinput1_3.dll", "librecomp_xinput.dll"},
+
+      // Companion-backed DLLs that were missing from the old pseudo-handle
+      // table, followed by DLLs implemented entirely in the runtime.
+      {"d3d8.dll", "librecomp_d3d8.dll"},
+      {"dinput8.dll", "librecomp_dinput8.dll"},
+      {"dsound.dll", "librecomp_dsound.dll"},
+      {"xlive.dll", "librecomp_xlive.dll"},
       {"xinput1_4.dll", "librecomp_xinput.dll"},
       {"xinput9_1_0.dll", "librecomp_xinput.dll"},
-      {"dinput8.dll", "librecomp_dinput8.dll"},
       {"ucrtbase.dll", "librecomp_ucrt.dll"},
       {"msvcp140.dll", "librecomp_ucrt.dll"},
       {"vcruntime140.dll", "librecomp_ucrt.dll"},
-      {"dbghelp.dll", "librecomp_dbghelp.dll"},
-      {"xlive.dll", "librecomp_xlive.dll"},
+      {"vcruntime140_1.dll", "librecomp_ucrt.dll"},
+      {"wmvcore.dll", "librecomp_wmvcore.dll"},
       {"sdl2.dll", "librecomp_sdl2.dll"},
       {"galaxy64.dll", "librecomp_online.dll"},
+      {"ws2_32.dll", nullptr},
+      {"shell32.dll", nullptr},
+      {"shlwapi.dll", nullptr},
+      {"wininet.dll", nullptr},
+      {"wintrust.dll", nullptr},
+      {"crypt32.dll", nullptr},
+      {"powrprof.dll", nullptr},
+      {"oleaut32.dll", nullptr}
   };
-  auto it = hosts.find(dll);
-  return it == hosts.end() ? nullptr : it->second;
+  return dlls;
+}
+
+// The host module that provides a guest DLL's handlers, if any. The
+// argument must already be normalized by NormaliseDll.
+inline const char* CompanionHostFor(const std::string& dll) {
+  for (const ProvidedDll& provided : ProvidedDlls())
+    if (dll == provided.name) return provided.host;
+  return nullptr;
 }
 
 enum class LoadState {
@@ -171,7 +213,20 @@ class CompanionModules {
       // Serialize managed OS loads and registration publication, including
       // implicit dependencies. No registry or entry lock is held. Nested
       // unsettled requests return above before acquiring this gate.
-      std::lock_guard<std::mutex> load_gate(load_gate_);
+      std::unique_lock<std::mutex> load_gate(load_gate_, std::defer_lock);
+      {
+        // Diagnostic: callers counted here are blocked behind another
+        // host's load. The loading thread itself holds the gate and is not
+        // counted while the loader runs.
+        struct GateWait {
+          std::atomic<size_t>& count;
+          explicit GateWait(std::atomic<size_t>& c) : count(c) {
+            count.fetch_add(1, std::memory_order_relaxed);
+          }
+          ~GateWait() { count.fetch_sub(1, std::memory_order_relaxed); }
+        } waiting(gate_waiters_);
+        load_gate.lock();
+      }
       ok = loader(load_failure);
     } catch (const std::exception& e) {
       // Diagnostics must not prevent the terminal state from being set
@@ -212,6 +267,11 @@ class CompanionModules {
     return it->second->waiters;
   }
 
+  // Number of callers blocked on the process-wide load gate. Unlike
+  // Waiters, this covers a second host (or an implicit dependency's host)
+  // whose own entry has not reached the publication wait yet.
+  size_t GateWaiters() const { return gate_waiters_.load(std::memory_order_relaxed); }
+
  private:
   struct Entry {
     mutable std::mutex mu;
@@ -231,6 +291,7 @@ class CompanionModules {
 
   inline static thread_local bool inside_loader_ = false;
   std::mutex load_gate_;
+  std::atomic<size_t> gate_waiters_{0};
   mutable std::mutex mu_;
   std::map<std::string, std::unique_ptr<Entry>> entries_;
 };

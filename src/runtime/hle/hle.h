@@ -16,6 +16,7 @@
 // layouts) can be called from x64 code; calling another is fatal and
 // names it.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -32,9 +33,11 @@ inline constexpr int kCdecl = -1;
 // A host fault then is a runtime bug, not a guest access violation.
 extern thread_local int t_hle_depth;
 
-// Guest range used for pseudo HMODULE values of the DLLs we provide.
+// Guest range used for pseudo HMODULE values of the DLLs we provide. Each
+// module occupies one 64 KiB slot, in the order of detail::ProvidedDlls();
+// the region holds 64 entries.
 inline constexpr uint32_t kModuleRegion = 0x70000000;
-inline constexpr uint32_t kModuleRegionSize = 0x00200000;
+inline constexpr uint32_t kModuleRegionSize = 0x00400000;
 inline constexpr gaddr kModuleRegion64 = 0xFFE000000;  // x64 (runtime.h)
 
 using Fn = uint64_t (*)(Ctx& c);
@@ -156,6 +159,13 @@ bool ExportRegistered(const std::string& dll, const std::string& name);
 // path does not call this: a regression that reintroduces the slow path on
 // every call makes the count grow.
 uint64_t CompanionLoadRequests();
+// Diagnostics for the Windows loader integration tests and hang reports:
+// callers currently waiting for `dll`'s host companion to finish publishing
+// (the per-host wait), and callers blocked on the process-wide managed load
+// gate (a second host, or an implicit dependency's host). Both are 0 when a
+// caller can proceed immediately.
+size_t CompanionWaiters(const std::string& dll);
+size_t CompanionLoadGateWaiters();
 
 // Thunk address for dll!name whether or not a handler exists (calling an
 // unimplemented one is fatal and names it). Used for COM vtables.

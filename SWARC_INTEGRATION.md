@@ -756,3 +756,136 @@ Pulled `d17fff4` (the expected commit) from `origin/stabilization/windows-x64`. 
 - A 300 s level-transition run had reached 240 s when it was stopped at the user's request. The sampled process remained responsive, process CPU advanced from 43.6 s to 129.5 s and the working set grew from 872 MB to 1.74 GB; it is not counted as a completed smoke.
 
 **Hosted CI.** Run `46983882692` passed on `79a7bda` (Windows x64 UCRT64, 9m18s), including the full suite with the new companion scenarios. The external-`DllMain`/external-`LoadLibrary` cases and an allocation failure during publication remain outside the managed-loader contract described above.
+
+## Eleventh pass: loader-bar tests, registry-first resolution and the provided-DLL table
+
+Reviewed `cb4a251` (the tenth-pass checkpoint, preserved as
+`archive/windows-x64-hle-pass10`). The transaction, failure-cleanup, COM,
+data-export-failure, fail-closed nested-load and lock-free resolved-call
+mechanisms are unchanged.
+
+### Defects and fixes
+
+*Loader-concurrency tests did not prove an HLE wait.* `stage` and `dep` created the
+second resolver only after the companion was already inside `DllMain`. Windows may
+not schedule a thread created while another thread is in `DllMain` until that
+initialization finishes, so a 250 ms sleep followed by "the resolver has not
+returned" could pass without the resolver ever running. Both scenarios now create
+all participating threads before the load, start them through named events, and
+wait for the new `CompanionWaiters`/`CompanionLoadGateWaiters` diagnostics to show
+the resolver blocked in the runtime. `stage` proves the per-host publication wait;
+`dep` proves both the parent's publication wait and the dependency resolver's
+load-gate wait. The waits are bounded (15 s event waits, 5 s state polls) and print
+the observed state on failure. `hle_modules`' cross-host test also asserts the
+load-gate wait, so the portable state machine and the real Windows loader are
+covered by the same evidence.
+
+*Resolution consulted the loader before published definitions.* `ProcAddress` and
+the unresolved path of `CallThunk` called `EnsureCompanion` first. A published
+static handler could therefore be preceded by an unnecessary load attempt, and a
+missing or failing companion could hide a handler that was already complete. Both
+now check the handler registry first, use a published definition immediately, and
+load or wait only when the definition is absent. `EnsureCompanion` returns without
+a loader request for an already-settled host (the request counter is now advanced
+only when a load or cached failure is actually consulted). Declared exports are
+still allowed to trigger a load: a declaration is an advertisement, and a
+companion may supply the real implementation; only after the load, or when no
+companion is mapped, does a declared-only export resolve to a fatal-if-called
+thunk. Published data exports are returned before any load.
+
+Regression coverage: a seeded static handler and a thunk created before its
+static handler both resolve with an unchanged `CompanionLoadRequests` count; a
+game's static handler for a guest DLL whose shared companion failed still wins; an
+implicitly loaded dependency resolves without another loader request; and repeated
+`GetProcAddress` calls for published handlers and declared exports do not load.
+`AddSlot` continues to seed an already-published handler at thunk creation.
+
+*The pseudo-module table and the companion map had drifted.* The old pseudo-module
+list had 20 guest names; `CompanionHostFor` had 21, and the runtime registered
+handlers for more DLLs than either. `vcruntime140_1.dll` was the worst case: the
+runtime implements `__CxxFrameHandler4`, but the guest name had no module handle
+and no companion mapping, so a static or dynamic import could never reach the ucrt
+companion. `detail::ProvidedDlls()` is now the single ordered source of truth:
+guest name plus optional host companion. `ModuleHandle` and `ProcAddress` read it,
+and `CompanionHostFor` is a lookup in it. The original 20 entries keep their
+positions, so existing pseudo-handle values are unchanged. Twenty-one names were
+added (the companion-backed d3d8, dinput8, dsound, xlive, xinput1_4, xinput9_1_0,
+ucrtbase, msvcp140, vcruntime140, vcruntime140_1, wmvcore, sdl2 and galaxy64, plus
+the runtime-only ws2_32, shell32, shlwapi, wininet, wintrust, crypt32, powrprof and
+oleaut32), and the module region grew from 32 to 64 slots. The region was 2 MiB
+and is now 4 MiB; it is reserved, never committed, and only used for the 32-bit
+pseudo handles. `ProcAddress` now also rejects unaligned handles and handles past
+the table, not just addresses below the region. XInput 1.4 and 9.1.0, which shared
+the XInput companion but had no registered exports, now register the implemented
+#2/#3/#4 entry points and their names, so the exposed module handles are backed by
+real implementations.
+
+The new `modules` scenario checks all 41 names for range, 64 KiB alignment,
+distinctness and identity; path, case, extension and CRT API-set normalization;
+invalid and unaligned handles; the guest `LoadLibraryA`/`GetModuleHandleA`/
+`GetProcAddress` path through dinput8's real companion; x64 pseudo-handle
+addresses; runtime-only handler resolution without loader requests; and the
+supported data-export binding path (a data export published before `ImportThunk`
+binds to its data address and is initialized before binding returns).
+
+### Lazy data exports: investigation and limitation
+
+PE import tables do not distinguish a function import from a data import; the IAT
+slot is just an address and the symbol name does not carry a type. At image-map
+time `BindImport` calls `ImportThunk`, which knows a data export only if its
+`DataExport` definition is already published. A definition registered by a
+statically linked game module is published before the image is mapped and binds
+correctly (covered by `modules`). A definition that lives inside a lazily loaded
+companion is registered only after that companion's `LoadLibraryW` succeeds, so a
+statically imported `dll!name` bound earlier receives a function thunk. The
+companion later has the real data address, and `GetProcAddress` returns it, but
+the already-written IAT slot cannot be repaired safely once the guest may have
+read it.
+
+A clean fix is a larger change, not a local workaround: add an explicit
+`DataExportDeclared(dll, name)` (or equivalent manifest) to the static game module,
+and in `BindImport`/`ImportThunk` preload only the mapped companion for a declared
+data import before returning the IAT value, then let `DataAddress` return the real
+address; a failure would be fatal naming the import. Eagerly loading every
+companion at process start, guessing from the symbol name, or copying the data
+behind a thunk are all unsafe or introduce startup regressions. This pass therefore
+keeps the documented limitation and the supported static-registration path, and
+adds a regression test for the latter. No companion in this repository currently
+uses `DataExport`; game projects that need one should register it in their static
+HLE module until the declaration API exists.
+
+### Verification
+
+- Native Windows x64, RelWithDebInfo, UCRT GCC 16.2.0 for C and Clang 23.1.5 for
+  C++.
+- Full suite: **67/67 passed in 61.47 s** (one new test, `hle_runtime_modules`).
+- `hle_modules`: **1001/1001 runs, 0 failures, 0 hangs** (32.5 s). The table,
+  mapping and load-gate-waiter additions are included.
+- Windows companion fixture: all ten scenarios (stage, fail-load, data-fail, dep,
+  static-fallback, modules, real-proc, real-d3d, real-audio, real-input) were
+  repeated **50 times, 500 runs, 0 failures** (30.8 s).
+- The corrected `stage` and `dep` runs report a nonzero waiter/gate count while the
+  companion is blocked in `DllMain`, so the concurrent resolution is proven to be
+  inside the runtime's wait, not merely an unscheduled thread.
+- Resolved imports were called 20,000 times per thread in each real companion
+  scenario; `CompanionLoadRequests` stayed constant. The slot path is unchanged: a
+  resolved call reads its cached definition atomically and touches no registry.
+- The real D3D8->D3D9, Bink->Miles and DirectInput->XInput scenarios pass with the
+  production companions, including the implicit dependency registrations and the
+  XInput WMI COM factory.
+
+**Real-game smoke.** The existing hidden/background smoke was run with
+enhancements disabled (AA, anisotropic filtering and render-target effects off).
+- A fresh 90 s run produced 649 frames with no fatal errors, unimplemented
+  imports, companion failures, watchdog reports or deadlocks. It logged the
+  long-standing ~1.5 s startup hitch (present in earlier logs from before this
+  pass) and the known ~2.3 s intro hitch.
+- A scripted 300 s level-transition run completed the full duration (1274 frames).
+  It hit the known level-transition/intro-video stall (~12.3 s, with the existing
+  watchdog report) and recovered and continued rendering; there were no fatal
+  errors, unimplemented imports or companion failures. The 1.5 s startup hitch was
+  also present. This completes the 300 s run that the previous pass stopped at
+  240 s, though it was terminated by the smoke timer rather than exiting on its own.
+
+**Hosted CI.** Pending for this pass; the result will be recorded in the follow-up
+docs commit.

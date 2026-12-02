@@ -60,10 +60,13 @@ namespace {
 using recomp::gaddr;
 using recomp::Prot;
 using recomp::hle::CallThunk;
+using recomp::hle::CompanionLoadGateWaiters;
 using recomp::hle::CompanionLoadRequests;
+using recomp::hle::CompanionWaiters;
 using recomp::hle::ExportRegistered;
 using recomp::hle::ImportThunk;
 using recomp::hle::ModuleHandle;
+using recomp::hle::NormaliseDll;
 using recomp::hle::ProcAddress;
 
 constexpr gaddr kGuidVa = 0x1000;
@@ -72,6 +75,7 @@ constexpr gaddr kWbemClsidVa = 0x1080;
 constexpr gaddr kInvalidIidVa = 0x10C0;
 constexpr gaddr kOutVa = 0x2000;
 constexpr gaddr kStackBase = 0x10000;
+constexpr gaddr kStrVa = 0x18000;  // guest strings for the module API
 
 int g_failures = 0;
 
@@ -151,13 +155,37 @@ bool Wait(HANDLE event, DWORD ms) {
   return WaitForSingleObject(event, ms) == WAIT_OBJECT_0;
 }
 
+// Poll a state a test has to observe, rather than sleeping for a fixed
+// period and treating "still not done" as proof of synchronization.
+bool WaitFor(const std::function<bool()>& predicate, DWORD timeout_ms = 5000) {
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  while (!predicate()) {
+    if (GetTickCount64() >= deadline) return false;
+    Sleep(1);
+  }
+  return true;
+}
+
+void WriteStr(gaddr va, const char* s) {
+  std::memcpy(recomp::GPtr(va), s, std::strlen(s) + 1);
+}
+
 void TestStage() {
   const std::wstring ready_name = EventName(L"ready");
   const std::wstring release_name = EventName(L"release");
+  const std::wstring load_go_name = EventName(L"load_go");
+  const std::wstring resolve_go_name = EventName(L"resolve_go");
+  const std::wstring resolver_entered_name = EventName(L"resolver_entered");
   HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, ready_name.c_str());
   HANDLE release = CreateEventW(nullptr, TRUE, FALSE, release_name.c_str());
-  if (!ready || !release) {
+  HANDLE load_go = CreateEventW(nullptr, TRUE, FALSE, load_go_name.c_str());
+  HANDLE resolve_go = CreateEventW(nullptr, TRUE, FALSE, resolve_go_name.c_str());
+  HANDLE resolver_entered =
+      CreateEventW(nullptr, FALSE, FALSE, resolver_entered_name.c_str());
+  if (!ready || !release || !load_go || !resolve_go || !resolver_entered) {
     Check(false, "cannot create the stage fixture events");
+    for (HANDLE event : {ready, release, load_go, resolve_go, resolver_entered})
+      if (event) CloseHandle(event);
     return;
   }
   SetEventVariable(L"X86RECOMP_HLE_FIXTURE_READY", ready_name);
@@ -169,11 +197,39 @@ void TestStage() {
   const gaddr module = ModuleHandle("dbghelp.dll");
   Check(module != 0, "dbghelp.dll has a module handle");
 
-  std::atomic<uint32_t> first{0};
-  std::thread a([&] {
+  std::atomic<uint32_t> first{0}, second{0};
+  std::atomic<bool> loader_started{false}, resolver_started{false};
+  // Both threads exist before the load begins. Windows does not run a
+  // thread created after another thread has entered DllMain until that
+  // initialization finishes, so creating the resolver later would prove
+  // nothing about the HLE's own wait.
+  std::thread loader([&] {
+    if (!Wait(load_go, 15000)) return;
+    loader_started = true;
     first = ProcAddress(module, "HleFixtureStageExport");
   });
+  std::thread resolver([&] {
+    if (!Wait(resolve_go, 15000)) return;
+    resolver_started = true;
+    SetEvent(resolver_entered);
+    second = ProcAddress(module, "HleFixtureStageExport");
+  });
+  SetEvent(load_go);
   Check(Wait(ready, 15000), "stage companion reached its DllMain barrier");
+  SetEvent(resolve_go);
+  const bool entered = Wait(resolver_entered, 15000);
+  Check(entered, "the second resolver entered GetProcAddress");
+  const bool waiting =
+      WaitFor([&] { return CompanionWaiters("dbghelp.dll") >= 1; });
+  if (!waiting) {
+    std::fprintf(stderr,
+                 "FAIL: resolver did not wait in the HLE (entered=%d waiters=%zu "
+                 "gate=%zu registered=%d)\n",
+                 entered ? 1 : 0, CompanionWaiters("dbghelp.dll"),
+                 CompanionLoadGateWaiters(),
+                 ExportRegistered("dbghelp.dll", "HleFixtureStageExport") ? 1 : 0);
+    Check(false, "the second resolver waits inside the HLE companion load");
+  }
 
   Check(!ExportRegistered("dbghelp.dll", "HleFixtureStageExport"),
         "handler is not published while DllMain runs");
@@ -184,19 +240,10 @@ void TestStage() {
   Check(recomp::com::FindCoClass(kGuidVa) == nullptr,
         "COM factory is not published while DllMain runs");
 
-  std::atomic<bool> second_done{false};
-  std::atomic<uint32_t> second{0};
-  std::thread b([&] {
-    second = ProcAddress(module, "HleFixtureStageExport");
-    second_done.store(true, std::memory_order_release);
-  });
-  Sleep(250);
-  Check(!second_done.load(std::memory_order_acquire),
-        "a second resolver waits for the companion to finish loading");
-
   SetEvent(release);
-  a.join();
-  b.join();
+  loader.join();
+  resolver.join();
+  Check(loader_started && resolver_started, "both stage threads ran");
   Check(first.load() != 0 && first.load() == second.load(),
         "both concurrent resolvers get the same published handler");
 
@@ -215,15 +262,21 @@ void TestStage() {
           "the published COM factory is callable");
   }
 
+  // Published definitions are complete: resolving them again must not
+  // consult the loader at all.
+  const uint64_t before = CompanionLoadRequests();
+  Check(ProcAddress(module, "HleFixtureStageExport") == first.load(),
+        "GetProcAddress returns the published handler thunk");
   const gaddr data = ProcAddress(module, "HleFixtureStageData");
   Check(data != 0 && recomp::Rd32(data) == 0xDEADBEEF,
         "the data export allocates and initializes its guest storage");
   Check(ProcAddress(module, "HleFixtureStageDeclared") != 0,
         "the declared export resolves to a thunk");
+  Check(CompanionLoadRequests() == before,
+        "published definitions never request companion loading");
   Check(CallHandler(first.load(), {}) == 0x5A5A1234,
         "the published handler runs");
 
-  const uint64_t before = CompanionLoadRequests();
   std::atomic<int> bad{0};
   RunThreads(4, [&](int slot) {
     for (int i = 0; i < 20000; i++)
@@ -233,6 +286,9 @@ void TestStage() {
   Check(CompanionLoadRequests() == before,
         "resolved calls never enter companion loading");
 
+  CloseHandle(resolver_entered);
+  CloseHandle(resolve_go);
+  CloseHandle(load_go);
   CloseHandle(release);
   CloseHandle(ready);
 }
@@ -296,23 +352,162 @@ void TestStaticFallback() {
         "a seeded static handler does not enter companion loading");
 
   // A thunk may predate the static handler: AddSlot's slot then has no
-  // cached definition, and the first call must still use the handler that
-  // was published after the companion load failed.
+  // cached definition, and the first call must still use the handler
+  // published after the slot was created, without loading the companion.
   const gaddr late = ImportThunk("opengl32.dll", "HleFixtureStaticLate");
   recomp::hle::Registrar late_handler{"opengl32.dll", "HleFixtureStaticLate",
                                       0, &StaticHandler};
   Check(late != 0, "a thunk created before the handler exists");
+  const uint64_t before_late = CompanionLoadRequests();
   Check(CallHandler(late, {}) == 0x51A7,
-        "CallThunk falls back to a handler published after a failed load");
+        "CallThunk uses a handler published after the slot was created");
+  Check(CompanionLoadRequests() == before_late,
+        "a late static handler does not enter companion loading");
 
   recomp::hle::Registrar opengl_handler{"opengl32.dll", "HleFixtureStaticProc",
                                        0, &StaticHandler};
+  const uint64_t before_proc = CompanionLoadRequests();
   const gaddr opengl =
       ProcAddress(ModuleHandle("opengl32.dll"), "HleFixtureStaticProc");
   Check(opengl != 0,
         "GetProcAddress uses a published static handler after a failed load");
+  Check(CompanionLoadRequests() == before_proc,
+        "a published static handler does not request a companion load");
   Check(CallHandler(opengl, {}) == 0x51A7,
         "the static GetProcAddress handler runs");
+}
+
+void InitStaticData(gaddr address) { recomp::Wr32(address, 0x13572468); }
+
+void TestModules() {
+  // A data export that is already published before an image's imports are
+  // bound resolves to its guest data address, not a function thunk. A
+  // definition that exists only in a not-yet-loaded companion cannot be
+  // known at bind time; SWARC_INTEGRATION.md records that limitation.
+  static recomp::hle::DataExport data_export{
+      "fixture_data.dll", "HleFixtureStaticData", 4, &InitStaticData};
+  const gaddr data = ImportThunk("fixture_data.dll", "HleFixtureStaticData");
+  Check(data != 0, "a published data export binds to an import");
+  Check(data >= recomp::kThunkBase + recomp::hle::kDataExportOffset &&
+            data < recomp::kThunkBase + recomp::kThunkRegionSize,
+        "the data import lies in the data-export half of the thunk region");
+  Check(data % 16 == 0, "the data import is 16-byte aligned");
+  Check(recomp::Rd32(data) == 0x13572468,
+        "the data import is initialized before binding returns");
+
+  const char* names[] = {
+      "kernel32.dll", "user32.dll",    "gdi32.dll",    "advapi32.dll",
+      "ole32.dll",    "version.dll",   "winmm.dll",    "wsock32.dll",
+      "ddraw.dll",    "mss32.dll",     "binkw32.dll",  "dbghelp.dll",
+      "imm32.dll",    "shfolder.dll",  "ntdll.dll",    "opengl32.dll",
+      "d3d9.dll",     "d3dx9_35.dll",  "d3dx9_42.dll", "xinput1_3.dll",
+      "d3d8.dll",     "dinput8.dll",   "dsound.dll",   "xlive.dll",
+      "xinput1_4.dll", "xinput9_1_0.dll", "ucrtbase.dll", "msvcp140.dll",
+      "vcruntime140.dll", "wmvcore.dll", "sdl2.dll",    "galaxy64.dll",
+      "ws2_32.dll",   "shell32.dll",   "shlwapi.dll",  "wininet.dll",
+      "wintrust.dll", "crypt32.dll",   "powrprof.dll", "oleaut32.dll",
+      "vcruntime140_1.dll"};
+  constexpr size_t kNameCount = sizeof(names) / sizeof(names[0]);
+  const gaddr region = recomp::hle::kModuleRegion;
+  const gaddr region_end = region + recomp::hle::kModuleRegionSize;
+  std::vector<gaddr> handles;
+  for (const char* name : names) {
+    const gaddr handle = ModuleHandle(name);
+    if (!handle) {
+      std::fprintf(stderr, "FAIL: %s has no module handle\n", name);
+      ++g_failures;
+      continue;
+    }
+    if (handle < region || handle >= region_end ||
+        (handle - region) % 0x10000 != 0) {
+      std::fprintf(stderr, "FAIL: %s has a bad module handle %llX\n", name,
+                   (unsigned long long)handle);
+      ++g_failures;
+      continue;
+    }
+    for (gaddr other : handles) {
+      if (other == handle) {
+        std::fprintf(stderr, "FAIL: %s shares a module handle\n", name);
+        ++g_failures;
+      }
+    }
+    handles.push_back(handle);
+  }
+  Check(handles.size() == kNameCount, "every provided DLL has a module handle");
+
+  Check(ModuleHandle("d3d8") == ModuleHandle("D3D8.DLL"),
+        "module names are case-insensitive and default to .dll");
+  Check(ModuleHandle("C:\\Windows\\System32\\DSOUND.DLL") ==
+            ModuleHandle("dsound.dll"),
+        "module names ignore directories");
+  Check(ModuleHandle("api-ms-win-crt-runtime-l1-1-0.dll") ==
+            ModuleHandle("ucrtbase.dll"),
+        "the CRT API set aliases to ucrtbase.dll");
+  Check(NormaliseDll("C:\\Windows\\System32\\D3D8.DLL") == "d3d8.dll",
+        "NormaliseDll lowercases, strips directories and keeps the extension");
+  Check(NormaliseDll("api-ms-win-crt-runtime-l1-1-0.dll") == "ucrtbase.dll",
+        "NormaliseDll maps the CRT API sets");
+  Check(ModuleHandle("not-provided.dll") == 0 && ModuleHandle("") == 0,
+        "unknown module names have no handle");
+
+  const gaddr shell = ModuleHandle("shell32.dll");
+  const uint64_t before = CompanionLoadRequests();
+  Check(ProcAddress(shell, "SHGetFolderPathA") != 0,
+        "a shell32 handler resolves");
+  Check(ProcAddress(ModuleHandle("shlwapi.dll"), "PathAppendA") != 0,
+        "a shlwapi handler resolves");
+  Check(ProcAddress(ModuleHandle("powrprof.dll"), "CallNtPowerInformation") != 0,
+        "a powrprof handler resolves");
+  Check(ProcAddress(ModuleHandle("oleaut32.dll"), "#2") != 0,
+        "an oleaut32 ordinal resolves");
+  Check(ProcAddress(ModuleHandle("ws2_32.dll"), "WSAStartup") != 0,
+        "a ws2_32 handler resolves");
+  Check(CompanionLoadRequests() == before,
+        "runtime-only handlers never request a companion load");
+  const uint64_t before_ucrt = CompanionLoadRequests();
+  Check(ProcAddress(ModuleHandle("vcruntime140_1.dll"), "__CxxFrameHandler4") != 0,
+        "a vcruntime140_1 handler resolves through the ucrt companion");
+  Check(CompanionLoadRequests() > before_ucrt,
+        "vcruntime140_1 loads its mapped ucrt companion");
+  Check(GetModuleHandleW(L"librecomp_ucrt.dll") != nullptr,
+        "the ucrt companion is loaded for vcruntime140_1");
+  Check(ProcAddress(shell + 1, "SHGetFolderPathA") == 0,
+        "an unaligned module handle is rejected");
+  const gaddr last_slot =
+      region + (recomp::hle::kModuleRegionSize / 0x10000 - 1) * 0x10000;
+  Check(ProcAddress(last_slot, "x") == 0,
+        "a handle past the provided table is rejected");
+  Check(ProcAddress(0, "x") == 0 && ProcAddress(region - 1, "x") == 0,
+        "a handle outside the module region is rejected");
+
+  // The guest-facing kernel32 path must reach the same pseudo handles and
+  // the same lazy companion resolution as a statically bound import.
+  const gaddr load_library = ImportThunk("kernel32.dll", "LoadLibraryA");
+  const gaddr get_module = ImportThunk("kernel32.dll", "GetModuleHandleA");
+  const gaddr get_proc = ImportThunk("kernel32.dll", "GetProcAddress");
+  Check(load_library && get_module && get_proc,
+        "the module API handlers resolve");
+  const gaddr dinput = ModuleHandle("dinput8.dll");
+  WriteStr(kStrVa, "dinput8.dll");
+  Check(uint32_t(CallHandler(load_library, {uint32_t(kStrVa)})) == dinput,
+        "LoadLibraryA returns the dinput8 pseudo handle");
+  WriteStr(kStrVa, "DINPUT8.DLL");
+  Check(uint32_t(CallHandler(get_module, {uint32_t(kStrVa)})) == dinput,
+        "GetModuleHandleA normalizes dinput8.dll");
+  WriteStr(kStrVa, "DirectInput8Create");
+  const uint32_t proc =
+      uint32_t(CallHandler(get_proc, {uint32_t(dinput), uint32_t(kStrVa)}));
+  Check(proc != 0 && proc == ProcAddress(dinput, "DirectInput8Create"),
+        "GetProcAddress resolves a dinput8 companion export");
+  Check(GetModuleHandleW(L"librecomp_dinput8.dll") != nullptr,
+        "the dinput8 companion loaded through the guest API");
+
+  const gaddr h32 = ModuleHandle("d3d8.dll");
+  recomp::g_proc->x64 = true;
+  const gaddr h64 = ModuleHandle("d3d8.dll");
+  recomp::g_proc->x64 = false;
+  Check(h64 > 0xFFFFFFFFull && h64 % 0x10000 == 0 && h64 != h32,
+        "x64 module handles are above 4 GiB, aligned and distinct");
 }
 
 void TestDataFailure() {
@@ -346,10 +541,24 @@ void TestDataFailure() {
 void TestDependency() {
   const std::wstring ready_name = EventName(L"ready2");
   const std::wstring release_name = EventName(L"release2");
+  const std::wstring load_go_name = EventName(L"load_go2");
+  const std::wstring resolve_go_name = EventName(L"resolve_go2");
+  const std::wstring parent_entered_name = EventName(L"parent_entered2");
+  const std::wstring child_entered_name = EventName(L"child_entered2");
   HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, ready_name.c_str());
   HANDLE release = CreateEventW(nullptr, TRUE, FALSE, release_name.c_str());
-  if (!ready || !release) {
+  HANDLE load_go = CreateEventW(nullptr, TRUE, FALSE, load_go_name.c_str());
+  HANDLE resolve_go = CreateEventW(nullptr, TRUE, FALSE, resolve_go_name.c_str());
+  HANDLE parent_entered =
+      CreateEventW(nullptr, FALSE, FALSE, parent_entered_name.c_str());
+  HANDLE child_entered =
+      CreateEventW(nullptr, FALSE, FALSE, child_entered_name.c_str());
+  if (!ready || !release || !load_go || !resolve_go || !parent_entered ||
+      !child_entered) {
     Check(false, "cannot create the dependency fixture events");
+    for (HANDLE event :
+         {ready, release, load_go, resolve_go, parent_entered, child_entered})
+      if (event) CloseHandle(event);
     return;
   }
   SetEventVariable(L"X86RECOMP_HLE_FIXTURE_READY2", ready_name);
@@ -357,10 +566,34 @@ void TestDependency() {
 
   const gaddr parent = ImportThunk("d3d8.dll", "HleFixtureParentHandler");
   Check(parent != 0, "the parent import has a thunk");
-  std::atomic<uint32_t> parent_result{0xFFFFFFFF};
-  std::thread loader([&] { parent_result = CallHandler(parent, {}); });
-  Check(Wait(ready, 15000), "the parent companion reached its DllMain barrier");
+  std::atomic<uint32_t> parent_result{0xFFFFFFFF}, parent_proc{0}, child_proc{0};
+  std::atomic<bool> loader_started{false}, parent_started{false},
+      child_started{false};
+  // All three threads exist before LoadLibrary begins. The parent resolver
+  // waits on the parent host's publication; the child resolver waits on the
+  // managed load gate because the OS already loaded the child as an
+  // implicit dependency but its HLE entry has no managed load yet.
+  std::thread loader([&] {
+    if (!Wait(load_go, 15000)) return;
+    loader_started = true;
+    parent_result = CallHandler(parent, {});
+  });
+  std::thread parent_resolver([&] {
+    if (!Wait(resolve_go, 15000)) return;
+    parent_started = true;
+    SetEvent(parent_entered);
+    parent_proc = ProcAddress(ModuleHandle("d3d8.dll"), "HleFixtureParentHandler");
+  });
+  std::thread child_resolver([&] {
+    if (!Wait(resolve_go, 15000)) return;
+    child_started = true;
+    SetEvent(child_entered);
+    child_proc =
+        ProcAddress(ModuleHandle("d3d9.dll"), "HleFixtureChildHandler");
+  });
 
+  SetEvent(load_go);
+  Check(Wait(ready, 15000), "the parent companion reached its DllMain barrier");
   Check(GetModuleHandleW(L"librecomp_d3d9.dll") != nullptr,
         "the child host is loaded by the parent's import table");
   Check(!ExportRegistered("d3d8.dll", "HleFixtureParentHandler"),
@@ -368,28 +601,60 @@ void TestDependency() {
   Check(!ExportRegistered("d3d9.dll", "HleFixtureChildHandler"),
         "the dependency's handler is staged with the parent");
 
-  std::atomic<bool> child_done{false};
-  std::atomic<uint32_t> child_thunk{0};
-  std::thread child([&] {
-    child_thunk = ProcAddress(ModuleHandle("d3d9.dll"),
-                              "HleFixtureChildHandler");
-    child_done.store(true, std::memory_order_release);
-  });
-  Sleep(250);
-  Check(!child_done.load(std::memory_order_acquire),
-        "a resolver for the dependency waits for the parent's commit");
+  SetEvent(resolve_go);
+  const bool parent_entered_ok = Wait(parent_entered, 15000);
+  const bool child_entered_ok = Wait(child_entered, 15000);
+  Check(parent_entered_ok && child_entered_ok,
+        "both dependency resolvers entered GetProcAddress");
+  const bool parent_waiting =
+      WaitFor([&] { return CompanionWaiters("d3d8.dll") >= 1; });
+  const bool gate_waiting =
+      WaitFor([&] { return CompanionLoadGateWaiters() >= 1; });
+  if (!parent_waiting || !gate_waiting) {
+    std::fprintf(stderr,
+                 "FAIL: dependency resolvers did not wait (parent=%d child=%d "
+                 "parent_waiters=%zu gate=%zu parent_reg=%d child_reg=%d)\n",
+                 parent_entered_ok ? 1 : 0, child_entered_ok ? 1 : 0,
+                 CompanionWaiters("d3d8.dll"), CompanionLoadGateWaiters(),
+                 ExportRegistered("d3d8.dll", "HleFixtureParentHandler") ? 1 : 0,
+                 ExportRegistered("d3d9.dll", "HleFixtureChildHandler") ? 1 : 0);
+  }
+  Check(parent_waiting,
+        "the parent resolver waits for the parent's publication");
+  Check(gate_waiting,
+        "the dependency resolver waits on the managed load gate");
+  Check(!ExportRegistered("d3d8.dll", "HleFixtureParentHandler"),
+        "the parent's handler is still staged while both resolvers wait");
+  Check(!ExportRegistered("d3d9.dll", "HleFixtureChildHandler"),
+        "the dependency's handler is still staged while both resolvers wait");
 
   SetEvent(release);
   loader.join();
-  child.join();
+  parent_resolver.join();
+  child_resolver.join();
+  Check(loader_started && parent_started && child_started,
+        "all dependency threads ran");
   Check(parent_result.load() == 0xD8D8, "the parent handler runs");
-  Check(child_thunk.load() != 0,
+  Check(parent_proc.load() != 0 && parent_proc.load() == parent,
+        "the concurrent parent resolver gets the parent's thunk");
+  Check(child_proc.load() != 0,
         "the implicitly loaded dependency resolves after the commit");
   Check(ExportRegistered("d3d8.dll", "HleFixtureParentHandler") &&
             ExportRegistered("d3d9.dll", "HleFixtureChildHandler"),
         "both parent and dependency registrations are published");
-  Check(CallHandler(child_thunk.load(), {}) == 0xD9D9,
+  Check(CallHandler(parent_proc.load(), {}) == 0xD8D8,
+        "the concurrently resolved parent handler runs");
+  Check(CallHandler(child_proc.load(), {}) == 0xD9D9,
         "the dependency's handler runs");
+
+  const uint64_t before = CompanionLoadRequests();
+  Check(ProcAddress(ModuleHandle("d3d8.dll"), "HleFixtureParentHandler") == parent,
+        "a published parent handler resolves through GetProcAddress");
+  Check(ProcAddress(ModuleHandle("d3d9.dll"), "HleFixtureChildHandler") ==
+            child_proc.load(),
+        "a published dependency handler resolves through GetProcAddress");
+  Check(CompanionLoadRequests() == before,
+        "published dependency handlers never request companion loading");
 
   HMODULE parent_module = GetModuleHandleW(L"librecomp_d3d8.dll");
   Check(parent_module != nullptr, "the parent host module is loaded");
@@ -407,6 +672,10 @@ void TestDependency() {
           "the parent calls into the implicitly loaded child");
   }
 
+  CloseHandle(child_entered);
+  CloseHandle(parent_entered);
+  CloseHandle(resolve_go);
+  CloseHandle(load_go);
   CloseHandle(release);
   CloseHandle(ready);
 }
@@ -428,12 +697,16 @@ void TestRealD3D() {
   // The d3d9 host was loaded implicitly, so its own managed-load entry has
   // not been used yet. Its handlers were published with the d3d8 commit.
   const gaddr module = ModuleHandle("d3d9.dll");
+  const uint64_t before_status = CompanionLoadRequests();
   const gaddr status = ProcAddress(module, "D3DPERF_GetStatus");
   Check(status != 0,
         "Direct3D 9 handlers from an implicit dependency resolve");
+  Check(CompanionLoadRequests() == before_status,
+        "an implicitly loaded dependency does not request another load");
   Check(status && CallHandler(status, {}) == 0,
         "the implicitly loaded Direct3D 9 handler runs");
 
+  const uint64_t before_repeat = CompanionLoadRequests();
   std::vector<uint32_t> results(8, 0);
   RunThreads(8, [&](int i) {
     results[size_t(i)] = ProcAddress(module, "D3DPERF_QueryRepeatFrame");
@@ -441,6 +714,8 @@ void TestRealD3D() {
   bool same = results[0] != 0;
   for (uint32_t r : results) same = same && r == results[0];
   Check(same, "concurrent GetProcAddress calls agree on the d3d9 thunk");
+  Check(CompanionLoadRequests() == before_repeat,
+        "concurrent published-handler lookups never request a load");
 
   const uint64_t before = CompanionLoadRequests();
   RunThreads(4, [&](int slot) {
@@ -538,6 +813,19 @@ void TestRealInput() {
         "the implicit XInput dependency registered its WMI COM factory");
   Check(ProcAddress(ModuleHandle("xinput1_3.dll"), "#2") != 0,
         "XInput handlers from the implicit dependency resolve");
+  const gaddr xinput14 = ModuleHandle("xinput1_4.dll");
+  const gaddr xinput910 = ModuleHandle("xinput9_1_0.dll");
+  Check(xinput14 != 0 && xinput910 != 0,
+        "the XInput 1.4 and 9.1.0 module handles resolve");
+  const uint64_t before_aliases = CompanionLoadRequests();
+  Check(ProcAddress(xinput14, "#2") != 0 &&
+            ProcAddress(xinput14, "XInputGetState") != 0,
+        "XInput 1.4 handlers from the implicit dependency resolve");
+  Check(ProcAddress(xinput910, "#2") != 0 &&
+            ProcAddress(xinput910, "XInputGetCapabilities") != 0,
+        "XInput 9.1.0 handlers from the implicit dependency resolve");
+  Check(CompanionLoadRequests() == before_aliases,
+        "published XInput aliases do not request a load");
 
   const uint64_t before = CompanionLoadRequests();
   RunThreads(4, [&](int slot) {
@@ -559,8 +847,8 @@ int main(int argc, char** argv) {
   if (argc != 2) {
     std::fprintf(stderr,
                  "usage: hle_runtime_fixture "
-                 "<stage|fail-load|data-fail|dep|static-fallback|real-proc|"
-                 "real-d3d|real-audio|real-input>\n");
+                 "<stage|fail-load|data-fail|dep|static-fallback|modules|"
+                 "real-proc|real-d3d|real-audio|real-input>\n");
     return 2;
   }
   if (!SetupGuest()) return 2;
@@ -575,6 +863,8 @@ int main(int argc, char** argv) {
     TestDependency();
   else if (scenario == "static-fallback")
     TestStaticFallback();
+  else if (scenario == "modules")
+    TestModules();
   else if (scenario == "real-proc")
     TestConcurrentProcAddress();
   else if (scenario == "real-d3d")

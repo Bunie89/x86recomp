@@ -8,12 +8,15 @@
 // tests hold a loader or init inside a known state until every competing
 // caller has reached the wait, then release it.
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +34,7 @@ using recomp::hle::detail::KeyedRegistry;
 using recomp::hle::detail::LoadFailure;
 using recomp::hle::detail::LoadResult;
 using recomp::hle::detail::LoadState;
+using recomp::hle::detail::ProvidedDlls;
 
 int g_failures = 0;
 
@@ -94,6 +98,54 @@ void InitC(uint64_t address) {
   g_reentrant_address =
       g_data_for_init->Address({"data.dll", "C"}, 0x1000, 0x10000);
   if (g_reentrant_address == address) ++*g_init_reentries;
+}
+
+void TestProvidedDlls() {
+  const auto& provided = ProvidedDlls();
+  Check(provided.size() >= 20, "the provided DLL table keeps the original names");
+  Check(provided.size() <= 64, "the provided DLL table fits the module region");
+  std::set<std::string> names;
+  for (const auto& dll : provided) {
+    const std::string name = dll.name;
+    const bool normalized =
+        std::all_of(name.begin(), name.end(), [](unsigned char c) {
+          return std::islower(c) || std::isdigit(c) || c == '.' || c == '_';
+        }) &&
+        name.ends_with(".dll");
+    if (!normalized) {
+      std::printf("FAIL: provided DLL name is not normalized: %s\n", dll.name);
+      ++g_failures;
+    }
+    if (!names.insert(name).second) {
+      std::printf("FAIL: duplicate provided DLL name: %s\n", dll.name);
+      ++g_failures;
+    }
+    if (dll.host) {
+      const std::string host = dll.host;
+      Check(host.starts_with("librecomp_") && host.ends_with(".dll"),
+            "companion host names are binary names");
+      Check(CompanionHostFor(name) == dll.host,
+            "guest DLL maps back to its companion host");
+    } else {
+      Check(CompanionHostFor(name) == nullptr,
+            "runtime-only DLL has no companion mapping");
+    }
+  }
+  // Pseudo handles are the table index, so the original twenty names must
+  // stay in place.
+  Check(std::string(provided[0].name) == "kernel32.dll",
+        "kernel32 keeps the first module handle");
+  Check(std::string(provided[19].name) == "xinput1_3.dll",
+        "the original twenty names keep their handles");
+  for (const char* name :
+       {"d3d8.dll", "dinput8.dll", "dsound.dll", "xlive.dll", "xinput1_4.dll",
+        "xinput9_1_0.dll", "ucrtbase.dll", "msvcp140.dll", "vcruntime140.dll",
+        "ws2_32.dll", "shell32.dll", "shlwapi.dll", "wininet.dll", "wintrust.dll",
+        "crypt32.dll", "powrprof.dll", "oleaut32.dll", "vcruntime140_1.dll",
+        "wmvcore.dll", "sdl2.dll", "galaxy64.dll"})
+    Check(names.count(name) == 1, "the audited DLL is in the provided table");
+  Check(CompanionHostFor("not-a-real.dll") == nullptr,
+        "unknown DLLs have no companion");
 }
 
 void TestCompanionMapping() {
@@ -405,6 +457,8 @@ void TestCrossModuleWait() {
   });
   Check(WaitFor([&] { return modules.State("B.dll") == LoadState::kLoading; }),
         "second host is waiting for load gate");
+  Check(WaitFor([&] { return modules.GateWaiters() >= 1; }),
+        "second host is counted on the load gate");
   a_probe.Open();
   a.join();
   b.join();
@@ -733,6 +787,7 @@ void TestDataExports() {
 }  // namespace
 
 int main() {
+  TestProvidedDlls();
   TestCompanionMapping();
   TestConcurrentLoad();
   TestSharedCompanionNames();

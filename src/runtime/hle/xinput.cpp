@@ -368,4 +368,20 @@ static Registrar name_XInputGetState{"xinput1_3.dll", "XInputGetState", 2, &hle_
 static Registrar name_XInputSetState{"xinput1_3.dll", "XInputSetState", 2, &hle_XInputSetState};
 static Registrar name_XInputGetCapabilities{"xinput1_3.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities};
 
+// XInput 1.4 and 9.1.0 export the same implemented entry points. Their
+// module handles are provided, so a dynamically resolved import must find
+// the handlers too; export both the ordinals and the names.
+static Registrar xinput14_ord_state{"xinput1_4.dll", "#2", 2, &hle_XInputGetState};
+static Registrar xinput14_ord_vibration{"xinput1_4.dll", "#3", 2, &hle_XInputSetState};
+static Registrar xinput14_ord_caps{"xinput1_4.dll", "#4", 3, &hle_XInputGetCapabilities};
+static Registrar xinput14_state{"xinput1_4.dll", "XInputGetState", 2, &hle_XInputGetState};
+static Registrar xinput14_vibration{"xinput1_4.dll", "XInputSetState", 2, &hle_XInputSetState};
+static Registrar xinput14_caps{"xinput1_4.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities};
+static Registrar xinput910_ord_state{"xinput9_1_0.dll", "#2", 2, &hle_XInputGetState};
+static Registrar xinput910_ord_vibration{"xinput9_1_0.dll", "#3", 2, &hle_XInputSetState};
+static Registrar xinput910_ord_caps{"xinput9_1_0.dll", "#4", 3, &hle_XInputGetCapabilities};
+static Registrar xinput910_state{"xinput9_1_0.dll", "XInputGetState", 2, &hle_XInputGetState};
+static Registrar xinput910_vibration{"xinput9_1_0.dll", "XInputSetState", 2, &hle_XInputSetState};
+static Registrar xinput910_caps{"xinput9_1_0.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities};
+
 }  // namespace recomp::hle
