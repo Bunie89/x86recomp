@@ -501,3 +501,194 @@ change was made. The next step remains a native-D3D9 replay of the first
 room-shell draw (same bytecode, constants and textures) or a longer
 capture that reaches the outfit room; neither was completed in this
 pass.
+
+## Ninth pass: HLE companion loading and registry concurrency
+
+This pass audited the whole HLE import-resolution lifecycle after the
+eighth pass. The reported `LoadCompanion` race is real. Source inspection
+found equivalent unsynchronised access in the handler, declared-export
+and data-export registries, a pointer-lifetime problem in resolved
+thunks, and call-order-dependent `GetProcAddress` results.
+
+### Confirmed defects
+
+1. **Loading attempt was keyed by guest DLL name.** `LoadCompanion`
+   inserted the guest name into a `tried` set under a mutex, released the
+   mutex, and only then called `LoadLibraryW`. A second caller for the
+   same name saw that loading had been attempted and searched the handler
+   registry before the loading DLL's static initialisers had registered
+   anything. Different guest names that share one host module
+   (`d3d9.dll`, `d3dx9_35.dll`, `d3dx9_42.dll`) could also enter
+   `LoadLibraryW` separately.
+2. **The handler registry was unsynchronised.** `Registry()` was a plain
+   `std::map` written by `Registrar` during companion initialisation and
+   read by `CallThunk`, `AddSlot`, `ImportThunk` and `ProcAddress` with no
+   lock. That is a data race even when registration had already finished,
+   not merely a missing wait.
+3. **A cached handler pointer could be rewritten.** `AddSlot` cached
+   `&it->second`; a later duplicate `Registrar` assigned a new `Def` into
+   the same map node. A resolved thunk could therefore observe only part
+   of the new definition, or a definition that changed between calls.
+4. **The declared-export and data-export registries had the same
+   problem.** `DeclaredExports()` and `DataRegistry()` were plain maps
+   read and written without a lock. `DataAddress` also called its
+   initialiser while holding the allocation mutex, so an initialiser that
+   resolved another data export could deadlock.
+5. **`GetProcAddress` depended on earlier calls.** `ProcAddress` inspected
+   only the handler registry, which is empty until the companion loads.
+   Resolving an implemented export before any import from that companion
+   had been called returned NULL; the same call could succeed later.
+6. **Failed loads had no state or diagnostics.** The `tried` set could not
+   distinguish loaded, loading, failed and unloaded, stored no error, and
+   was keyed by guest name rather than host module.
+
+### Architecture
+
+The state machines now live in `src/runtime/hle/hle_modules.h`, a
+header-only internal header used by both `hle.cpp` and the new unit test.
+Keeping them out of `hle.cpp` lets the test exercise the exact code the
+runtime uses without a guest process.
+
+- **`CompanionModules`** keeps one entry per host module: `Unloaded`,
+  `Loading`, `Loaded` or `Failed`. The first caller transitions to
+  `Loading`, records its thread id, releases the entry lock and calls the
+  loader. Other callers wait on the entry's condition variable until
+  `Loaded` or `Failed`; the handler registry therefore cannot be searched
+  before DllMain and the static initialisers have finished. A call from
+  the loading thread itself returns `InProgress` instead of waiting, so a
+  re-entrant DllMain cannot self-deadlock. A failure stores the Windows
+  error code and path, is reported once by the loader, and is returned to
+  every later caller without retrying.
+- **No lock is held across `LoadLibraryW`.** The entry lock is released
+  before the loader call, and the handler/declared/data registries are
+  separate shared-mutex-protected objects. A companion's static
+  initialisers therefore take only the registry locks they need, never an
+  entry lock or a lock held by the loader thread.
+- **`KeyedRegistry<T>`** publishes immutable definitions with
+  `try_emplace` under a `std::shared_mutex`. `Find` returns a node pointer
+  that stays valid for the process lifetime because entries are never
+  erased or assigned after publication. The first definition for a key
+  wins; a duplicate with a different signature is reported and does not
+  replace it.
+- **`DeclaredExportSet`** uses the same shared-mutex discipline for the
+  advertised export tables.
+- **`DataExports`** publishes immutable definitions separately from
+  per-key placement. Allocation and initialisation are split: the first
+  caller reserves the aligned address and runs `init` without the
+  allocation lock, other callers wait for `init` to finish and receive
+  the same address, and a re-entrant request for the export being
+  initialised returns its address instead of deadlocking. Exhaustion is
+  reported separately from "not a data export", and an exception from
+  `init` still publishes the address before propagating so waiters cannot
+  hang.
+- **`CallThunk`'s fast path is unchanged.** A resolved thunk still does
+  one atomic table load and one atomic `Def` load with no lock. Only an
+  unresolved slot enters `CompanionModules`, and `AddSlot` takes the
+  handler registry's shared lock once when it creates a new thunk.
+- **`ProcAddress` now loads the companion before reporting an export
+  missing**, then rechecks data exports, handlers and declared exports.
+  Resolution no longer depends on whether an earlier import happened to
+  load the module. A failed load is reported with the host module name,
+  path and error code before returning NULL.
+- **Diagnostics**: an unimplemented call from a failed companion names the
+  host module, failure detail and error code; a re-entrant import from a
+  still-loading companion is a named fatal error rather than a hang.
+  Non-Windows builds keep the existing assumption that HLE modules are
+  linked into the process, so there is nothing to load.
+
+### Tests
+
+`hle_modules` (`tests/hle_modules_test.cpp`) drives the loaders and init
+callbacks through gates rather than timing, so each race is reproduced
+with a known state:
+
+- eight callers race for one unloaded host module: one loader runs, the
+  other seven are observed waiting, a handler is invisible until the
+  loader releases, and all eight then resolve it; 1,000 later resolutions
+  do not load again;
+- alternating `d3d9.dll` and `d3dx9_35.dll` callers share one host entry
+  and one loader call;
+- six callers share a failing load, all receive its error code and
+  detail, and later callers are not retried;
+- a loader loads another companion and re-enters its own host: the nested
+  load succeeds and the same-host call reports progress without
+  deadlocking;
+- a handler pointer resolved before another module's initialisation stays
+  identical and valid throughout it;
+- concurrent writers and readers exercise 8,000 handler keys; duplicate
+  insertion is rejected and the first definition is never replaced;
+- 2,000 declared exports are added concurrently and all resolve;
+- a 50-round, eight-thread load stress covers successful, failing and
+  already-settled modules;
+- six callers resolve one data export while its initialiser is held; all
+  receive the same aligned address after one init, a re-entrant request
+  returns the address being initialised, a different export gets a
+  different address, and unknown versus exhausted regions are
+  distinguished.
+
+The standalone test was also run 50 times in a row with no failure.
+
+The complete native Windows x64 suite passed **57/57 in 90.22 s**
+(`build/win64`, RelWithDebInfo, UCRT GCC 16.2.0 for C and Clang 23.1.5
+for C++). `runtime_d3d9_frame_fixture` still passes, including the
+shared-companion sequence where `D3DXLoadSurfaceFromMemory` runs before
+`D3DXCompileShader`. The fixture now also calls
+`GetProcAddress(d3d9.dll, "Direct3DCreate9")` before any d3d9 import and
+calls the returned thunk; returning NULL fails with exit code 69.
+`gpu_frame`, `runtime_filetext_fixture`, `win32_text`, `lift_semantics`,
+`x87_fast`, the HLSL suite and the remaining tests all passed.
+
+### Real-game smoke
+
+The game project was rebuilt against this checkout and run hidden with
+anti-aliasing, anisotropy and ray tracing off and a 60 fps cap.
+
+- A 150 s run with input that entered the intro had no fatal errors,
+  unimplemented imports, companion load failures, watchdog stalls or
+  deadlocks. The D3D9, D3DX9, Bink and platform companions loaded through
+  the new state machine; the only hitch was 2.1 s during the intro
+  transition.
+- A 300 s run using the longer level-transition input produced
+  CPU-active no-frame periods: the watchdog reported 5, 20, 35 and 50 s
+  without a presented frame, then stopped reporting, so presentation
+  resumed. A separate 180 s sample of the same sequence advanced from
+  25 s to 89 s of process CPU time and grew from 882 MB to 1.13 GB of
+  working set throughout the stall. That is level loading and asset
+  work, not a thread waiting in HLE companion loading; there was no
+  fatal error or import failure. The earlier pass already recorded long
+  level loads for this project.
+- A capture-heavy run (one BMP every 120 frames, 1,073 files) produced
+  multi-second capture stalls and one watchdog report while writing
+  them; it resumed and the title frame rendered correctly. Those stalls
+  are attributed to screenshot I/O.
+
+### Performance implications
+
+Resolved HLE calls are unchanged: two atomic loads, no mutex. An
+unresolved import takes the per-module lock, waits at most for the one
+load of that host, then caches the immutable handler in its slot. A
+new/module-resolution call takes one shared handler-registry lock;
+`ProcAddress` may load a companion slightly earlier than before, once,
+which removes the previous call-order dependence rather than adding a
+steady-state cost. No module is loaded twice, and a failed load is not
+retried.
+
+### Remaining limitations
+
+- A failed companion is failed for the process lifetime. There is no
+  retry flag; retrying after the first import call is fatal anyway, and a
+  retry would only make failure reporting less predictable.
+- Companion modules are never unloaded, as before; their registrations
+  and cached `Def` pointers are process-lifetime state.
+- A data export must be registered before the guest's static import is
+  bound. `ImportThunk` deliberately does not load every companion at
+  process start, so a data export supplied only by a not-yet-loaded
+  companion still needs the game project to load it first or declare it.
+  No `DataExport` is used in this repository today.
+- A re-entrant import from the same host during its DllMain, before that
+  handler is registered, is a named fatal error. It cannot be made to
+  work without running guest code under the Windows loader lock.
+- Duplicate handler keys keep the first registration and warn only when
+  the definitions differ; a deliberate alias should use the same function.
+- The Windows watchdog dump still has no host stack backtrace (unchanged
+  by this pass).
