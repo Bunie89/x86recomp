@@ -640,6 +640,11 @@ calls the returned thunk; returning NULL fails with exit code 69.
 `gpu_frame`, `runtime_filetext_fixture`, `win32_text`, `lift_semantics`,
 `x87_fast`, the HLSL suite and the remaining tests all passed.
 
+Hosted run
+[46776801662](https://github.com/Bunie89/x86recomp/actions/runs/46776801662)
+is green at `8a3c556` (54/54 headless; the GPU, window and D3D9 fixtures
+remain local-only and were run above).
+
 ### Real-game smoke
 
 The game project was rebuilt against this checkout and run hidden with
