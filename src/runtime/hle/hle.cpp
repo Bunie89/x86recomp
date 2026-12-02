@@ -105,7 +105,12 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
       return ThunkBase() + uint32_t(i) * kThunkStride;
   if (g_slots.size() >= kMaxSlots) FatalF("thunk region exhausted");
   gaddr thunk = ThunkBase() + uint32_t(g_slots.size()) * kThunkStride;
-  const Def* def = FindHandler(dll, name);
+  // Do not seed a dynamic companion's resolved fast path here.
+  const Def* def = nullptr;
+#if defined(_WIN32)
+  if (!detail::CompanionHostFor(dll))
+#endif
+    def = FindHandler(dll, name);
   g_slots.emplace_back();
   Slot& slot = g_slots.back();
   slot.dll = dll;
@@ -132,20 +137,28 @@ gaddr DataAddress(const std::string& dll, const std::string& name) {
 
 Registrar::Registrar(const char* dll, const char* name, int nargs, Fn fn, bool x64) {
   const Def def{nargs, fn, x64};
-  if (!Handlers().Insert({dll, name}, def)) {
-    const Def* old = FindHandler(dll, name);
-    if (old && (old->nargs != nargs || old->fn != fn || old->x64 != x64))
-      WarnF("hle: duplicate handler %s!%s with a different definition; keeping the first\n",
-            dll, name);
-  }
+  detail::RegistrationBatch::PublishOrStage([key = detail::ExportKey{dll, name}, def] {
+    if (!Handlers().Insert(key, def)) {
+      const Def* old = Handlers().Find(key);
+      if (old && (old->nargs != def.nargs || old->fn != def.fn || old->x64 != def.x64))
+        WarnF("hle: duplicate handler %s!%s with a different definition; keeping the first\n",
+              key.first.c_str(), key.second.c_str());
+    }
+  });
 }
 
 DataExport::DataExport(const char* dll, const char* name, uint32_t size, void (*init)(gaddr)) {
-  DataExportTable().Add({dll, name}, detail::DataDef{size, init});
+  detail::RegistrationBatch::PublishOrStage(
+      [key = detail::ExportKey{dll, name}, def = detail::DataDef{size, init}] {
+        DataExportTable().Add(key, def);
+      });
 }
 
 Exports::Exports(const char* dll, std::initializer_list<const char*> names) {
-  for (const char* n : names) DeclaredExports().Add(dll, n);
+  for (const char* n : names)
+    detail::RegistrationBatch::PublishOrStage([key = detail::ExportKey{dll, n}] {
+      DeclaredExports().Add(key.first, key.second);
+    });
 }
 
 std::string NormaliseDll(std::string dll) {
@@ -208,7 +221,9 @@ detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* 
     }
     std::filesystem::path path(exe);
     path = path.parent_path() / host;
+    detail::RegistrationBatch registrations;
     if (LoadLibraryW(path.c_str())) {
+      registrations.Commit();
       RECOMP_TRACE("hle: loaded companion %s\n", host);
       return true;
     }
@@ -240,10 +255,7 @@ void CallThunk(Ctx& c, gaddr thunk) {
     // registered after AddSlot created this slot but before its first call.
     detail::LoadFailure failure;
     const detail::LoadResult loaded = EnsureCompanion(s->dll, &failure);
-    def = FindHandler(s->dll, s->name);
-    if (def) {
-      const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
-    } else if (loaded == detail::LoadResult::kFailed) {
+    if (loaded == detail::LoadResult::kFailed) {
       const char* host = detail::CompanionHostFor(s->dll);
       FatalF("unimplemented import %s!%s called (return address %08llX): companion %s "
              "failed to load (%s, error %lu)",
@@ -253,8 +265,12 @@ void CallThunk(Ctx& c, gaddr thunk) {
     } else if (loaded == detail::LoadResult::kInProgress) {
       const char* host = detail::CompanionHostFor(s->dll);
       FatalF("unimplemented import %s!%s called (return address %08llX): companion %s is "
-             "still loading on this thread (import called from module initialization)",
+             "not ready (import called during module initialization)",
              s->dll.c_str(), s->name.c_str(), ret, host ? host : "?");
+    }
+    if (detail::Callable(loaded)) {
+      def = FindHandler(s->dll, s->name);
+      if (def) const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
     }
   }
   if (!def) {
@@ -365,16 +381,21 @@ gaddr ProcAddress(gaddr hmodule, const std::string& name) {
   // import already caused the module to load.
   detail::LoadFailure failure;
   const detail::LoadResult loaded = EnsureCompanion(dll, &failure);
-  if (gaddr data = DataAddress(dll, name)) return data;
-  if (FindHandler(dll, name)) return AddSlot(dll, name);
-  if (DeclaredExports().Contains(dll, name))
-    return AddSlot(dll, name);  // a real export; fatal if ever called
+  if (detail::Callable(loaded)) {
+    if (gaddr data = DataAddress(dll, name)) return data;
+    if (FindHandler(dll, name)) return AddSlot(dll, name);
+    if (DeclaredExports().Contains(dll, name))
+      return AddSlot(dll, name);  // a real export; fatal if ever called
+  }
   if (loaded == detail::LoadResult::kFailed) {
     const char* host = detail::CompanionHostFor(dll);
     WarnF("GetProcAddress(%s, %s): companion %s failed to load (%s, error %lu), "
           "returning NULL\n",
           dll.c_str(), name.c_str(), host ? host : "?",
           failure.detail.empty() ? "no detail" : failure.detail.c_str(), failure.code);
+  } else if (loaded == detail::LoadResult::kInProgress) {
+    WarnF("GetProcAddress(%s, %s): companion not ready during module initialization, returning NULL\n",
+          dll.c_str(), name.c_str());
   } else {
     WarnF("GetProcAddress(%s, %s): not implemented, returning NULL\n",
           dll.c_str(), name.c_str());

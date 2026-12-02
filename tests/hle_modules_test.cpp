@@ -286,10 +286,10 @@ void TestReentrantLoad() {
   };
   outer_loader = [&](LoadFailure&) {
     ++outer_calls;
-    // A different companion may be loaded from inside an initialiser.
+    // A new companion must not be loaded under the OS loader lock.
     Check(modules.Load("librecomp_hle_test_inner.dll", inner_loader) ==
-              LoadResult::kLoaded,
-          "nested load of another companion succeeds");
+              LoadResult::kInProgress,
+          "nested load of another companion is refused");
     // Asking for the module that is currently initialising must report
     // progress, not wait for itself.
     ++same_calls;
@@ -302,8 +302,11 @@ void TestReentrantLoad() {
   Check(modules.Load("librecomp_hle_test_outer.dll", outer_loader) ==
             LoadResult::kLoaded,
         "outer companion loads after the re-entrant probe");
-  Check(outer_calls == 1 && inner_calls == 1 && same_calls == 1,
-        "a re-entrant probe does not run a loader twice");
+  Check(outer_calls == 1 && inner_calls == 0 && same_calls == 1,
+        "a re-entrant probe does not run another loader");
+  Check(modules.Load("librecomp_hle_test_inner.dll", inner_loader) ==
+            LoadResult::kLoaded,
+        "the deferred module can be loaded normally later");
   Check(modules.State("librecomp_hle_test_outer.dll") == LoadState::kLoaded,
         "outer module is loaded");
   Check(modules.State("librecomp_hle_test_inner.dll") == LoadState::kLoaded,

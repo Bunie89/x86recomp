@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace recomp::hle::detail {
 
@@ -79,12 +80,44 @@ enum class LoadResult {
   kLoaded,
   kFailed,
   kNoCompanion,
-  kInProgress,  // the calling thread is already loading this host module
+  kInProgress,  // a loader callback must not initiate or wait for another load
 };
 
 struct LoadFailure {
   unsigned long code = 0;
   std::string detail;
+};
+
+inline bool Callable(LoadResult result) {
+  return result == LoadResult::kLoaded || result == LoadResult::kNoCompanion;
+}
+
+// Static initializers run on the LoadLibrary caller's thread. Stage their
+// registry insertions until the OS reports success (including dependencies).
+// Startup/static-linked registrations outside a managed load publish as before.
+class RegistrationBatch {
+ public:
+  RegistrationBatch() : previous_(current_) { current_ = this; }
+  RegistrationBatch(const RegistrationBatch&) = delete;
+  RegistrationBatch& operator=(const RegistrationBatch&) = delete;
+  ~RegistrationBatch() { current_ = previous_; }
+
+  static void PublishOrStage(std::function<void()> publish) {
+    if (current_) current_->pending_.push_back(std::move(publish));
+    else publish();
+  }
+
+  // Called only after LoadLibrary returns a live, retained module handle.
+  void Commit() {
+    current_ = previous_;
+    for (auto& publish : pending_) publish();
+    pending_.clear();
+  }
+
+ private:
+  inline static thread_local RegistrationBatch* current_ = nullptr;
+  RegistrationBatch* previous_;
+  std::vector<std::function<void()>> pending_;
 };
 
 // One load state per host module, shared by every guest DLL name that maps
@@ -107,14 +140,15 @@ class CompanionModules {
           if (failure) *failure = entry->failure;
           return LoadResult::kFailed;
         case LoadState::kUnloaded:
+          // Loading another DLL from a static initializer is unsupported.
+          if (inside_loader_) return LoadResult::kInProgress;
           entry->state = LoadState::kLoading;
           entry->owner = std::this_thread::get_id();
           break;
         case LoadState::kLoading:
-          // A DllMain/static initialiser that reaches another import from
-          // this same host must not wait for itself. Report progress; the
-          // caller can still find handlers registered before the import.
-          if (entry->owner == std::this_thread::get_id())
+          // A different thread could be waiting for the OS loader lock
+          // that this initializer holds. Refuse all unsettled nested loads.
+          if (inside_loader_ || entry->owner == std::this_thread::get_id())
             return LoadResult::kInProgress;
           entry->waiters++;
           entry->cv.wait(lock,
@@ -129,6 +163,14 @@ class CompanionModules {
     LoadFailure load_failure;
     bool ok = false;
     try {
+      struct LoaderScope {
+        LoaderScope() { inside_loader_ = true; }
+        ~LoaderScope() { inside_loader_ = false; }
+      } scope;
+      // Serialize managed OS loads and registration publication, including
+      // implicit dependencies. No registry or entry lock is held. Nested
+      // unsettled requests return above before acquiring this gate.
+      std::lock_guard<std::mutex> load_gate(load_gate_);
       ok = loader(load_failure);
     } catch (const std::exception& e) {
       load_failure.detail = std::string("loader threw: ") + e.what();
@@ -138,11 +180,11 @@ class CompanionModules {
 
     lock.lock();
     entry->state = ok ? LoadState::kLoaded : LoadState::kFailed;
-    entry->failure = load_failure;
+    entry->failure = std::move(load_failure);
     entry->owner = std::thread::id{};
     lock.unlock();
     entry->cv.notify_all();
-    if (!ok && failure) *failure = load_failure;
+    if (!ok && failure) *failure = entry->failure;
     return ok ? LoadResult::kLoaded : LoadResult::kFailed;
   }
 
@@ -182,6 +224,8 @@ class CompanionModules {
     return entry.get();
   }
 
+  inline static thread_local bool inside_loader_ = false;
+  std::mutex load_gate_;
   mutable std::mutex mu_;
   std::map<std::string, std::unique_ptr<Entry>> entries_;
 };
