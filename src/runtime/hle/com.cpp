@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "runtime/hle/hle.h"
+#include "runtime/hle/hle_modules.h"
 #include "runtime/hle/kernel32_state.h"
 #include "runtime/log.h"
 
@@ -152,8 +153,12 @@ bool GuidEq(uint32_t guest_guid, const guest::GUID& g) {
 }
 
 void RegisterCoClass(const guest::GUID& clsid, CreateFn create) {
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  g_classes.emplace_back(clsid, create);
+  // Factories also contain pointers into companion modules. Apply the
+  // same publication barrier as HLE handlers, including implicit loads.
+  hle::detail::RegistrationBatch::PublishOrStage([clsid, create] {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    g_classes.emplace_back(clsid, create);
+  });
 }
 
 CreateFn FindCoClass(uint32_t clsid) {

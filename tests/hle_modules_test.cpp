@@ -313,6 +313,106 @@ void TestReentrantLoad() {
         "nested module is loaded");
 }
 
+void TestPublicationAndFailedLoad() {
+  using recomp::hle::detail::RegistrationBatch;
+  using recomp::hle::detail::Callable;
+  CompanionModules modules;
+  KeyedRegistry<TestDef> handlers;
+  DeclaredExportSet exports;
+  DataExports data;
+  Gate staged, finish;
+  std::atomic<int> bad{0};
+  std::thread first([&] {
+    const auto result = modules.Load("bad.dll", [&](LoadFailure&) {
+      RegistrationBatch batch;
+      RegistrationBatch::PublishOrStage([&] {
+        handlers.Insert({"alias.dll", "Early"}, TestDef{99});
+      });
+      RegistrationBatch::PublishOrStage([&] { exports.Add("alias.dll", "Early"); });
+      RegistrationBatch::PublishOrStage([&] {
+        data.Add({"alias.dll", "Data"}, DataDef{16, nullptr});
+      });
+      staged.Open();
+      finish.Wait();
+      return false; // OS load failed; destroy the pending registrations
+    });
+    if (Callable(result)) ++bad;
+  });
+  staged.Wait();
+  Check(!handlers.Find({"alias.dll", "Early"}) &&
+        !exports.Contains("alias.dll", "Early") &&
+        !data.Contains({"alias.dll", "Data"}),
+        "early registrations are not visible before module initialization");
+  std::thread waiter([&] {
+    const auto result = modules.Load("bad.dll", [&](LoadFailure&) {
+      ++bad;
+      return true;
+    });
+    if (Callable(result) || handlers.Find({"alias.dll", "Early"})) ++bad;
+  });
+  Check(WaitFor([&] { return modules.Waiters("bad.dll") == 1; }),
+        "failed-load caller waits for completion");
+  finish.Open();
+  first.join();
+  waiter.join();
+  Check(bad == 0 && !handlers.Find({"alias.dll", "Early"}) &&
+        !exports.Contains("alias.dll", "Early") &&
+        !data.Contains({"alias.dll", "Data"}),
+        "failed load publishes no handler, declared or data exports");
+
+  Check(modules.Load("good.dll", [&](LoadFailure&) {
+    RegistrationBatch batch;
+    RegistrationBatch::PublishOrStage([&] {
+      handlers.Insert({"alias.dll", "Early"}, TestDef{7});
+    });
+    RegistrationBatch::PublishOrStage([&] { exports.Add("alias.dll", "Early"); });
+    RegistrationBatch::PublishOrStage([&] {
+      data.Add({"alias.dll", "Data"}, DataDef{16, nullptr});
+    });
+    if (handlers.Find({"alias.dll", "Early"})) return false;
+    batch.Commit();
+    return true;
+  }) == LoadResult::kLoaded, "successful load commits registrations");
+  const auto* def = handlers.Find({"alias.dll", "Early"});
+  Check(def && def->nargs == 7 && exports.Contains("alias.dll", "Early") &&
+        data.Contains({"alias.dll", "Data"}),
+        "failed registration cannot poison a later successful dependency");
+}
+
+void TestCrossModuleWait() {
+  CompanionModules modules;
+  Gate a_entered, a_probe;
+  std::atomic<int> bad{0};
+  std::atomic<int> b_calls{0};
+  auto b_loader = [&](LoadFailure&) { ++b_calls; return true; };
+  std::thread a([&] {
+    auto result = modules.Load("A.dll", [&](LoadFailure&) {
+      a_entered.Open();
+      a_probe.Wait();
+      // B's owner is waiting on the managed load gate while A's
+      // initializer would hold the Windows loader lock.
+      if (modules.Load("B.dll", b_loader) != LoadResult::kInProgress)
+        ++bad;
+      if (modules.Load("C.dll", b_loader) != LoadResult::kInProgress)
+        ++bad;
+      return true;
+    });
+    if (result != LoadResult::kLoaded) ++bad;
+  });
+  a_entered.Wait();
+  std::thread b([&] {
+    if (modules.Load("B.dll", b_loader) != LoadResult::kLoaded) ++bad;
+  });
+  Check(WaitFor([&] { return modules.State("B.dll") == LoadState::kLoading; }),
+        "second host is waiting for load gate");
+  a_probe.Open();
+  a.join();
+  b.join();
+  Check(bad == 0 && b_calls == 1, "cross-host initializer cannot deadlock");
+  Check(modules.State("C.dll") == LoadState::kUnloaded,
+        "refused nested load leaves module eligible for a later load");
+}
+
 void TestResolvedDuringInitialization() {
   KeyedRegistry<TestDef> handlers;
   handlers.Insert({"a.dll", "A"}, TestDef{11});
@@ -464,6 +564,44 @@ void TestLoadStress() {
   }
 }
 
+void InitFailure(uint64_t) {
+  ++*g_init_calls;
+  g_init_entered->Open();
+  g_release_init->Wait();
+  throw std::runtime_error("fixture init failed");
+}
+
+void TestFailedDataExport() {
+  DataExports data;
+  const recomp::hle::detail::ExportKey key{"data.dll", "Failed"};
+  std::atomic<int> calls{0}, failures{0}, bad{0};
+  Gate entered, release;
+  g_init_calls = &calls;
+  g_init_entered = &entered;
+  g_release_init = &release;
+  data.Add(key, DataDef{16, &InitFailure});
+  auto resolve = [&] {
+    try {
+      data.Address(key, 0x1000, 0x10000);
+      ++bad;
+    } catch (const std::runtime_error& e) {
+      if (std::string(e.what()) == "fixture init failed") ++failures;
+      else ++bad;
+    } catch (...) { ++bad; }
+  };
+  std::thread first(resolve);
+  entered.Wait();
+  std::thread second(resolve);
+  Check(WaitFor([&] { return data.Waiters(key) == 1; }),
+        "data failure waiter is blocked during initialization");
+  release.Open();
+  first.join();
+  second.join();
+  resolve();
+  Check(calls == 1 && failures == 3 && bad == 0,
+        "all waiters and later callers observe persistent init failure");
+}
+
 void TestDataExports() {
   DataExports data;
   constexpr int kThreads = 6;
@@ -544,11 +682,14 @@ int main() {
   TestSharedCompanionNames();
   TestFailedLoad();
   TestReentrantLoad();
+  TestPublicationAndFailedLoad();
+  TestCrossModuleWait();
   TestResolvedDuringInitialization();
   TestRegistryConcurrency();
   TestDeclaredExportsConcurrency();
   TestLoadStress();
   TestDataExports();
+  TestFailedDataExport();
   if (g_failures) {
     std::printf("%d failure(s)\n", g_failures);
     return 1;

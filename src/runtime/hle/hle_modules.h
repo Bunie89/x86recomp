@@ -11,9 +11,10 @@
 //     static initialisers call Registrar/DataExport/Exports, which take
 //     those locks; holding one while loading would deadlock under the
 //     Windows loader lock.
-//   - The companion entry lock is never held across the loader call for
-//     the same reason, and a call from the loading thread returns
-//     LoadResult::kInProgress instead of waiting (re-entrant DllMain).
+//   - A dedicated load gate serializes managed OS loads and publication.
+//     No per-entry or registry lock spans the loader call. A loader
+//     callback cannot wait for or initiate an unsettled load.
+//   - Constructor registrations are staged until a successful OS load.
 //   - Published definitions are immutable and are never erased, so a
 //     pointer returned by Find stays valid for the process lifetime.
 //   - Lock order is outer container -> per-entry (CompanionModules,
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -311,11 +313,17 @@ class DataExports {
     auto it = placements_.find(key);
     if (it != placements_.end()) {
       Placement& p = it->second;
-      if (p.ready) return p.address;
-      if (p.owner == std::this_thread::get_id()) return p.address;
-      p.waiters++;
-      cv_.wait(lock, [&p] { return p.ready; });
-      p.waiters--;
+      if (!p.complete) {
+        if (p.owner == std::this_thread::get_id()) return p.address;
+        // An initializer cannot wait for a different thread's initializer:
+        // their dependencies can be cyclic. Fail instead of deadlocking.
+        if (inside_initializer_)
+          throw std::runtime_error("cross-thread data export initialization dependency");
+        p.waiters++;
+        cv_.wait(lock, [&p] { return p.complete; });
+        p.waiters--;
+      }
+      if (p.failure) std::rethrow_exception(p.failure);
       return p.address;
     }
 
@@ -340,17 +348,23 @@ class DataExports {
     lock.unlock();
     std::exception_ptr init_failure;
     try {
+      struct InitScope {
+        bool previous = inside_initializer_;
+        InitScope() { inside_initializer_ = true; }
+        ~InitScope() { inside_initializer_ = previous; }
+      } scope;
       if (def->init) def->init(address);
     } catch (...) {
       init_failure = std::current_exception();
     }
     lock.lock();
-    p.ready = true;
+    p.failure = init_failure;
+    p.complete = true;
     p.owner = std::thread::id{};
     lock.unlock();
     cv_.notify_all();
-    // The address is published either way so waiters cannot hang; the
-    // exception still reaches the thread whose init failed.
+    // A failure is permanent for this placement. Every caller observes
+    // the same exception; nobody receives a partially initialized address.
     if (init_failure) std::rethrow_exception(init_failure);
     return address;
   }
@@ -365,11 +379,13 @@ class DataExports {
  private:
   struct Placement {
     uint64_t address = 0;
-    bool ready = false;
+    bool complete = false;
+    std::exception_ptr failure;
     std::thread::id owner;
     size_t waiters = 0;
   };
 
+  inline static thread_local bool inside_initializer_ = false;
   KeyedRegistry<DataDef> definitions_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
