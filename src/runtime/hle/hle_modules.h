@@ -28,7 +28,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -240,19 +239,24 @@ class CompanionModules {
 // Find may return a pointer after releasing the lock: map nodes are
 // stable and no operation erases or assigns an existing value, so the
 // pointer and its contents remain valid for the process lifetime.
+//
+// A plain mutex, not std::shared_mutex: the MinGW/UCRT winpthreads rwlock
+// deadlocks with mixed readers and writers (hle_modules_test reproduces it
+// within minutes, and a minimal map test within seconds), while these
+// registries are not on the resolved-call fast path.
 template <typename T>
 class KeyedRegistry {
  public:
   // False if the key was already present; the first definition wins.
   bool Insert(ExportKey key, T value) {
-    std::unique_lock<std::shared_mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(mu_);
     auto [it, inserted] = values_.try_emplace(std::move(key), std::move(value));
     (void)it;
     return inserted;
   }
 
   const T* Find(const ExportKey& key) const {
-    std::shared_lock<std::shared_mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(mu_);
     auto it = values_.find(key);
     return it == values_.end() ? nullptr : &it->second;
   }
@@ -260,32 +264,32 @@ class KeyedRegistry {
   bool Contains(const ExportKey& key) const { return Find(key) != nullptr; }
 
   size_t Size() const {
-    std::shared_lock<std::shared_mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(mu_);
     return values_.size();
   }
 
  private:
-  mutable std::shared_mutex mu_;
+  mutable std::mutex mu_;
   std::map<ExportKey, T> values_;
 };
 
 // The advertised export tables of provided DLLs, for games that resolve
-// every entry point up front.
+// every entry point up front. Uses the same mutex choice as KeyedRegistry.
 class DeclaredExportSet {
  public:
   void Add(const std::string& dll, const std::string& name) {
-    std::unique_lock<std::shared_mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(mu_);
     names_[dll].insert(name);
   }
 
   bool Contains(const std::string& dll, const std::string& name) const {
-    std::shared_lock<std::shared_mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(mu_);
     auto it = names_.find(dll);
     return it != names_.end() && it->second.count(name) != 0;
   }
 
  private:
-  mutable std::shared_mutex mu_;
+  mutable std::mutex mu_;
   std::map<std::string, std::set<std::string>> names_;
 };
 

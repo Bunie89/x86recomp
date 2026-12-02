@@ -146,6 +146,17 @@ gaddr ModuleHandle(const std::string& dll);
 // Thunk address for dll!name (GetProcAddress); 0 if not implemented.
 gaddr ProcAddress(gaddr hmodule, const std::string& name);
 
+// Diagnostics and tests. ExportRegistered reports whether dll!name is in
+// the published handler, data-export or declared-export table (COM class
+// factories are registered separately). Unlike ImportThunk/ProcAddress it
+// never loads a companion, so it can check what a managed load has actually
+// published.
+bool ExportRegistered(const std::string& dll, const std::string& name);
+// Calls that had to consult companion loading. A resolved import's fast
+// path does not call this: a regression that reintroduces the slow path on
+// every call makes the count grow.
+uint64_t CompanionLoadRequests();
+
 // Thunk address for dll!name whether or not a handler exists (calling an
 // unimplemented one is fatal and names it). Used for COM vtables.
 gaddr ThunkFor(const std::string& dll, const std::string& name);

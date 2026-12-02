@@ -193,6 +193,100 @@ target_link_libraries(hle_modules_test PRIVATE Threads::Threads)
 add_test(NAME hle_modules COMMAND hle_modules_test)
 set_tests_properties(hle_modules PROPERTIES TIMEOUT 120)
 
+if(WIN32)
+  # hle_runtime_fixture: the real Windows loader, not simulated callbacks.
+  # Companion DLLs are built for this test only and written to a separate
+  # directory beside a copy of the fixture executable, so they never shadow
+  # the production companions in bin/. Each scenario runs in a fresh
+  # process:
+  #   stage, fail-load, data-fail, dep, static-fallback: controlled
+  #     companions that block in DllMain, fail after partial registration,
+  #     throw from a data initializer, load a dependency, or are absent so a
+  #     published static handler is used;
+  #   real-proc, real-d3d, real-audio, real-input: concurrent first
+  #     GetProcAddress, and the production d3d8->d3d9, bink->mss32 and
+  #     dinput8->xinput companions in bin/.
+  set(_hle_fixture_stage "${CMAKE_CURRENT_BINARY_DIR}/hle-runtime-staged")
+  file(MAKE_DIRECTORY "${_hle_fixture_stage}")
+
+  function(recomp_add_hle_companion target output_name)
+    add_library(${target} SHARED ${ARGN})
+    target_include_directories(${target} PRIVATE
+      "${PROJECT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/fixture")
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_link_libraries(${target} PRIVATE recomp_runtime)
+    set_target_properties(${target} PROPERTIES
+      OUTPUT_NAME "${output_name}"
+      PREFIX "lib"
+      RUNTIME_OUTPUT_DIRECTORY "${_hle_fixture_stage}"
+      LIBRARY_OUTPUT_DIRECTORY "${_hle_fixture_stage}"
+      ARCHIVE_OUTPUT_DIRECTORY "${_hle_fixture_stage}")
+  endfunction()
+
+  recomp_add_hle_companion(hle_fixture_stage recomp_dbghelp
+    fixture/hle_stage_companion.cpp)
+  recomp_add_hle_companion(hle_fixture_fail recomp_opengl
+    fixture/hle_fail_companion.cpp)
+  recomp_add_hle_companion(hle_fixture_data_fail recomp_xinput
+    fixture/hle_data_fail_companion.cpp)
+  recomp_add_hle_companion(hle_fixture_dep_child recomp_d3d9
+    fixture/hle_dep_child.cpp)
+  recomp_add_hle_companion(hle_fixture_dep_parent recomp_d3d8
+    fixture/hle_dep_parent.cpp)
+  target_link_libraries(hle_fixture_dep_parent PRIVATE hle_fixture_dep_child)
+
+  add_executable(hle_runtime_fixture fixture/hle_runtime_fixture.cpp)
+  target_include_directories(hle_runtime_fixture PRIVATE
+    "${PROJECT_SOURCE_DIR}/src")
+  target_compile_features(hle_runtime_fixture PRIVATE cxx_std_20)
+  target_link_libraries(hle_runtime_fixture PRIVATE recomp_runtime Threads::Threads)
+
+  # The staged executable uses the companions in its own directory (the
+  # runtime resolves companions beside the executable, not on PATH). Copy
+  # it there after every dependency has been built.
+  add_custom_target(hle_runtime_staged ALL
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:hle_runtime_fixture>"
+            "${_hle_fixture_stage}/hle_runtime_fixture.exe"
+    COMMENT "Staging the HLE companion integration fixture")
+  add_dependencies(hle_runtime_staged hle_runtime_fixture hle_fixture_stage
+    hle_fixture_fail hle_fixture_data_fail hle_fixture_dep_parent
+    hle_fixture_dep_child)
+
+  set(_hle_fixture_staged_exe
+      "${_hle_fixture_stage}/hle_runtime_fixture.exe")
+  set(_hle_fixture_path
+      "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
+
+  add_test(NAME hle_runtime_stage
+    COMMAND "${_hle_fixture_staged_exe}" stage)
+  add_test(NAME hle_runtime_fail_load
+    COMMAND "${_hle_fixture_staged_exe}" fail-load)
+  add_test(NAME hle_runtime_dependency
+    COMMAND "${_hle_fixture_staged_exe}" dep)
+  add_test(NAME hle_runtime_static_fallback
+    COMMAND "${_hle_fixture_staged_exe}" static-fallback)
+  add_test(NAME hle_runtime_data_failure
+    COMMAND "${CMAKE_COMMAND}"
+            "-DEXE=${_hle_fixture_staged_exe}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/hle_data_failure_test.cmake")
+  add_test(NAME hle_runtime_real_proc
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> real-proc)
+  add_test(NAME hle_runtime_real_d3d
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> real-d3d)
+  add_test(NAME hle_runtime_real_audio
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> real-audio)
+  add_test(NAME hle_runtime_real_input
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> real-input)
+  set_tests_properties(hle_runtime_stage hle_runtime_fail_load
+    hle_runtime_dependency hle_runtime_static_fallback
+    hle_runtime_data_failure hle_runtime_real_proc
+    hle_runtime_real_d3d hle_runtime_real_audio hle_runtime_real_input
+    PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT_MODIFICATION "${_hle_fixture_path}")
+endif()
+
 # display_modes_test: the display mode list (hle/display_modes.h) for
 # landscape and portrait desktops with a port's extra sizes, and the
 # parser of <ID>_DISPLAY_EXTRA_MODES; portable.

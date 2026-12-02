@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -75,6 +76,10 @@ struct Slot {
 std::mutex g_slots_mu;  // serialises AddSlot
 std::deque<Slot> g_slots;  // under g_slots_mu; stable refs
 
+// How often an import had to go through companion loading (see
+// CompanionLoadRequests). Resolved calls skip this entirely.
+std::atomic<uint64_t> g_companion_load_requests{0};
+
 // CallThunk's view of g_slots, read without a lock (it runs on every
 // import call): index = (thunk - kThunkBase) / kThunkStride. AddSlot
 // stores each pointer with release once its Slot is complete.
@@ -105,12 +110,12 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
       return ThunkBase() + uint32_t(i) * kThunkStride;
   if (g_slots.size() >= kMaxSlots) FatalF("thunk region exhausted");
   gaddr thunk = ThunkBase() + uint32_t(g_slots.size()) * kThunkStride;
-  // Do not seed a dynamic companion's resolved fast path here.
-  const Def* def = nullptr;
-#if defined(_WIN32)
-  if (!detail::CompanionHostFor(dll))
-#endif
-    def = FindHandler(dll, name);
+  // A published definition is complete: a companion stages registration
+  // until its OS load commits, so Find cannot see a module that is still
+  // initializing. Seeding here also keeps a game's own static HLE handler
+  // (for a DLL that also has a shared companion) from being replaced by a
+  // failed companion load on its first call.
+  const Def* def = FindHandler(dll, name);
   g_slots.emplace_back();
   Slot& slot = g_slots.back();
   slot.dll = dll;
@@ -126,9 +131,22 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
 // use), or 0 if dll!name is not one.
 gaddr DataAddress(const std::string& dll, const std::string& name) {
   bool exhausted = false;
-  const gaddr a = DataExportTable().Address(
-      {dll, name}, ThunkBase() + kDataExportOffset,
-      ThunkBase() + kThunkRegionSize - 0x1000, &exhausted);
+  gaddr a = 0;
+  // An initializer failure is permanent for this export and reaches every
+  // caller (DataExports rethrows it). Report it as a fatal error naming the
+  // export instead of letting a C++ exception escape through PE binding or
+  // GetProcAddress, where nothing explains which export failed.
+  try {
+    a = DataExportTable().Address(
+        {dll, name}, ThunkBase() + kDataExportOffset,
+        ThunkBase() + kThunkRegionSize - 0x1000, &exhausted);
+  } catch (const std::exception& e) {
+    FatalF("data export %s!%s: initialization failed: %s", dll.c_str(),
+           name.c_str(), e.what());
+  } catch (...) {
+    FatalF("data export %s!%s: initialization failed: unknown exception",
+           dll.c_str(), name.c_str());
+  }
   if (exhausted) FatalF("data export region exhausted");
   return a;
 }
@@ -172,6 +190,16 @@ std::string NormaliseDll(std::string dll) {
   return dll;
 }
 
+bool ExportRegistered(const std::string& dll, const std::string& name) {
+  const std::string n = NormaliseDll(dll);
+  return FindHandler(n, name) || DataExportTable().Contains({n, name}) ||
+         DeclaredExports().Contains(n, name);
+}
+
+uint64_t CompanionLoadRequests() {
+  return g_companion_load_requests.load(std::memory_order_relaxed);
+}
+
 gaddr ImportThunk(const std::string& dll, const std::string& name) {
   std::string n = NormaliseDll(dll);
   if (gaddr data = DataAddress(n, name)) return data;
@@ -190,6 +218,7 @@ detail::CompanionModules& Companions() {
 // result distinguishes success, failure, no companion and a re-entrant
 // call from the loading thread.
 detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* failure) {
+  g_companion_load_requests.fetch_add(1, std::memory_order_relaxed);
 #if !defined(_WIN32)
   // Elsewhere the HLE modules are linked into the game and their
   // registrars have already run; there is nothing to load.
@@ -255,7 +284,15 @@ void CallThunk(Ctx& c, gaddr thunk) {
     // registered after AddSlot created this slot but before its first call.
     detail::LoadFailure failure;
     const detail::LoadResult loaded = EnsureCompanion(s->dll, &failure);
-    if (loaded == detail::LoadResult::kFailed) {
+    // A handler may already be published: the game's own static HLE module
+    // (for a guest DLL that also has a shared companion), another module
+    // registered under the same name, or a successfully loaded companion.
+    // Such a definition is complete even when the companion load failed or
+    // is still in progress, so use it before reporting that failure.
+    def = FindHandler(s->dll, s->name);
+    if (def) {
+      const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
+    } else if (loaded == detail::LoadResult::kFailed) {
       const char* host = detail::CompanionHostFor(s->dll);
       FatalF("unimplemented import %s!%s called (return address %08llX): companion %s "
              "failed to load (%s, error %lu)",
@@ -267,10 +304,6 @@ void CallThunk(Ctx& c, gaddr thunk) {
       FatalF("unimplemented import %s!%s called (return address %08llX): companion %s is "
              "not ready (import called during module initialization)",
              s->dll.c_str(), s->name.c_str(), ret, host ? host : "?");
-    }
-    if (detail::Callable(loaded)) {
-      def = FindHandler(s->dll, s->name);
-      if (def) const_cast<Slot*>(s)->def.store(def, std::memory_order_release);
     }
   }
   if (!def) {
@@ -381,12 +414,14 @@ gaddr ProcAddress(gaddr hmodule, const std::string& name) {
   // import already caused the module to load.
   detail::LoadFailure failure;
   const detail::LoadResult loaded = EnsureCompanion(dll, &failure);
-  if (detail::Callable(loaded)) {
-    if (gaddr data = DataAddress(dll, name)) return data;
-    if (FindHandler(dll, name)) return AddSlot(dll, name);
-    if (DeclaredExports().Contains(dll, name))
-      return AddSlot(dll, name);  // a real export; fatal if ever called
-  }
+  // Published definitions are complete even if the companion failed or is
+  // still loading: a game may provide its own static handler for a DLL
+  // that also has a shared companion. Check them before reporting the
+  // companion state, as CallThunk does.
+  if (gaddr data = DataAddress(dll, name)) return data;
+  if (FindHandler(dll, name)) return AddSlot(dll, name);
+  if (DeclaredExports().Contains(dll, name))
+    return AddSlot(dll, name);  // a real export; fatal if ever called
   if (loaded == detail::LoadResult::kFailed) {
     const char* host = detail::CompanionHostFor(dll);
     WarnF("GetProcAddress(%s, %s): companion %s failed to load (%s, error %lu), "
