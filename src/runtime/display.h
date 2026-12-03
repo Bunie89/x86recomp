@@ -14,5 +14,6 @@ namespace recomp {
 // outputs). Does not change when the game switches modes. Main thread;
 // brings up SDL video if needed.
 void DesktopSize(int* w, int* h);
+uint32_t DesktopRefreshRate();
 
 }  // namespace recomp

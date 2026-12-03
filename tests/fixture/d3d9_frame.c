@@ -94,6 +94,9 @@ static void TestReadback(IDirect3DDevice9* device) {
 // D3D9 advertises READ_SCANLINE. The status must change over time: a
 // constant {0, 0} makes a vblank wait spin forever.
 static void TestRasterStatus(IDirect3DDevice9* device) {
+  D3DRASTER_STATUS invalid = {0, 0};
+  if (device->lpVtbl->GetRasterStatus(device, 1, &invalid) != D3DERR_INVALIDCALL)
+    ExitProcess(71);
   bool moved = false;
   for (int i = 0; i < 20; i++) {
     D3DRASTER_STATUS status = {0, 0};

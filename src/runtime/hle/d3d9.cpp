@@ -109,20 +109,30 @@ bool IsDisplayFormat(uint32_t f) {
   return f == D3DFMT_X8R8G8B8 || f == D3DFMT_R5G6B5;
 }
 
-// A synthetic 60 Hz raster: a short vertical blank at the end of each
-// 16.67 ms period. The backend does not expose the display's scanline, but
+// Synthetic raster with a short vertical blank at the end of each
+// refresh period. The backend does not expose the display's scanline, but
 // a game that trusts READ_SCANLINE must still see InVBlank change instead
 // of spinning on a constant zero.
-guest::D3DRASTER_STATUS RasterStatus(uint32_t height) {
-  constexpr uint64_t kPeriodNs = 16666667;
-  constexpr uint64_t kVBlankNs = 800000;  // about 0.8 ms
-  const uint64_t phase = platform::MonotonicNs() % kPeriodNs;
-  if (phase >= kPeriodNs - kVBlankNs) return {1, 0};
+constexpr guest::D3DRASTER_STATUS RasterStatusAt(uint32_t height, uint32_t hz, uint64_t ns) {
+  // Split off whole seconds before multiplying to avoid overflow.
+  const uint64_t phase = ((ns % 1000000000) * hz) % 1000000000;
+  constexpr uint64_t kActive = 950000000;  // final 5% is vertical blank
+  if (phase >= kActive) return {1, 0};
   const uint32_t lines = std::max(1u, height);
-  const uint32_t active = uint32_t(phase);
-  const uint32_t line = uint32_t(uint64_t(active) * lines /
-                                 (kPeriodNs - kVBlankNs));
-  return {0, std::min(line, lines - 1)};
+  return {0, uint32_t(phase * lines / kActive)};
+}
+
+static_assert(RasterStatusAt(100, 120, 8000000).InVBlank);
+static_assert(!RasterStatusAt(100, 60, 8000000).InVBlank);
+static_assert(RasterStatusAt(100, 120, 25000000).ScanLine == 0);
+
+uint32_t RefreshRate(const D3DPRESENT_PARAMETERS& pp) {
+  if (!pp.Windowed && pp.FullScreen_RefreshRateInHz) return pp.FullScreen_RefreshRateInHz;
+  return DesktopRefreshRate();
+}
+
+guest::D3DRASTER_STATUS RasterStatus(const D3DPRESENT_PARAMETERS& pp) {
+  return RasterStatusAt(pp.BackBufferHeight, RefreshRate(pp), platform::MonotonicNs());
 }
 
 D3DCAPS9 Caps() {
@@ -530,10 +540,10 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::GetAdapterIdentifier", D3D9_GetAdapterIdentif
   return D3D_OK;
 }
 
-void FillMode(D3DDISPLAYMODE* m, int w, int h, uint32_t fmt) {
+void FillMode(D3DDISPLAYMODE* m, int w, int h, uint32_t fmt, uint32_t hz = 0) {
   m->Width = UINT(w);
   m->Height = UINT(h);
-  m->RefreshRate = 60;
+  m->RefreshRate = hz ? hz : DesktopRefreshRate();
   m->Format = fmt;
 }
 
@@ -733,7 +743,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetDisplayMode", D3DDev9_GetDisplayMode
   if (Arg(c, 1) != 0) return D3DERR_INVALIDCALL;
   int w = int(d->pp.BackBufferWidth), h = int(d->pp.BackBufferHeight);
   if (d->pp.Windowed) DesktopSize(&w, &h);
-  FillMode(G<D3DDISPLAYMODE>(Arg(c, 2)), w, h, D3DFMT_X8R8G8B8);
+  FillMode(G<D3DDISPLAYMODE>(Arg(c, 2)), w, h, D3DFMT_X8R8G8B8, RefreshRate(d->pp));
   return D3D_OK;
 }
 
@@ -899,7 +909,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetBackBuffer", D3DSwap9_GetBackBuff
 HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetRasterStatus", D3DSwap9_GetRasterStatus, 2) {
   if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
   Device* d = SwapDev(c);
-  *G<D3DRASTER_STATUS>(Arg(c, 1)) = RasterStatus(d->pp.BackBufferHeight);
+  *G<D3DRASTER_STATUS>(Arg(c, 1)) = RasterStatus(d->pp);
   return D3D_OK;
 }
 
@@ -907,7 +917,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetDisplayMode", D3DSwap9_GetDisplay
   Device* d = SwapDev(c);
   int w = int(d->pp.BackBufferWidth), h = int(d->pp.BackBufferHeight);
   if (d->pp.Windowed) DesktopSize(&w, &h);
-  FillMode(G<D3DDISPLAYMODE>(Arg(c, 1)), w, h, D3DFMT_X8R8G8B8);
+  FillMode(G<D3DDISPLAYMODE>(Arg(c, 1)), w, h, D3DFMT_X8R8G8B8, RefreshRate(d->pp));
   return D3D_OK;
 }
 
@@ -924,9 +934,9 @@ HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetPresentParameters", D3DSwap9_GetP
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetRasterStatus", D3DDev9_GetRasterStatus, 3) {
-  if (!Arg(c, 2)) return D3DERR_INVALIDCALL;
+  if (Arg(c, 1) || !Arg(c, 2)) return D3DERR_INVALIDCALL;
   Device* d = Dev(c);
-  *G<D3DRASTER_STATUS>(Arg(c, 2)) = RasterStatus(d->pp.BackBufferHeight);
+  *G<D3DRASTER_STATUS>(Arg(c, 2)) = RasterStatus(d->pp);
   return D3D_OK;
 }
 

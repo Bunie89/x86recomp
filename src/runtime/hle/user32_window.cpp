@@ -857,6 +857,8 @@ void SetMainThread() { g_main_thread_id = std::this_thread::get_id(); }
 
 bool OnMainThread() { return std::this_thread::get_id() == g_main_thread_id; }
 
+static std::atomic<uint32_t> g_desktop_refresh_rate{60};
+
 void EnsureSdlVideo() {
   if (g_sdl_up) return;
   if (!OnMainThread()) FatalF("SDL video requested off the main thread");
@@ -864,15 +866,18 @@ void EnsureSdlVideo() {
   // Leave SIGINT/SIGTERM alone: SDL would turn them into quit events the
   // game may ignore, making the process hard to stop.
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-  // A game that destroys its only window and makes another (GTA IV probes
-  // Direct3D with a temporary one) must not get a quit request for it;
+  // A game that uses a temporary window to probe Direct3D must not get
+  // a quit request when it destroys that window;
   // closing a window still asks through SDL_EVENT_WINDOW_CLOSE_REQUESTED.
   SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
   // macOS: GameConfig::mac_fullscreen_space.
   SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, Game().mac_fullscreen_space ? "1" : "0");
   if (!SDL_Init(SDL_INIT_VIDEO)) FatalF("SDL_Init: %s", SDL_GetError());
   g_sdl_up = true;
+  g_desktop_refresh_rate.store(60, std::memory_order_relaxed);
   if (const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+    if (m->refresh_rate >= 1 && m->refresh_rate <= 1000)
+      g_desktop_refresh_rate.store(uint32_t(std::lround(m->refresh_rate)), std::memory_order_relaxed);
     // Games see pixels: a scaled desktop (Wayland, macOS) reports points.
     const float d = m->pixel_density > 0 ? m->pixel_density : 1.0f;
     g_desktop_density = d;
@@ -886,6 +891,11 @@ void EnsureSdlVideo() {
       std::swap(g_display_w, g_display_h);
     }
   }
+}
+
+uint32_t DesktopRefreshRate() {
+  if (OnMainThread()) EnsureSdlVideo();
+  return g_desktop_refresh_rate.load(std::memory_order_relaxed);
 }
 
 void DesktopSize(int* w, int* h) {
