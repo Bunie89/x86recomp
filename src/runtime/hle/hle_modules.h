@@ -330,6 +330,13 @@ class KeyedRegistry {
     return values_.size();
   }
 
+  std::vector<ExportKey> Keys() const {
+    std::lock_guard lock(mu_);
+    std::vector<ExportKey> keys;
+    for (const auto& [key, value] : values_) keys.push_back(key);
+    return keys;
+  }
+
  private:
   mutable std::mutex mu_;
   std::map<ExportKey, T> values_;
@@ -348,6 +355,14 @@ class DeclaredExportSet {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = names_.find(dll);
     return it != names_.end() && it->second.count(name) != 0;
+  }
+
+  std::vector<ExportKey> Keys() const {
+    std::lock_guard lock(mu_);
+    std::vector<ExportKey> keys;
+    for (const auto& [dll, names] : names_)
+      for (const auto& name : names) keys.emplace_back(dll, name);
+    return keys;
   }
 
  private:
@@ -370,6 +385,7 @@ class DataExports {
   void Add(const ExportKey& key, DataDef def) { definitions_.Insert(key, def); }
 
   bool Contains(const ExportKey& key) const { return definitions_.Contains(key); }
+  std::vector<ExportKey> Keys() const { return definitions_.Keys(); }
 
   // 0 means "not a data export" or "region exhausted"; `exhausted`
   // distinguishes them. `limit` is one past the last usable byte.

@@ -139,6 +139,9 @@ void AttachExeImports(Ctx& c);
 
 // "KERNEL32.dll", "C:\x\Foo" -> "kernel32.dll", "foo.dll".
 std::string NormaliseDll(std::string dll);
+// Build-time inventory of this runtime's actual registrations. On
+// Windows, load installed HLE companions before taking the inventory.
+bool WriteManifest(const std::string& path, std::string& error);
 
 // Called by Dispatch for any address in the thunk region.
 void CallThunk(Ctx& c, gaddr thunk);

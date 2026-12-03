@@ -9,6 +9,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <typeinfo>
@@ -264,6 +265,40 @@ detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* 
     return false;
   }, failure);
 #endif
+}
+
+bool WriteManifest(const std::string& path, std::string& error) {
+  std::map<detail::ExportKey, const char*> exports;
+  for (const auto& dll : detail::ProvidedDlls()) {
+    if (dll.host) {
+      detail::LoadFailure failure;
+      if (EnsureCompanion(dll.name, &failure) == detail::LoadResult::kFailed) {
+        // An absent optional companion contributes no handlers. If the
+        // file exists but its dependencies are broken, fail generation.
+        std::error_code ec;
+        if (failure.code != 126 || std::filesystem::exists(failure.detail, ec) || ec) {
+          error = std::string("could not load ") + dll.host + ": " + failure.detail;
+          return false;
+        }
+      }
+    }
+    exports[{dll.name, ""}] = "provided-only";
+  }
+  for (const auto& key : DeclaredExports().Keys()) exports[key] = "declared";
+  for (const auto& key : Handlers().Keys())
+    exports[key] = Handlers().Find(key)->x64 ? "handler-x86-x64" : "handler-x86";
+  for (const auto& key : DataExportTable().Keys()) exports[key] = "data";
+  std::ofstream out(path, std::ios::binary);
+  out << "recomp-hle-manifest\t1\n";
+  for (const auto& [key, status] : exports) {
+    const char* host = detail::CompanionHostFor(key.first);
+    out << key.first << '\t' << key.second << '\t' << status << '\t'
+        << (host ? host : "") << '\n';
+  }
+  out.close();
+  if (out) return true;
+  error = "could not write " + path;
+  return false;
 }
 
 void CallThunk(Ctx& c, gaddr thunk) {

@@ -533,6 +533,14 @@ if(WIN32)
       ONLY entry 00401000 IMPORT_LIBS "-luser32;-ld3d9;-ld3dx9_35"
       LAUNCHER d3d9_frame_launcher.cpp)
     set_tests_properties(runtime_d3d9_frame_fixture PROPERTIES TIMEOUT 30)
+    if(TARGET recomp_compat)
+      add_test(NAME compat_imports
+        COMMAND "${CMAKE_COMMAND}"
+          "-DCOMPAT=$<TARGET_FILE:recomp_compat>"
+          "-DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/fixture-d3d9_frame/d3d9_frame.exe"
+          "-DMANIFEST=${CMAKE_BINARY_DIR}/hle-manifest.tsv"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/compat_imports.cmake")
+    endif()
   else()
     message(STATUS "runtime_fixture: i686-w64-mingw32-gcc not found; tests skipped")
   endif()

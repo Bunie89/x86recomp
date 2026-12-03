@@ -456,6 +456,29 @@ else()
 endif()
 target_include_directories(recomp_dbghelp PRIVATE "${RECOMP_LLVM_ROOT}/include")
 
+if(PROJECT_IS_TOP_LEVEL AND NOT RECOMP_IOS AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(recomp_compat tools/compat/main.cpp)
+  target_link_libraries(recomp_compat PRIVATE recomp_runtime)
+  set(_compat_companions recomp_d3d7 recomp_d3d8 recomp_d3d9 recomp_dbghelp
+    recomp_dinput8 recomp_online recomp_opengl recomp_sdl2 recomp_ucrt recomp_xinput recomp_xlive)
+  if(FFMPEG_FOUND)
+    list(APPEND _compat_companions recomp_bink recomp_dsound recomp_mss32 recomp_wmvcore)
+  endif()
+  if(WIN32)
+    # The normal HLE loader finds the companion DLLs beside the tool.
+    add_dependencies(recomp_compat ${_compat_companions})
+  else()
+    if(NOT APPLE)
+      target_link_options(recomp_compat PRIVATE -Wl,--no-as-needed)
+    endif()
+    target_link_libraries(recomp_compat PRIVATE ${_compat_companions})
+  endif()
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hle-manifest.tsv"
+    COMMAND recomp_compat --write-hle-manifest "${CMAKE_CURRENT_BINARY_DIR}/hle-manifest.tsv"
+    DEPENDS recomp_compat ${_compat_companions} VERBATIM)
+  add_custom_target(recomp_hle_manifest ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/hle-manifest.tsv")
+endif()
+
 set(RECOMP_PGO "" CACHE STRING "Lifted code PGO: empty, generate, or a .profdata path")
 # ThinLTO across the lifted files: a game's thousands of tiny functions
 # (accessors, vector maths) are then inlined into callers in other files,

@@ -1,10 +1,22 @@
 # Automatic game compatibility analyzer
 
-This is a feasibility design for a pre-recompilation report. It does not
-change the shipping runtime: the analyzer runs at build time, on the
-guest image and the project's symbol inputs, and reports what the runtime
-would need. It must stay game-agnostic; a game project supplies paths and
-overrides, never checks inside shared code.
+The first stage reports static PE imports against the HLE registrations
+in a standalone host build. A normal build produces `hle-manifest.tsv`;
+to regenerate it or analyze an image:
+
+```text
+recomp_compat --write-hle-manifest hle-manifest.tsv
+recomp_compat --exe input.exe --hle-manifest hle-manifest.tsv
+```
+
+Exit status is 0 if all ordinary static imports have registrations for
+the guest's architecture, 1 if some do not, and 2 on usage or input error.
+The tool distinguishes named and ordinal imports, data exports, registered
+handlers, and declared-only exports. Its inventory comes from the live
+registrars in the runtime and built companions. A registered handler may
+still reject arguments or implement only part of an API. Delay imports
+are flagged separately; dynamically resolved exports, project-provided
+handlers, and transitive imports are outside this report.
 
 ## What can be decided statically
 
@@ -23,20 +35,17 @@ timing, or GPU use is compatible.
 
 ## Proposed pieces
 
-### 1. A machine-readable HLE manifest
+### 1. Machine-readable HLE manifest (implemented)
 
-The runtime already owns the authoritative list in
-`detail::ProvidedDlls()` and the registrar tables. Add a build step (or a
-`recomp_runtime --hle-manifest` mode) that emits:
+The first line is `recomp-hle-manifest<TAB>1`, followed by:
 
 ```text
-dll<TAB>guest name<TAB>host companion<TAB>ordinal<TAB>export<TAB>status
+dll<TAB>export (name or #ordinal)<TAB>status<TAB>host companion
 ```
 
-Status is `implemented`, `declared`, `data`, or `provided-only`. The
-manifest is generated from the same registration code the runtime uses,
-so it cannot drift from the handlers. The analyzer never needs to parse
-`src/runtime/hle` text.
+Status is `handler-x86`, `handler-x86-x64`, `declared`, `data`, or
+`provided-only`; the last has an empty export field. The optional
+companion column identifies the runtime's mapped DLL.
 
 ### 2. Lift report as data
 
