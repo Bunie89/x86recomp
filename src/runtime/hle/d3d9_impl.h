@@ -245,8 +245,13 @@ struct SharedHeapUser {
   ~SharedHeapUser();
 };
 
+struct StateBlock;
+
 struct Device final : com::Tagged<com::TagOf("d3d9.Device")> {
   uint32_t d3d = 0;  // IDirect3D9 guest pointer
+  // The snapshot BeginStateBlock took, until EndStateBlock: state calls in
+  // between are recorded by comparing the device with it.
+  std::shared_ptr<StateBlock> recording;
   guest::D3DDEVICE_CREATION_PARAMETERS creation{};
   guest::D3DPRESENT_PARAMETERS pp{};
   uint32_t hwnd = 0;

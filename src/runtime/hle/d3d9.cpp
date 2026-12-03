@@ -427,6 +427,10 @@ void UnbindAll(Device& d) {
   Bind(d.ps, 0);
 }
 
+}  // namespace
+
+// Defined outside the anonymous namespace: Device holds a recording
+// snapshot of it (d3d9_impl.h).
 struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   uint32_t device = 0;
   uint32_t type = 1;  // D3DSBT_ALL
@@ -438,15 +442,31 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   Slot<VertexDecl> decl;
   Slot<Shader> vs, ps;
   uint32_t fvf = 0;
-  D3DVIEWPORT9 viewport{};
-  D3DRECT scissor{};
+  guest::D3DVIEWPORT9 viewport{};
+  guest::D3DRECT scissor{};
   std::map<uint32_t, std::array<float, 16>> transforms;
   gfx::Material material{};
   std::map<uint32_t, Device::LightState> lights;
   float clip_planes[6][4]{};
   float vs_f[256][4]{}, ps_f[224][4]{};
   int32_t vs_i[16][4]{}, ps_i[16][4]{};
-  BOOL vs_b[16]{}, ps_b[16]{};
+  guest::BOOL vs_b[16]{}, ps_b[16]{};
+  // A block from BeginStateBlock/EndStateBlock: only what changed while
+  // recording is applied. Textures, streams, indices, declarations,
+  // shaders, transforms, lights, clip planes and constants carry a bit or
+  // an entry each; the members above hold the values recorded.
+  bool recorded = false;
+  uint64_t rs_mask[4]{};
+  uint64_t ss_mask[20]{};
+  uint64_t tss_mask[8]{};
+  uint32_t texture_mask = 0;
+  uint16_t stream_mask = 0;
+  bool has_indices = false, has_decl = false, has_vs = false, has_ps = false;
+  bool has_fvf = false, has_viewport = false, has_scissor = false;
+  bool has_material = false;
+  uint16_t clip_mask = 0;
+  uint64_t vs_f_mask[4]{}, ps_f_mask[4]{};
+  uint16_t vs_i_mask = 0, ps_i_mask = 0, vs_b_mask = 0, ps_b_mask = 0;
 
   bool All() const { return type == 1; }
   bool Pixel() const { return type != 3; }
@@ -510,6 +530,7 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   }
 
   void Capture(const Device& d) {
+    recorded = false;
     CopyValues(*this, d);
     CopyBindings(*this, d);
     for (auto& [index, state] : lights) {
@@ -519,7 +540,203 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     rs = d.rs;
   }
 
+  // Records what changed between the snapshot `before` and the device now.
+  // A state set and set back during recording is absent: replaying that
+  // sequence leaves the same value.
+  void CaptureDiff(const Device& d, const StateBlock& before) {
+    StateBlock after;
+    after.type = 1;
+    after.Capture(d);
+    recorded = true;
+    type = 1;
+    for (uint32_t i = 0; i < 256; ++i)
+      if (after.rs[i] != before.rs[i]) {
+        rs.v[i] = after.rs[i];
+        rs_mask[i >> 6] |= 1ull << (i & 63);
+      }
+    for (uint32_t s = 0; s < std::size(ss); ++s)
+      for (uint32_t t = 0; t < std::size(ss[s]); ++t)
+        if (after.ss[s][t] != before.ss[s][t]) {
+          ss[s][t] = after.ss[s][t];
+          ss_mask[s] |= 1ull << t;
+        }
+    for (uint32_t s = 0; s < std::size(tss); ++s)
+      for (uint32_t t = 0; t < std::size(tss[s]); ++t)
+        if (after.tss[s][t] != before.tss[s][t]) {
+          tss[s][t] = after.tss[s][t];
+          tss_mask[s] |= 1ull << t;
+        }
+    for (uint32_t i = 0; i < std::size(textures); ++i)
+      if (after.textures[i].guest != before.textures[i].guest) {
+        texture_mask |= 1u << i;
+        Bind(textures[i], after.textures[i].guest);
+      }
+    for (uint32_t i = 0; i < std::size(streams); ++i) {
+      auto& to = streams[i];
+      const auto& from = after.streams[i];
+      const auto& old = before.streams[i];
+      if (from.buffer.guest == old.buffer.guest && from.offset == old.offset &&
+          from.stride == old.stride && from.freq == old.freq)
+        continue;
+      stream_mask |= uint16_t(1u << i);
+      Bind(to.buffer, from.buffer.guest);
+      to.offset = from.offset;
+      to.stride = from.stride;
+      to.freq = from.freq;
+    }
+    if (after.indices.guest != before.indices.guest) {
+      has_indices = true;
+      Bind(indices, after.indices.guest);
+    }
+    if (after.decl.guest != before.decl.guest) {
+      has_decl = true;
+      Bind(decl, after.decl.guest);
+    }
+    if (after.vs.guest != before.vs.guest) {
+      has_vs = true;
+      Bind(vs, after.vs.guest);
+    }
+    if (after.ps.guest != before.ps.guest) {
+      has_ps = true;
+      Bind(ps, after.ps.guest);
+    }
+    if (after.fvf != before.fvf) {
+      has_fvf = true;
+      fvf = after.fvf;
+    }
+    if (std::memcmp(&after.viewport, &before.viewport, sizeof viewport) != 0) {
+      has_viewport = true;
+      viewport = after.viewport;
+    }
+    if (std::memcmp(&after.scissor, &before.scissor, sizeof scissor) != 0) {
+      has_scissor = true;
+      scissor = after.scissor;
+    }
+    for (const auto& [index, matrix] : after.transforms) {
+      const auto old = before.transforms.find(index);
+      if (old == before.transforms.end() || old->second != matrix)
+        transforms[index] = matrix;
+    }
+    if (std::memcmp(&after.material, &before.material, sizeof material) != 0) {
+      has_material = true;
+      material = after.material;
+    }
+    for (const auto& [index, state] : after.lights) {
+      const auto old = before.lights.find(index);
+      if (old == before.lights.end() || old->second.enabled != state.enabled ||
+          std::memcmp(&old->second.light, &state.light, sizeof state.light) != 0)
+        lights[index] = state;
+    }
+    for (uint32_t i = 0; i < std::size(clip_planes); ++i)
+      if (std::memcmp(after.clip_planes[i], before.clip_planes[i], sizeof clip_planes[i]) != 0) {
+        clip_mask |= uint16_t(1u << i);
+        std::memcpy(clip_planes[i], after.clip_planes[i], sizeof clip_planes[i]);
+      }
+    for (uint32_t i = 0; i < std::size(vs_f); ++i)
+      if (std::memcmp(after.vs_f[i], before.vs_f[i], sizeof vs_f[i]) != 0) {
+        vs_f_mask[i >> 6] |= 1ull << (i & 63);
+        std::memcpy(vs_f[i], after.vs_f[i], sizeof vs_f[i]);
+      }
+    for (uint32_t i = 0; i < std::size(ps_f); ++i)
+      if (std::memcmp(after.ps_f[i], before.ps_f[i], sizeof ps_f[i]) != 0) {
+        ps_f_mask[i >> 6] |= 1ull << (i & 63);
+        std::memcpy(ps_f[i], after.ps_f[i], sizeof ps_f[i]);
+      }
+    for (uint32_t i = 0; i < std::size(vs_i); ++i)
+      if (std::memcmp(after.vs_i[i], before.vs_i[i], sizeof vs_i[i]) != 0) {
+        vs_i_mask |= uint16_t(1u << i);
+        std::memcpy(vs_i[i], after.vs_i[i], sizeof vs_i[i]);
+      }
+    for (uint32_t i = 0; i < std::size(ps_i); ++i)
+      if (std::memcmp(after.ps_i[i], before.ps_i[i], sizeof ps_i[i]) != 0) {
+        ps_i_mask |= uint16_t(1u << i);
+        std::memcpy(ps_i[i], after.ps_i[i], sizeof ps_i[i]);
+      }
+    for (uint32_t i = 0; i < std::size(vs_b); ++i)
+      if (after.vs_b[i] != before.vs_b[i]) {
+        vs_b_mask |= uint16_t(1u << i);
+        vs_b[i] = after.vs_b[i];
+      }
+    for (uint32_t i = 0; i < std::size(ps_b); ++i)
+      if (after.ps_b[i] != before.ps_b[i]) {
+        ps_b_mask |= uint16_t(1u << i);
+        ps_b[i] = after.ps_b[i];
+      }
+    after.Unbind();  // the snapshot's references; this block has its own
+  }
+
+  void ApplyRecorded(Device& d) {
+    for (uint32_t i = 0; i < 256; ++i)
+      if (rs_mask[i >> 6] & (1ull << (i & 63))) d.rs.Set(i, rs[i]);
+    for (uint32_t s = 0; s < std::size(ss); ++s) {
+      if (!ss_mask[s]) continue;
+      for (uint32_t t = 0; t < std::size(ss[s]); ++t)
+        if (ss_mask[s] & (1ull << t)) d.ss[s][t] = ss[s][t];
+      d.ss_version[s] = ++d.ss_serial;
+    }
+    for (uint32_t s = 0; s < std::size(tss); ++s)
+      for (uint32_t t = 0; t < std::size(tss[s]); ++t)
+        if (tss_mask[s] & (1ull << t)) d.tss[s][t] = tss[s][t];
+    for (uint32_t i = 0; i < std::size(textures); ++i)
+      if (texture_mask & (1u << i)) Bind(d.textures[i], textures[i].guest);
+    for (uint32_t i = 0; i < std::size(streams); ++i) {
+      if (!(stream_mask & (1u << i))) continue;
+      Bind(d.streams[i].buffer, streams[i].buffer.guest);
+      d.streams[i].offset = streams[i].offset;
+      d.streams[i].stride = streams[i].stride;
+      d.streams[i].freq = streams[i].freq;
+    }
+    if (has_indices) Bind(d.indices, indices.guest);
+    if (has_decl) Bind(d.decl, decl.guest);
+    if (has_vs) Bind(d.vs, vs.guest);
+    if (has_ps) Bind(d.ps, ps.guest);
+    if (has_fvf) d.fvf = fvf;
+    if (has_viewport) d.viewport = viewport;
+    if (has_scissor) d.scissor = scissor;
+    for (const auto& [index, matrix] : transforms) d.transforms[index] = matrix;
+    if (has_material) {
+      d.material = material;
+      d.gfx->SetMaterial(material);
+    }
+    for (const auto& [index, state] : lights) {
+      d.lights[index] = state;
+      d.gfx->SetLight(index, state.light);
+      d.gfx->LightEnable(index, state.enabled);
+    }
+    for (uint32_t i = 0; i < std::size(clip_planes); ++i)
+      if (clip_mask & (1u << i)) {
+        std::memcpy(d.clip_planes[i], clip_planes[i], sizeof clip_planes[i]);
+        d.gfx->SetClipPlane(i, clip_planes[i]);
+      }
+    for (uint32_t i = 0; i < std::size(vs_f); ++i)
+      if (vs_f_mask[i >> 6] & (1ull << (i & 63)))
+        std::memcpy(d.vs_f[i], vs_f[i], sizeof vs_f[i]);
+    for (uint32_t i = 0; i < std::size(ps_f); ++i)
+      if (ps_f_mask[i >> 6] & (1ull << (i & 63)))
+        std::memcpy(d.ps_f[i], ps_f[i], sizeof ps_f[i]);
+    for (uint32_t i = 0; i < std::size(vs_i); ++i)
+      if (vs_i_mask & (1u << i)) std::memcpy(d.vs_i[i], vs_i[i], sizeof vs_i[i]);
+    for (uint32_t i = 0; i < std::size(ps_i); ++i)
+      if (ps_i_mask & (1u << i)) std::memcpy(d.ps_i[i], ps_i[i], sizeof ps_i[i]);
+    for (uint32_t i = 0; i < std::size(vs_b); ++i)
+      if (vs_b_mask & (1u << i)) d.vs_b[i] = vs_b[i];
+    for (uint32_t i = 0; i < std::size(ps_b); ++i)
+      if (ps_b_mask & (1u << i)) d.ps_b[i] = ps_b[i];
+    if (std::any_of(std::begin(vs_f_mask), std::end(vs_f_mask),
+                    [](uint64_t m) { return m != 0; }))
+      ++d.vs_f_version;
+    if (std::any_of(std::begin(ps_f_mask), std::end(ps_f_mask),
+                    [](uint64_t m) { return m != 0; }))
+      ++d.ps_f_version;
+    if (vs_i_mask || vs_b_mask) ++d.vs_ib_version;
+    if (ps_i_mask || ps_b_mask) ++d.ps_ib_version;
+  }
+
   void Apply(Device& d) {
+    if (recorded) {
+      ApplyRecorded(d);
+      return;
+    }
     CopyValues(d, *this);
     CopyBindings(d, *this);
     if (All()) {
@@ -560,14 +777,18 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   }
 
   void Unbind() {
-    for (auto& texture : textures) Bind(texture, 0);
-    for (auto& stream : streams) Bind(stream.buffer, 0);
-    Bind(indices, 0);
-    Bind(decl, 0);
-    Bind(vs, 0);
-    Bind(ps, 0);
+    for (uint32_t i = 0; i < std::size(textures); ++i)
+      if (!recorded || (texture_mask & (1u << i))) Bind(textures[i], 0);
+    for (uint32_t i = 0; i < std::size(streams); ++i)
+      if (!recorded || (stream_mask & (1u << i))) Bind(streams[i].buffer, 0);
+    if (!recorded || has_indices) Bind(indices, 0);
+    if (!recorded || has_decl) Bind(decl, 0);
+    if (!recorded || has_vs) Bind(vs, 0);
+    if (!recorded || has_ps) Bind(ps, 0);
   }
 };
+
+namespace {
 
 uint32_t StateBlockVtable() {
   return com::Vtable("d3d9.dll", "IDirect3DStateBlock9",
@@ -853,6 +1074,10 @@ uint32_t ReleaseDevice(uint32_t self, Device* d) {
   // Last reference: what is bound, the implicit surfaces and the
   // IDirect3D9 go with it.
   uint32_t d3d = d->d3d;
+  if (d->recording) {
+    d->recording->Unbind();
+    d->recording.reset();
+  }
   UnbindAll(*d);
   for (auto& rt : d->render_targets) Bind(rt, 0);
   Bind(d->depth_stencil, 0);
@@ -878,6 +1103,31 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateStateBlock", D3DDev9_CreateStateB
   block->type = type;
   if (block->Vertex()) block->lights = d->lights;
   block->Capture(*d);
+  block->device = Arg(c, 0);
+  com::AddRef(block->device);
+  Wr32(out, com::Publish(block, StateBlockVtable()));
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::BeginStateBlock", D3DDev9_BeginStateBlock, 1) {
+  Device* d = Dev(c);
+  if (d->recording) return D3DERR_INVALIDCALL;
+  d->recording = std::make_shared<StateBlock>();
+  d->recording->type = 1;
+  d->recording->Capture(*d);
+  return D3D_OK;
+}
+
+// (ppStateBlock): the calls made since BeginStateBlock, as their net
+// change to the device.
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::EndStateBlock", D3DDev9_EndStateBlock, 2) {
+  Device* d = Dev(c);
+  const uint32_t out = Arg(c, 1);
+  if (!d->recording || !out) return D3DERR_INVALIDCALL;
+  auto block = std::make_shared<StateBlock>();
+  block->CaptureDiff(*d, *d->recording);
+  d->recording->Unbind();
+  d->recording.reset();
   block->device = Arg(c, 0);
   com::AddRef(block->device);
   Wr32(out, com::Publish(block, StateBlockVtable()));
