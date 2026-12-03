@@ -16,6 +16,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -100,6 +101,7 @@ using namespace guest;
 constexpr GUID kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 constexpr GUID kIID_IDirect3D9 = {0x81BDCBCA, 0x64D4, 0x426D, {0xAE, 0x8D, 0xAD, 0x01, 0x47, 0xF4, 0x27, 0x5C}};
 constexpr GUID kIID_IDirect3DDevice9 = {0xD0223B96, 0xBF7A, 0x43FD, {0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB}};
+constexpr GUID kIID_IDirect3DStateBlock9 = {0xB07C4FE5, 0x310D, 0x4BA8, {0xA2, 0x3C, 0x4F, 0x0F, 0x20, 0x6F, 0x21, 0x8B}};
 
 constexpr uint32_t D3DCREATE_FPU_PRESERVE = 0x2;
 constexpr uint32_t D3DPRESENT_INTERVAL_IMMEDIATE = 0x80000000;
@@ -425,6 +427,153 @@ void UnbindAll(Device& d) {
   Bind(d.ps, 0);
 }
 
+struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
+  uint32_t device = 0;
+  uint32_t type = 1;  // D3DSBT_ALL
+  RenderStates rs;
+  uint32_t ss[20][14]{}, tss[8][33]{};
+  Slot<Texture> textures[20];
+  Device::Stream streams[16];
+  Slot<Buffer> indices;
+  Slot<VertexDecl> decl;
+  Slot<Shader> vs, ps;
+  uint32_t fvf = 0;
+  D3DVIEWPORT9 viewport{};
+  D3DRECT scissor{};
+  std::map<uint32_t, std::array<float, 16>> transforms;
+  gfx::Material material{};
+  std::map<uint32_t, Device::LightState> lights;
+  float clip_planes[6][4]{};
+  float vs_f[256][4]{}, ps_f[224][4]{};
+  int32_t vs_i[16][4]{}, ps_i[16][4]{};
+  BOOL vs_b[16]{}, ps_b[16]{};
+
+  bool All() const { return type == 1; }
+  bool Pixel() const { return type != 3; }
+  bool Vertex() const { return type != 2; }
+
+  // Each side acquires its own binding references before dropping old ones.
+  // Render targets and depth/stencil bindings are outside D3DSBT_ALL.
+  void CopyBindings(auto& to, const auto& from) {
+    if (All()) {
+      for (size_t i = 0; i < std::size(to.textures); ++i)
+        Bind(to.textures[i], from.textures[i].guest);
+      for (size_t i = 0; i < std::size(to.streams); ++i) {
+        Bind(to.streams[i].buffer, from.streams[i].buffer.guest);
+        to.streams[i].offset = from.streams[i].offset;
+        to.streams[i].stride = from.streams[i].stride;
+      }
+      Bind(to.indices, from.indices.guest);
+    }
+    if (Vertex()) {
+      for (size_t i = 0; i < std::size(to.streams); ++i)
+        to.streams[i].freq = from.streams[i].freq;
+      Bind(to.decl, from.decl.guest);
+      Bind(to.vs, from.vs.guest);
+    }
+    if (Pixel()) Bind(to.ps, from.ps.guest);
+  }
+
+  void CopyValues(auto& to, const auto& from) {
+    if (All()) {
+      to.viewport = from.viewport;
+      to.scissor = from.scissor;
+      to.transforms = from.transforms;
+      to.material = from.material;
+      std::memcpy(to.ss, from.ss, sizeof ss);
+      std::memcpy(to.tss, from.tss, sizeof tss);
+      std::memcpy(to.clip_planes, from.clip_planes, sizeof clip_planes);
+    } else {
+      // Texture-stage state is independent of whether textures are bound.
+      constexpr uint32_t pixel_stages[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                                            22, 23, 24, 26, 27, 28, 32};
+      constexpr uint32_t vertex_stages[] = {11, 24};
+      const std::span<const uint32_t> stages =
+          Pixel() ? std::span<const uint32_t>(pixel_stages) : vertex_stages;
+      for (size_t i = 0; i < std::size(to.tss); ++i)
+        for (uint32_t state : stages) to.tss[i][state] = from.tss[i][state];
+      if (Pixel())
+        for (size_t i = 0; i < 16; ++i)
+          std::copy_n(from.ss[i] + 1, 12, to.ss[i] + 1);
+    }
+    if (Vertex()) {
+      to.fvf = from.fvf;
+      std::memcpy(to.vs_f, from.vs_f, sizeof vs_f);
+      std::memcpy(to.vs_i, from.vs_i, sizeof vs_i);
+      std::memcpy(to.vs_b, from.vs_b, sizeof vs_b);
+    }
+    if (Pixel()) {
+      std::memcpy(to.ps_f, from.ps_f, sizeof ps_f);
+      std::memcpy(to.ps_i, from.ps_i, sizeof ps_i);
+      std::memcpy(to.ps_b, from.ps_b, sizeof ps_b);
+    }
+  }
+
+  void Capture(const Device& d) {
+    CopyValues(*this, d);
+    CopyBindings(*this, d);
+    for (auto& [index, state] : lights) {
+      const auto found = d.lights.find(index);
+      if (found != d.lights.end()) state = found->second;
+    }
+    rs = d.rs;
+  }
+
+  void Apply(Device& d) {
+    CopyValues(d, *this);
+    CopyBindings(d, *this);
+    if (All()) {
+      for (uint32_t i = 0; i < std::size(rs.v); ++i) d.rs.Set(i, rs[i]);
+      d.gfx->SetMaterial(d.material);
+      for (uint32_t i = 0; i < std::size(d.clip_planes); ++i)
+        d.gfx->SetClipPlane(i, d.clip_planes[i]);
+    } else {
+      // Native D3D9 masks (SetRenderState/Apply/GetRenderState). Some
+      // members, e.g. FOGENABLE and SHADEMODE, differ from the SDK tables.
+      constexpr uint8_t pixel_states[] = {
+          7, 8, 9, 14, 15, 16, 19, 20, 23, 24, 25, 26, 27, 36, 37, 38, 40,
+          52, 53, 54, 55, 56, 57, 58, 59, 60, 128, 129, 130, 131, 132, 133, 134, 135,
+          168, 171, 174, 175, 176, 185, 186, 187, 188, 189, 190, 191, 192, 193,
+          194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209};
+      constexpr uint8_t vertex_states[] = {
+          9, 22, 28, 29, 34, 35, 36, 37, 38, 48, 136, 137, 139, 140, 141, 142, 143,
+          145, 146, 147, 148, 151, 152, 154, 155, 156, 157, 158, 159, 160, 161,
+          162, 163, 166, 167, 170, 172, 173, 178, 179, 180, 181, 182, 183, 184};
+      const std::span<const uint8_t> states =
+          Pixel() ? std::span<const uint8_t>(pixel_states) : vertex_states;
+      for (uint32_t state : states) d.rs.Set(state, rs[state]);
+    }
+    if (Pixel()) {
+      d.SamplerStatesChanged();
+      ++d.ps_f_version;
+      ++d.ps_ib_version;
+    }
+    if (Vertex()) {
+      ++d.vs_f_version;
+      ++d.vs_ib_version;
+    }
+    for (const auto& [index, state] : lights) {
+      d.lights[index] = state;
+      d.gfx->SetLight(index, state.light);
+      d.gfx->LightEnable(index, state.enabled);
+    }
+  }
+
+  void Unbind() {
+    for (auto& texture : textures) Bind(texture, 0);
+    for (auto& stream : streams) Bind(stream.buffer, 0);
+    Bind(indices, 0);
+    Bind(decl, 0);
+    Bind(vs, 0);
+    Bind(ps, 0);
+  }
+};
+
+uint32_t StateBlockVtable() {
+  return com::Vtable("d3d9.dll", "IDirect3DStateBlock9",
+                     {"QueryInterface", "AddRef", "Release", "GetDevice", "Capture", "Apply"});
+}
+
 int g_perf_level = 0;
 
 }  // namespace
@@ -699,9 +848,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::QueryInterface", D3DDev9_QueryInterface
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::AddRef", D3DDev9_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
 
-HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Release", D3DDev9_Release, 1) {
-  uint32_t self = Arg(c, 0);
-  Device* d = Dev(c);
+uint32_t ReleaseDevice(uint32_t self, Device* d) {
   if (d->refs > 1) return com::Release(self);
   // Last reference: what is bound, the implicit surfaces and the
   // IDirect3D9 go with it.
@@ -716,6 +863,65 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Release", D3DDev9_Release, 1) {
   uint32_t left = com::Release(self);
   com::Release(d3d);
   return left;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Release", D3DDev9_Release, 1) {
+  return ReleaseDevice(Arg(c, 0), Dev(c));
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateStateBlock", D3DDev9_CreateStateBlock, 3) {
+  Device* d = Dev(c);
+  const uint32_t type = Arg(c, 1);
+  const uint32_t out = Arg(c, 2);
+  if (type < 1 || type > 3 || !out) return D3DERR_INVALIDCALL;
+  auto block = std::make_shared<StateBlock>();
+  block->type = type;
+  if (block->Vertex()) block->lights = d->lights;
+  block->Capture(*d);
+  block->device = Arg(c, 0);
+  com::AddRef(block->device);
+  Wr32(out, com::Publish(block, StateBlockVtable()));
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::QueryInterface", D3DState9_QueryInterface, 3) {
+  return QueryInterfaceFor(c, kIID_IDirect3DStateBlock9);
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::AddRef", D3DState9_AddRef, 1) {
+  return com::AddRef(Arg(c, 0));
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::Release", D3DState9_Release, 1) {
+  const uint32_t self = Arg(c, 0);
+  StateBlock* block = com::As<StateBlock>(self);
+  if (block->refs > 1) return com::Release(self);
+  const uint32_t device = block->device;
+  block->Unbind();
+  const uint32_t left = com::Release(self);
+  ReleaseDevice(device, com::As<Device>(device));
+  return left;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::GetDevice", D3DState9_GetDevice, 2) {
+  const uint32_t out = Arg(c, 1);
+  if (!out) return D3DERR_INVALIDCALL;
+  const uint32_t device = com::As<StateBlock>(Arg(c, 0))->device;
+  com::AddRef(device);
+  Wr32(out, device);
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::Capture", D3DState9_Capture, 1) {
+  StateBlock* block = com::As<StateBlock>(Arg(c, 0));
+  block->Capture(*com::As<Device>(block->device));
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::Apply", D3DState9_Apply, 1) {
+  StateBlock* block = com::As<StateBlock>(Arg(c, 0));
+  block->Apply(*com::As<Device>(block->device));
+  return D3D_OK;
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::TestCooperativeLevel", D3DDev9_TestCooperativeLevel, 1) {

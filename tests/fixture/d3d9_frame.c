@@ -100,6 +100,60 @@ static void TestLitDraw(IDirect3DDevice9* device) {
   IDirect3DSurface9_Release(back);
 }
 
+static void TestStateBlock(IDirect3DDevice9* device) {
+  IDirect3DStateBlock9* block = 0;
+  IDirect3DDevice9* owner = 0;
+  IDirect3DTexture9* texture = 0;
+  IDirect3DBaseTexture9 *bound = 0, *original;
+  DWORD value = 0;
+  if (FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, 0)))
+    ExitProcess(88);
+  original = (IDirect3DBaseTexture9*)texture;
+  if (FAILED(IDirect3DDevice9_SetTexture(device, 0, original)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x123456u)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &block)) ||
+      FAILED(IDirect3DStateBlock9_GetDevice(block, &owner)) || owner != device)
+    ExitProcess(89);
+  IDirect3DDevice9_Release(owner);
+  IDirect3DTexture9_Release(texture);
+  if (FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_AMBIENT, &value)) ||
+      value != 0x123456u ||
+      FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) || bound != original)
+    ExitProcess(90);
+  IDirect3DBaseTexture9_Release(bound);
+  if (FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x654321u)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) || bound ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_AMBIENT, &value)) ||
+      value != 0x654321u || IDirect3DStateBlock9_Release(block) != 0)
+    ExitProcess(91);
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 5)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_PIXELSTATE, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 8)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) || value != 5 ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_AMBIENT, &value)) || value != 0)
+    ExitProcess(92);
+  IDirect3DStateBlock9_Release(block);
+  if (FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_VERTEXSTATE, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 8)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 1)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) || value != 8 ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_AMBIENT, &value)) || value != 0)
+    ExitProcess(93);
+  IDirect3DStateBlock9_Release(block);
+  IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0);
+}
+
 // Read back a real alpha-bearing render target and check lock exclusion.
 // Deliberately use offscreen plain surfaces, not texture-level aliases.
 static void TestReadback(IDirect3DDevice9* device) {
@@ -499,6 +553,7 @@ void entry(void) {
   TestRasterStatus(device);
   TestMaterialAndLights(device);
   TestLitDraw(device);
+  TestStateBlock(device);
   TestMalformedDds(device);
   TestReadback(device);
   TestUpdateTexture(device);
