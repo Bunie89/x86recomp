@@ -304,6 +304,9 @@ otherwise vectorise. No exactness was traded for this measurement.
   released page, catches each access violation with a guest SEH handler,
   retries after committing the page, and checks the exact PC, ESP, EBP
   and six GP registers (including the push's decremented ESP).
+  See [Precise fault contexts and vectorization](fault_context_performance.md)
+  for a breakdown of the performance cost and the conditions for a safe
+  vectorized path.
 - `runtime_d3d9_frame_fixture` exit 70 feeds a DDS with 0xFFFFFFFF mip
   levels and checks `D3DXCreateTextureFromFileInMemory` returns
   `D3DXERR_INVALIDDATA` instead of shifting past the word width or
