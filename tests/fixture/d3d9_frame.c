@@ -22,6 +22,38 @@ static int CompileVertexShader(const char* source, unsigned int length,
 static int CompilePixelShader(const char* source, unsigned int length,
                               IDirect3DDevice9* device, IDirect3DPixelShader9** out);
 
+static void TestMaterialAndLights(IDirect3DDevice9* device) {
+  D3DMATERIAL9 material = {0}, actual;
+  D3DLIGHT9 light = {0}, readback;
+  BOOL enabled = FALSE;
+  material.Diffuse.r = 0.5f;
+  material.Emissive.b = 0.25f;
+  material.Power = 16.0f;
+  if (FAILED(IDirect3DDevice9_SetMaterial(device, &material)) ||
+      FAILED(IDirect3DDevice9_GetMaterial(device, &actual)) ||
+      actual.Diffuse.r != 0.5f || actual.Emissive.b != 0.25f ||
+      actual.Power != 16.0f)
+    ExitProcess(80);
+  if (IDirect3DDevice9_GetLight(device, 17, &readback) != D3DERR_INVALIDCALL ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 17, TRUE)) ||
+      FAILED(IDirect3DDevice9_GetLight(device, 17, &readback)) ||
+      readback.Type != D3DLIGHT_DIRECTIONAL || readback.Direction.z != 1.0f ||
+      readback.Diffuse.r != 1.0f)
+    ExitProcess(81);
+  light.Type = D3DLIGHT_POINT;
+  light.Position.x = 2.0f;
+  light.Range = 8.0f;
+  light.Attenuation0 = 1.0f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 17, &light)) ||
+      FAILED(IDirect3DDevice9_GetLight(device, 17, &readback)) ||
+      readback.Type != D3DLIGHT_POINT || readback.Position.x != 2.0f ||
+      readback.Range != 8.0f ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 17, &enabled)) || !enabled ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 17, FALSE)) ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 17, &enabled)) || enabled)
+    ExitProcess(82);
+}
+
 // Read back a real alpha-bearing render target and check lock exclusion.
 // Deliberately use offscreen plain surfaces, not texture-level aliases.
 static void TestReadback(IDirect3DDevice9* device) {
@@ -418,6 +450,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
   TestRasterStatus(device);
+  TestMaterialAndLights(device);
   TestMalformedDds(device);
   TestReadback(device);
   TestUpdateTexture(device);

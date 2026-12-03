@@ -288,6 +288,12 @@ struct Device final : com::Tagged<com::TagOf("d3d9.Device")> {
   uint32_t fvf = 0;
   guest::BOOL software_vp = 0;
   std::map<uint32_t, std::array<float, 16>> transforms;
+  gfx::Material material{};
+  struct LightState {
+    gfx::Light light{};
+    bool enabled = false;
+  };
+  std::map<uint32_t, LightState> lights;
   float clip_planes[6][4] = {};  // SetClipPlane (D3DMAXUSERCLIPPLANES)
   guest::D3DVIEWPORT9 viewport{};
   guest::D3DRECT scissor{};

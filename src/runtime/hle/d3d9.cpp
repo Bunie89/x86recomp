@@ -283,6 +283,11 @@ Device* Dev(Ctx& c) { return DeviceOf(hle::Arg(c, 0)); }
 
 // Default render, sampler and texture stage states (D3D9 docs).
 void InitDefaults(Device& d) {
+  d.material = {};
+  d.gfx->SetMaterial(d.material);
+  for (const auto& [index, state] : d.lights)
+    if (state.enabled) d.gfx->LightEnable(index, false);
+  d.lights.clear();
   auto rs = [&](uint32_t s, uint32_t v) { d.rs.Set(s, v); };
   rs(7, d.pp.EnableAutoDepthStencil ? 1 : 0);  // ZENABLE
   rs(8, 3);            // FILLMODE solid
@@ -1041,6 +1046,69 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetViewport", D3DDev9_SetViewport, 2) {
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetViewport", D3DDev9_GetViewport, 2) {
   *G<D3DVIEWPORT9>(Arg(c, 1)) = Dev(c)->viewport;
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetMaterial", D3DDev9_SetMaterial, 2) {
+  static_assert(sizeof(gfx::Material) == 68);
+  Device* d = Dev(c);
+  if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
+  std::memcpy(&d->material, GPtr(Arg(c, 1)), sizeof d->material);
+  d->gfx->SetMaterial(d->material);
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetMaterial", D3DDev9_GetMaterial, 2) {
+  Device* d = Dev(c);
+  if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
+  std::memcpy(GPtr(Arg(c, 1)), &d->material, sizeof d->material);
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetLight", D3DDev9_SetLight, 3) {
+  static_assert(sizeof(gfx::Light) == 104);
+  Device* d = Dev(c);
+  if (!Arg(c, 2)) return D3DERR_INVALIDCALL;
+  gfx::Light light;
+  std::memcpy(&light, GPtr(Arg(c, 2)), sizeof light);
+  if (light.type < 1 || light.type > 3) return D3DERR_INVALIDCALL;
+  const uint32_t index = Arg(c, 1);
+  d->lights[index].light = light;
+  d->gfx->SetLight(index, light);
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetLight", D3DDev9_GetLight, 3) {
+  Device* d = Dev(c);
+  const auto it = d->lights.find(Arg(c, 1));
+  if (it == d->lights.end() || !Arg(c, 2)) return D3DERR_INVALIDCALL;
+  std::memcpy(GPtr(Arg(c, 2)), &it->second.light, sizeof it->second.light);
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::LightEnable", D3DDev9_LightEnable, 3) {
+  Device* d = Dev(c);
+  const uint32_t index = Arg(c, 1);
+  const bool enabled = Arg(c, 2) != 0;
+  auto [it, inserted] = d->lights.try_emplace(index);
+  if (inserted) {
+    // D3D9 initializes an undefined index to a white directional light.
+    gfx::Light& light = it->second.light;
+    light.type = 3;
+    light.diffuse = {1, 1, 1, 0};
+    light.direction[2] = 1;
+    d->gfx->SetLight(index, light);
+  }
+  it->second.enabled = enabled;
+  d->gfx->LightEnable(index, enabled);
+  return D3D_OK;
+}
+
+HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetLightEnable", D3DDev9_GetLightEnable, 3) {
+  Device* d = Dev(c);
+  const auto it = d->lights.find(Arg(c, 1));
+  if (it == d->lights.end() || !Arg(c, 2)) return D3DERR_INVALIDCALL;
+  Wr32(Arg(c, 2), it->second.enabled ? 128 : 0);
   return D3D_OK;
 }
 
