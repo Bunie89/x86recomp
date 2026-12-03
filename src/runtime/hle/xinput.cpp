@@ -179,18 +179,22 @@ void ReadGamepad(SDL_Gamepad* gp, uint8_t out[12]) {
 // XInputGetState(dwUserIndex, pState): XINPUT_STATE {dwPacketNumber,
 // XINPUT_GAMEPAD}; the packet number changes when the state does.
 HLE_NAMED_X("xinput1_3.dll", "#2", XInputGetState, 2, true) {
+  // As Windows: an index past the fourth slot or a null output is a bad
+  // argument; a valid, disconnected slot is ERROR_DEVICE_NOT_CONNECTED.
+  const uint32_t index = uint32_t(Arg(c, 0));
+  const gaddr out = Arg(c, 1);
+  if (index >= 4 || !out) return ERROR_BAD_ARGUMENTS;
   std::lock_guard<std::mutex> l(g_mu);
-  Pad* p = PadAt(uint32_t(Arg(c, 0)));
+  Pad* p = PadAt(index);
   if (!p) return ERROR_DEVICE_NOT_CONNECTED;
-  if (!Arg(c, 1)) return ERROR_BAD_ARGUMENTS;
   uint8_t g[12];
   ReadGamepad(p->gp, g);
   if (std::memcmp(g, p->last, sizeof g) != 0) {
     std::memcpy(p->last, g, sizeof g);
     p->packet++;
   }
-  Wr32(Arg(c, 1), p->packet);
-  std::memcpy(GPtr(Arg(c, 1) + 4), g, sizeof g);
+  Wr32(out, p->packet);
+  std::memcpy(GPtr(out + 4), g, sizeof g);
   return ERROR_SUCCESS;
 }
 
@@ -203,11 +207,13 @@ void Rumble(Pad& p, uint16_t low, uint16_t high, uint32_t ms) {
 // XInputSetState(dwUserIndex, pVibration): XINPUT_VIBRATION
 // {wLeftMotorSpeed, wRightMotorSpeed}; held until changed.
 HLE_NAMED_X("xinput1_3.dll", "#3", XInputSetState, 2, true) {
+  const uint32_t index = uint32_t(Arg(c, 0));
+  const gaddr vibration = Arg(c, 1);
+  if (index >= 4 || !vibration) return ERROR_BAD_ARGUMENTS;
   std::lock_guard<std::mutex> l(g_mu);
-  Pad* p = PadAt(uint32_t(Arg(c, 0)));
+  Pad* p = PadAt(index);
   if (!p) return ERROR_DEVICE_NOT_CONNECTED;
-  if (!Arg(c, 1)) return ERROR_BAD_ARGUMENTS;
-  uint32_t v = Rd32(Arg(c, 1));
+  uint32_t v = Rd32(vibration);
   Rumble(*p, uint16_t(v), uint16_t(v >> 16), 0xFFFFFFFF);
   return ERROR_SUCCESS;
 }
@@ -216,11 +222,16 @@ HLE_NAMED_X("xinput1_3.dll", "#3", XInputSetState, 2, true) {
 // XINPUT_CAPABILITIES {Type, SubType, Flags, Gamepad, Vibration}: a
 // gamepad with every control and both motors.
 HLE_NAMED_X("xinput1_3.dll", "#4", XInputGetCapabilities, 3, true) {
-  std::lock_guard<std::mutex> l(g_mu);
-  Pad* p = PadAt(uint32_t(Arg(c, 0)));
-  if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+  // Windows validates the user index, the pointer and dwFlags before it
+  // looks at the pad, so a disconnected valid index with bad flags is a
+  // bad-argument error, not ERROR_DEVICE_NOT_CONNECTED.
+  const uint32_t index = uint32_t(Arg(c, 0));
+  const uint32_t flags = uint32_t(Arg(c, 1));
   const gaddr out = Arg(c, 2);
-  if (!out || uint32_t(Arg(c, 1)) > 1) return ERROR_BAD_ARGUMENTS;
+  if (index >= 4 || flags > 1 || !out) return ERROR_BAD_ARGUMENTS;
+  std::lock_guard<std::mutex> l(g_mu);
+  Pad* p = PadAt(index);
+  if (!p) return ERROR_DEVICE_NOT_CONNECTED;
   uint8_t caps[20] = {};
   caps[0] = 1;  // XINPUT_DEVTYPE_GAMEPAD
   caps[1] = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD
@@ -236,10 +247,11 @@ HLE_NAMED_X("xinput1_3.dll", "#4", XInputGetCapabilities, 3, true) {
 // No controller-associated DirectSound headset endpoints are exposed by
 // the SDL-backed runtime. Windows returns GUID_NULL in this case.
 HLE_NAMED_X("xinput9_1_0.dll", "#3", XInputGetDSoundAudioDeviceGuids, 3, true) {
-  std::lock_guard<std::mutex> l(g_mu);
-  if (!PadAt(uint32_t(Arg(c, 0)))) return ERROR_DEVICE_NOT_CONNECTED;
+  const uint32_t index = uint32_t(Arg(c, 0));
   const gaddr render = Arg(c, 1), capture = Arg(c, 2);
-  if (!render || !capture) return ERROR_BAD_ARGUMENTS;
+  if (index >= 4 || !render || !capture) return ERROR_BAD_ARGUMENTS;
+  std::lock_guard<std::mutex> l(g_mu);
+  if (!PadAt(index)) return ERROR_DEVICE_NOT_CONNECTED;
   std::memset(GPtr(render), 0, 16);
   std::memset(GPtr(capture), 0, 16);
   return ERROR_SUCCESS;

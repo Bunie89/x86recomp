@@ -22,6 +22,11 @@
 //   real-audio Bink -> Miles (bink host links the mss32 host).
 //   real-input DirectInput -> XInput (dinput8 host links the xinput host,
 //             including its WMI COM factory).
+//   xinput32, xinput64
+//             every implemented XInput 1.3/1.4/9.1.0 export by name and
+//             ordinal from a 32- or 64-bit guest: guest GetProcAddress,
+//             static imports, native index/flag/null return codes, the
+//             virtual pad's outputs, and the missing-export/LastError path.
 //
 // Every scenario runs in a fresh process. Use only the real HLE API and
 // the actual Windows loader.
@@ -46,6 +51,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -853,12 +859,15 @@ uint64_t CallInput(gaddr thunk, std::initializer_list<gaddr> args) {
 
 void TestXInput() {
   recomp::g_proc->game.id = "hle_xinput_fixture";
-  recomp::hle::SetMainThread();
+  recomp::SetMainThread();
   // CTest enables the existing virtual pad in background mode.
   const gaddr base = recomp::g_proc->x64 ? recomp::kUserLo64 : 0;
   const gaddr out = base + kOutVa + 16, capture = out + 64;
   const gaddr name_va = base + kStrVa;
   const gaddr get_proc = ImportThunk("kernel32.dll", "GetProcAddress");
+  if (recomp::g_proc->x64)
+    Check(out > 0xFFFFFFFFull && capture > 0xFFFFFFFFull,
+          "x64 XInput outputs are above 4 GiB");
   struct Entry {
     const char* dll;
     unsigned ordinal;
@@ -902,10 +911,53 @@ void TestXInput() {
     };
     uint8_t first[96]{};
     for (gaddr thunk : {ord, named}) {
+      // Windows: an index past slot 3 is a bad argument, not a disconnected
+      // pad, and it must not touch the output.
       std::memset(recomp::GPtr(out - 8), 0xA5, sizeof first);
-      Check(call(thunk, 4) == 1167, "disconnected XInput index returns 1167");
+      Check(call(thunk, 4) == 160, "XInput index past 3 returns 160");
       for (size_t i = 0; i < sizeof first; ++i)
-        Check(recomp::GPtr(out - 8)[i] == 0xA5, "disconnected call leaves output untouched");
+        Check(recomp::GPtr(out - 8)[i] == 0xA5,
+              "invalid-index call leaves output untouched");
+
+      // A valid, empty slot is ERROR_DEVICE_NOT_CONNECTED.
+      std::memset(recomp::GPtr(out - 8), 0xA5, sizeof first);
+      Check(call(thunk, 1) == 1167, "disconnected XInput index returns 1167");
+      for (size_t i = 0; i < sizeof first; ++i)
+        Check(recomp::GPtr(out - 8)[i] == 0xA5,
+              "disconnected call leaves output untouched");
+
+      // A null output is validated before the pad, as Windows does.
+      auto null_call = [&] {
+        switch (e.kind) {
+          case Entry::State:
+          case Entry::Vibration: return CallInput(thunk, {0, 0});
+          case Entry::Caps: return CallInput(thunk, {0, 0, 0});
+          case Entry::Audio: return CallInput(thunk, {0, 0, 0});
+        }
+        return uint64_t(-1);
+      };
+      std::memset(recomp::GPtr(out - 8), 0xA5, sizeof first);
+      Check(null_call() == 160, "null XInput output returns 160");
+      if (e.kind == Entry::Audio) {
+        Check(CallInput(thunk, {0, out, 0}) == 160,
+              "null capture GUID returns 160");
+      }
+      for (size_t i = 0; i < sizeof first; ++i)
+        Check(recomp::GPtr(out - 8)[i] == 0xA5,
+              "null-output call leaves output untouched");
+
+      // Flags other than XINPUT_FLAG_GAMEPAD are rejected before the pad is
+      // consulted, so even an empty slot returns 160.
+      if (e.kind == Entry::Caps) {
+        std::memset(recomp::GPtr(out - 8), 0xA5, sizeof first);
+        Check(CallInput(thunk, {0, 2, out}) == 160,
+              "unsupported capability flags return 160");
+        Check(CallInput(thunk, {1, 2, out}) == 160,
+              "bad flags lose to no connection check");
+        for (size_t i = 0; i < sizeof first; ++i)
+          Check(recomp::GPtr(out - 8)[i] == 0xA5,
+                "bad-flags call leaves output untouched");
+      }
 
       if (e.kind == Entry::Vibration) recomp::Wr32(out, 0);
       Check(call(thunk, 0) == 0, "connected virtual XInput pad call succeeds");
@@ -935,6 +987,33 @@ void TestXInput() {
         "legacy DirectSound audio query is not exported by XInput 1.4");
   Check(ProcAddress(ModuleHandle("xinput9_1_0.dll"), "#6") == 0,
         "unimplemented XInput 9.1.0 ordinal stays unresolved");
+
+  // The kernel32 wrapper turns a numeric ordinal into "#n". A missing export
+  // must return NULL and set ERROR_PROC_NOT_FOUND, which writes the calling
+  // thread's TEB. This fixture runs no lifted code, so bind a committed guest
+  // page as the TEB of a service thread: SetLastError/GetLastError then take
+  // the same CurrentThread()->teb path as a real guest thread.
+  const gaddr get_last_error = ImportThunk("kernel32.dll", "GetLastError");
+  recomp::Thread guest{};
+  guest.tid = 0x4E21;
+  guest.teb = base + kStackBase + 0xF000;
+  std::promise<void> finished;
+  auto done = finished.get_future();
+  recomp::StartServiceThread(&guest, [&] {
+    const gaddr xinput = ModuleHandle("xinput9_1_0.dll");
+    Check(CallInput(get_proc, {xinput, 6}) == 0,
+          "guest GetProcAddress returns NULL for a missing ordinal");
+    Check(CallInput(get_last_error, {}) == 127,
+          "missing ordinal sets ERROR_PROC_NOT_FOUND");
+    std::strcpy(reinterpret_cast<char*>(recomp::GPtr(name_va)),
+                "XInputGetKeystroke");
+    Check(CallInput(get_proc, {xinput, name_va}) == 0,
+          "guest GetProcAddress returns NULL for a missing name");
+    Check(CallInput(get_last_error, {}) == 127,
+          "missing name sets ERROR_PROC_NOT_FOUND");
+    finished.set_value();
+  });
+  done.wait();
 }
 
 void TestRealInput() {

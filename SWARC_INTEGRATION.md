@@ -909,3 +909,98 @@ loader-concurrency scenarios. The docs-only follow-up on `0544184` failed only
 handshake. The external-`DllMain`/external-`LoadLibrary` cases, allocation
 failure during publication and the lazy data-export binding described above
 remain outside this pass's guarantees.
+
+## Twelfth pass: independent review of the XInput 9.1.0 ordinal fix
+
+Commit `59d0149` was produced by an external implementation pass. Its ordinal
+table is correct, but it did not build as pushed: the new fixture called
+`recomp::hle::SetMainThread()`, which does not exist (the function is
+`recomp::SetMainThread()`). The commit is also unsigned (`git log --format=%G?`
+reports `N`), contrary to the repository rule. The corrections below are in
+signed follow-up commits.
+
+### Native export and argument reference
+
+The real System32 and SysWOW64 DLLs were read with `llvm-readobj` and called
+directly from a small native probe (not Wine, not the product):
+
+| DLL | exports implemented here |
+| --- | --- |
+| `xinput1_3.dll` | `#2` GetState, `#3` SetState, `#4` GetCapabilities; `#6` GetDSoundAudioDeviceGuids is exported but not implemented |
+| `xinput1_4.dll` | `#2` GetState, `#3` SetState, `#4` GetCapabilities; `#10` GetAudioDeviceIds; no DirectSound GUID export |
+| `xinput9_1_0.dll` | `#2` GetCapabilities, `#3` GetDSoundAudioDeviceGuids, `#4` GetState, `#5` SetState |
+
+Native return codes on this Windows 11 host with no controller connected:
+
+- user indices 0-3: 1167 `ERROR_DEVICE_NOT_CONNECTED`, output untouched;
+- user index 4: 160 `ERROR_BAD_ARGUMENTS`, output untouched;
+- a null output pointer: 160, even for a disconnected valid index;
+- `XInputGetCapabilities` with `dwFlags = 2`: 160 for every index, including
+  disconnected ones; Windows validates the index, pointer and flags before it
+  consults the controller;
+- `xinput9_1_0` audio GUIDs with no controller: 1167. With a controller but no
+  headset, Microsoft documents `ERROR_SUCCESS` with `GUID_NULL` for both GUIDs;
+  the virtual-pad test exercises that path;
+- `xinput1_3` `#6`/`XInputGetDSoundAudioDeviceGuids` returns 50
+  `ERROR_NOT_SUPPORTED` on this host (it is not implemented here).
+
+### Defects found and fixed
+
+1. **The fixture did not compile.** Fixed the namespace (`recomp::SetMainThread`).
+   Because the pushed tree cannot build, any claimed test run did not use this
+   exact tree.
+2. **Out-of-range indices returned the wrong code.** `PadAt` returned null for
+   index 4 and the handlers mapped that to 1167; Windows returns 160. The four
+   handlers now reject indices above 3 before the pad lookup.
+3. **Null outputs were checked after the pad.** Windows returns 160 for a null
+   state, vibration, capabilities or GUID pointer regardless of connection.
+   The checks now run with the index and flag checks.
+4. **Capability flags were checked after the pad.** With a disconnected valid
+   index and `dwFlags = 2` the old code returned 1167; Windows returns 160.
+5. **The new test encoded defect 2** by asserting 1167 for index 4. It now
+   checks index 4 -> 160 and a valid empty slot (index 1) -> 1167, with output
+   guards, and covers null outputs and bad flags.
+6. **`LastError` was untested.** A missing ordinal now goes through a service
+   thread bound to a committed guest TEB page and is checked to return NULL
+   with `ERROR_PROC_NOT_FOUND` (127), for both an ordinal and a name.
+7. **The x64 path did not assert pointer width.** The x64 scenario now proves
+   the output addresses are above 4 GiB before calling the handlers.
+
+### Verification
+
+- Full suite: **69/69 passed** (61.99 s), including `hle_runtime_xinput32` and
+  `hle_runtime_xinput64`.
+- Both XInput scenarios: **100 repetitions, 200 runs, 0 failures** (54.4 s).
+- `hle_modules`: **100/100 runs**, no failures (3.17 s). All `hle_runtime_*`
+  scenarios: **20 repetitions, 240 runs**, no failures (22.0 s).
+- Headless virtual pad: both XInput processes report `test pad attached`,
+  `1 joystick(s), 1 of them gamepads` and `pad 0: Test Pad`. No physical
+  controller is present (the native probe returns 1167 for indices 0-3), so the
+  test does not depend on controller hardware.
+- The real game was rebuilt against this tree and run with enhancements off:
+  - 90 s: 659 captures, no fatal errors, unimplemented imports or companion
+    failures; the long-standing ~1.50 s startup and ~2.02 s intro hitches.
+  - 300 s scripted level-transition run: 1289 captures; the known ~12.29 s
+    transition/intro-video stall with a 5.2 s watchdog report, then recovery;
+    timer-killed at 300 s, not a clean exit.
+  - A second 300 s run sampled every 10 s: working set rose to ~1.68 GB while
+    the level loaded and stayed flat from 150 s through 300 s (private bytes
+    ~2.34 GB, also flat). This matches the earlier ~1.74 GB observation rather
+    than unbounded growth; 46-53 threads and ~4,100 handles stayed stable.
+    No fatal errors or OOM.
+  - The game logs no XInput pad messages because automated runs suppress host
+    input by design. Physical-controller input remains unverified.
+
+### Remaining limitations
+
+- XInput 1.3 `#6`/`XInputGetDSoundAudioDeviceGuids` remains unimplemented and
+  fatal if called; native XInput 1.3 returns 50 on this host. `XInputEnable`,
+  battery and keystroke exports remain unimplemented in every version, as
+  before.
+- Native XInput's `LastError` side effects are not reproduced (it clears the
+  value on some 1167 paths); the returned DWORD is.
+- Connected-pad state and capability values come from SDL's virtual pad, not a
+  physical controller. The no-headset `GUID_NULL` result is documented Windows
+  behaviour, not a hardware observation here.
+- The reviewed commit `59d0149` itself remains unsigned; only the follow-up
+  corrections are signed.
