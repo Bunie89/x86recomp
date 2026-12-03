@@ -231,22 +231,27 @@ uint32_t WrittenGprs(const Insn& in) {
 // registers changed since the previous store; a value not listed there is
 // already current in Ctx. The compiler barriers keep the stores from
 // moving past the memory access they describe.
-std::string FaultPoint(const Insn& in, bool x64, uint32_t dirty) {
-  if (!MayFault(in)) return "";
+void AppendFaultPoint(std::string& out, const Insn& in, bool x64, uint32_t dirty) {
   static const char* kRegs32[6] = {"eax", "ecx", "edx", "ebx", "esi", "edi"};
   static const char* kRegs64[6] = {"rax", "rcx", "rdx", "rbx", "rsi", "rdi"};
   const char* const* names = x64 ? kRegs64 : kRegs32;
-  std::string s =
+  out +=
       "  std::atomic_signal_fence(std::memory_order_seq_cst);\n"
-      "  c.fault_pc = " + Hex(in.va) + ";\n" +
-      Fmt("  c.fault_esp = %s;\n", x64 ? "rsp" : "esp") +
-      Fmt("  c.fault_ebp = %s;\n", x64 ? "rbp" : "ebp") +
-      "  c.fault_eflags = ::recomp::lift::MergeEFlags(c.eflags, F, 0x8D5u);\n";
-  for (int i = 0; i < 6; i++)
-    if (dirty & (1u << i))
-      s += Fmt("  c.fault_regs[%d] = %s;\n", i, names[i]);
-  s += "  std::atomic_signal_fence(std::memory_order_seq_cst);\n";
-  return s;
+      "  c.fault_pc = ";
+  out += Hex(in.va);
+  out += ";\n";
+  out += x64 ? "  c.fault_esp = rsp;\n  c.fault_ebp = rbp;\n"
+             : "  c.fault_esp = esp;\n  c.fault_ebp = ebp;\n";
+  out += "  c.fault_eflags = ::recomp::lift::MergeEFlags(c.eflags, F, 0x8D5u);\n";
+  for (int i = 0; i < 6; i++) {
+    if (!(dirty & (1u << i))) continue;
+    out += "  c.fault_regs[";
+    out += char('0' + i);
+    out += "] = ";
+    out += names[i];
+    out += ";\n";
+  }
+  out += "  std::atomic_signal_fence(std::memory_order_seq_cst);\n";
 }
 
 const char* Gpr32Name(ZydisRegister r) {
@@ -3726,7 +3731,7 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
         const FlagEffect fe = InsnFlags(in);
         flags_check(fe.use, fe.kill);
         if (MayFault(in)) {
-          o += FaultPoint(in, p_.x64, dirty);
+          AppendFaultPoint(o, in, p_.x64, dirty);
           dirty = 0;  // the snapshot published every changed register
         }
       }
@@ -3883,7 +3888,7 @@ void Emitter::EmitX87Run(const Function& f, std::map<uint64_t, Insn>::const_iter
       doubles = true;
   for (auto j = first; doubles && j != end; ++j) {
     const Insn& in = j->second;
-    if (MayFault(in)) dbody += FaultPoint(in, p_.x64, kFaultAll);
+    if (MayFault(in)) AppendFaultPoint(dbody, in, p_.x64, kFaultAll);
     dbody += Fmt("  { // %08llX %s\n", U(in.va), dec_.Format(in).c_str());
     std::string fail = Fmt("{ rk = %zu; goto XS_%08llX; }", resume.size(), U(id));
     bool can_fail;
@@ -3899,7 +3904,7 @@ void Emitter::EmitX87Run(const Function& f, std::map<uint64_t, Insn>::const_iter
     const Insn& in = j->second;
     if (doubles && std::find(resume.begin(), resume.end(), in.va) != resume.end())
       body += Fmt("  XR_%08llX:;\n", U(in.va));
-    if (MayFault(in)) body += FaultPoint(in, p_.x64, kFaultAll);
+    if (MayFault(in)) AppendFaultPoint(body, in, p_.x64, kFaultAll);
     body += Fmt("  { // %08llX %s\n", U(in.va), dec_.Format(in).c_str());
     InsnEmitter(p_, f, in, &body, refs, &fast_stats).EmitInRun(sim);
     body += "  }\n";
