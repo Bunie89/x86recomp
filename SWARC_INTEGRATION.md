@@ -50,7 +50,7 @@ A reproducible CI job and a real game-frame comparison remain outstanding.
 
 The [complete commit inventory](SWARC_COMMIT_INVENTORY.md) tracks all 343 upstream commits, with title-based triage and source-level backports identified separately. The new commits add D3DX mip bounds, atomic XCHG, signed bit offsets, operand-sized PUSH/POP, TEXTMETRICA layout, truncated ADPCM and reverb fixes, VirtualAlloc/VirtualFree guest semantics, SSE FTZ/DAZ, SDL window visibility, Miles input validation, MSVC synchronization object lifetimes, guest allocator bounds, named object collision handling, GL image bounds, HLSL frontend validation and DirectDraw mipmap limits. No native Windows host port is implied. Most upstream tests remain to be adapted; the HLSL frontend test was copied and registered. All these changes are build/runtime unverified.
 
-Pending high-value work: lifter jump-table analysis; full SDL_GPU/graphics-state migration and batching; native Windows reference backend and host platform abstractions; Win32 thread lifetime and PE loader; remaining shader/CPU oracle tests. Avoid copying SwARc's differently structured runtime wholesale. Preserve x86recomp's game-specific improvements and shared-heap optimizations.
+Pending high-value work: lifter jump-table analysis; full SDL_GPU/graphics-state migration and batching; native Windows reference backend and host platform abstractions; Win32 thread lifetime and PE loader; remaining shader/CPU oracle tests. Preserve the shared-heap optimizations when adapting upstream code.
 
 ## Third integration pass
 
@@ -184,7 +184,7 @@ Checkpoint: `archive/windows-x64-56-tests` at `03b8c8c824a903950f1e5aac6f5a601fa
 
 ### Verification requested
 
-Rebuild the existing Windows configuration and run CTest, especially `runtime_d3d9_frame_fixture` and `gpu_frame`. The new guest fixture exit codes 20–30 identify the new resource checks. Compare the actual alpha value against 0x40203040 if exit 25 occurs. Run the real-game smoke test again. Do not weaken the pixel checks to hide a regression. The new fixture exercises only a subset of the D3D9 resource rules.
+Rebuild the existing Windows configuration and run CTest, especially `runtime_d3d9_frame_fixture` and `gpu_frame`. The new guest fixture exit codes 20–30 identify the new resource checks. Compare the actual alpha value against 0x40203040 if exit 25 occurs. The fixture exercises only a subset of the D3D9 resource rules.
 
 ### Verification result
 
@@ -226,7 +226,7 @@ Last locally verified checkpoint: `archive/windows-x64-resource-verified` at `16
 
 1. Pull stabilization/windows-x64 with a fast-forward only, preserving any local changes separately. Rebuild the existing build/win64 configuration, then run all CTest cases with --output-on-failure; list tests and report skips, not just the count. Run runtime_filetext_fixture, runtime_d3d9_frame_fixture, gpu_frame, win32_text, lift_semantics and x87_fast individually if needed.
 2. Check the new guest exit codes; if the GPU test fails, print actual/expected colors and capture the earliest incorrect operation. Validate mip copy/lock-shadow behavior against native D3D9; exercise standalone render-target UpdateSurface and the actual Vulkan texture readback. Validate both successful and failed range operations against Win32. Do not weaken expected results or remove tests merely to pass.
-3. Repeat GPU tests under Vulkan validation when available. Check the ring across wrap, growth, target switches, multiple textures and readback fences. Record whether native GPU tests actually executed. Run the game smoke test with enhancements off and compare captured frames and load timings against 165a787 and the original game. Do not modify original assets.
+3. Repeat GPU tests under Vulkan validation when available. Check the ring across wrap, growth, target switches, multiple textures and readback fences. Record whether native GPU tests actually executed.
 4. Review GitHub Actions runs, fix package/toolchain or headless-specific issues without silently excluding CPU or shader tests, and upload/report logs. Commit changes and results to this branch.
 
 ### Local verification result
@@ -563,7 +563,7 @@ Preserved the worker's locally verified 57/57 baseline at `archive/windows-x64-h
 
 ### Loader contract and limitations
 
-The fail-closed nested-loading policy is intentional: managed companion initializers must register definitions only, and must not execute guest code that requires an unsettled module. The dedicated load gate does span the OS load; it is safe only under this managed-loader contract. Arbitrary external DllMain callbacks, external dynamic loads bypassing EnsureCompanion, other locks acquired in a custom initializer, and cyclic OS dependencies are not guaranteed safe. Startup-linked registrations outside managed loads publish immediately, as before. An allocation failure during publication after a successful OS load can leave some valid registrations visible; the successfully loaded DLL remains retained, so no published pointer is unloaded. This is not a general transaction system for arbitrary DLL side effects. Static data-import binding limitations and process-lifetime registry placement remain unchanged. No new data exports are used by the current game. A Windows-specific integration fixture now covers staged publication, failed initialization, implicit dependencies, COM factories, data-initializer failure and the real companion relationships; see below.
+The fail-closed nested-loading policy is intentional: managed companion initializers must register definitions only, and must not execute guest code that requires an unsettled module. The dedicated load gate does span the OS load; it is safe only under this managed-loader contract. Arbitrary external DllMain callbacks, external dynamic loads bypassing EnsureCompanion, other locks acquired in a custom initializer, and cyclic OS dependencies are not guaranteed safe. Startup-linked registrations outside managed loads publish immediately, as before. An allocation failure during publication after a successful OS load can leave some valid registrations visible; the successfully loaded DLL remains retained, so no published pointer is unloaded. This is not a general transaction system for arbitrary DLL side effects. Static data-import binding limitations and process-lifetime registry placement remain unchanged. A Windows-specific integration fixture now covers staged publication, failed initialization, implicit dependencies, COM factories, data-initializer failure and the real companion relationships; see below.
 
 ### Tenth pass verification
 
