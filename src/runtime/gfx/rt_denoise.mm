@@ -12,6 +12,15 @@
 #include "runtime/gfx/gpu_timer.h"
 #include "runtime/gfx/rt_reflection.h"
 
+// MetalFX's denoiser classes first appear in the macOS/iOS 26 SDK. With an
+// older SDK the front end still builds and reports the denoiser unsupported;
+// the kernels and passes below do not need those classes.
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0) || defined(__TVOS_26_0)
+#define RECOMP_HAS_METALFX_DENOISER 1
+#else
+#define RECOMP_HAS_METALFX_DENOISER 0
+#endif
+
 namespace recomp::gfx {
 
 namespace {
@@ -166,6 +175,7 @@ bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why, float* min_scale, f
     return false;
   };
   if (!dev) return no("no GPU");
+#if RECOMP_HAS_METALFX_DENOISER
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     if (![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:dev]) return no("the GPU does not have it");
     const float lo = [MTLFXTemporalDenoisedScalerDescriptor supportedInputContentMinScaleForDevice:dev];
@@ -183,6 +193,9 @@ bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why, float* min_scale, f
     return true;
   }
   return no("it needs macOS 26 or iOS 26");
+#else
+  return no("its classes need the macOS 26 SDK");
+#endif
 }
 
 std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why) {
@@ -215,6 +228,7 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
   motion_ = depth_ = albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ = nil;
   set_ = Set{};
   if (!w || !h) return false;
+#if RECOMP_HAS_METALFX_DENOISER
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     MTLFXTemporalDenoisedScalerDescriptor* sd = [MTLFXTemporalDenoisedScalerDescriptor new];
     sd.colorTextureFormat = color;
@@ -281,6 +295,7 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
                  hit_distance ? ", with the reflections' hit distance" : "");
     return true;
   }
+#endif
   return false;
 }
 
@@ -331,6 +346,7 @@ void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTextu
 void RtDenoiser::EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> color, id<MTLTexture> out,
                                const RtDenoiseFrame& f) {
   if (!t.scaler || !color || !out) return;
+#if RECOMP_HAS_METALFX_DENOISER
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     id<MTLFXTemporalDenoisedScaler> sc = t.scaler;
     sc.colorTexture = color;
@@ -354,6 +370,7 @@ void RtDenoiser::EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTex
     sc.viewToClipMatrix = Simd(f.proj);
     [sc encodeToCommandBuffer:cmd];
   }
+#endif
 }
 
 }  // namespace recomp::gfx
