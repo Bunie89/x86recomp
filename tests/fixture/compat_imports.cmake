@@ -7,6 +7,16 @@ endif()
 
 set(empty_manifest "${CMAKE_CURRENT_BINARY_DIR}/compat-empty-manifest.tsv")
 file(WRITE "${empty_manifest}" "recomp-hle-manifest\t1\n")
+execute_process(COMMAND "${COMPAT}" --exe "${IMAGE}" --hle-manifest "${empty_manifest}" --json
+  RESULT_VARIABLE result OUTPUT_VARIABLE json)
+string(JSON architecture GET "${json}" architecture)
+string(JSON count LENGTH "${json}" imports)
+string(JSON unavailable GET "${json}" unavailable_count)
+string(JSON first_available GET "${json}" imports 0 available)
+if(NOT result STREQUAL "1" OR NOT architecture STREQUAL "i386" OR
+   count LESS 1 OR NOT unavailable EQUAL count OR first_available)
+  message(FATAL_ERROR "Expected a JSON report of unavailable imports: ${result}\n${json}")
+endif()
 execute_process(COMMAND "${COMPAT}" --exe "${IMAGE}" --hle-manifest "${empty_manifest}"
   RESULT_VARIABLE result OUTPUT_VARIABLE report)
 if(NOT result STREQUAL "1" OR NOT report MATCHES "kernel32\\.dll!ExitProcess[ \t]+missing")

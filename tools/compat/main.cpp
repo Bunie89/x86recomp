@@ -151,7 +151,19 @@ std::map<Import, std::string> ReadManifest(const char* path) {
   return manifest;
 }
 
-int Report(const char* exe, const char* manifest_path) {
+void JsonString(std::ostream& out, std::string_view text) {
+  constexpr char hex[] = "0123456789abcdef";
+  out << '"';
+  for (unsigned char ch : text) {
+    if (ch == '"' || ch == '\\') out << '\\' << char(ch);
+    else if (ch < 0x20 || ch >= 0x7f)
+      out << "\\u00" << hex[ch >> 4] << hex[ch & 15];
+    else out << char(ch);
+  }
+  out << '"';
+}
+
+int Report(const char* exe, const char* manifest_path, bool json) {
   const auto manifest = ReadManifest(manifest_path);
   std::ifstream file(exe, std::ios::binary);
   if (!file) throw std::runtime_error(std::string("cannot open ") + exe);
@@ -159,17 +171,41 @@ int Report(const char* exe, const char* manifest_path) {
   const ImportReader reader(bytes);
   size_t missing = 0;
   const auto imports = reader.Imports();
-  std::cout << (reader.x64 ? "PE32+ (AMD64)" : "PE32 (i386)") << '\n';
+  if (json)
+    std::cout << "{\"version\":1,\"architecture\":\"" << (reader.x64 ? "amd64" : "i386")
+              << "\",\"has_delay_imports\":" << std::boolalpha << reader.has_delay_imports
+              << ",\"imports\":[";
+  else
+    std::cout << (reader.x64 ? "PE32+ (AMD64)" : "PE32 (i386)") << '\n';
+  bool first = true;
   for (const auto& import : imports) {
     const auto it = manifest.find(import);
     const std::string status = it == manifest.end() ? "missing" : it->second;
-    if (status != "data" && status != "handler-x86-x64" &&
-        (reader.x64 || status != "handler-x86")) ++missing;
-    std::cout << import.first << '!' << import.second << '\t' << status << '\n';
+    const bool available = status == "data" || status == "handler-x86-x64" ||
+                           (!reader.x64 && status == "handler-x86");
+    if (!available) ++missing;
+    if (json) {
+      if (!first) std::cout << ',';
+      first = false;
+      std::cout << "{\"dll\":";
+      JsonString(std::cout, import.first);
+      std::cout << ",\"name\":";
+      JsonString(std::cout, import.second);
+      std::cout << ",\"registration\":";
+      JsonString(std::cout, status);
+      std::cout << ",\"available\":" << available << '}';
+    } else {
+      std::cout << import.first << '!' << import.second << '\t' << status << '\n';
+    }
   }
-  std::cout << imports.size() << " static imports, " << missing
-            << " without a compatible registration\n";
-  if (reader.has_delay_imports) std::cout << "Delay imports present; not analyzed\n";
+  if (json) {
+    std::cout << "],\"static_import_count\":" << imports.size()
+              << ",\"unavailable_count\":" << missing << "}\n";
+  } else {
+    std::cout << imports.size() << " static imports, " << missing
+              << " without a compatible registration\n";
+    if (reader.has_delay_imports) std::cout << "Delay imports present; not analyzed\n";
+  }
   return missing ? 1 : 0;
 }
 
@@ -182,10 +218,11 @@ int main(int argc, char** argv) {
       if (recomp::hle::WriteManifest(argv[2], error)) return 0;
       throw std::runtime_error(error);
     }
-    if (argc == 5 && std::string_view(argv[1]) == "--exe" &&
-        std::string_view(argv[3]) == "--hle-manifest") return Report(argv[2], argv[4]);
+    const bool json = argc == 6 && std::string_view(argv[5]) == "--json";
+    if ((argc == 5 || json) && std::string_view(argv[1]) == "--exe" &&
+        std::string_view(argv[3]) == "--hle-manifest") return Report(argv[2], argv[4], json);
     std::cerr << "Usage: recomp_compat --write-hle-manifest FILE\n"
-                 "       recomp_compat --exe PE --hle-manifest FILE\n";
+                 "       recomp_compat --exe PE --hle-manifest FILE [--json]\n";
   } catch (const std::exception& e) {
     std::cerr << "recomp_compat: " << e.what() << '\n';
   }

@@ -7,6 +7,7 @@ to regenerate it or analyze an image:
 ```text
 recomp_compat --write-hle-manifest hle-manifest.tsv
 recomp_compat --exe input.exe --hle-manifest hle-manifest.tsv
+recomp_compat --exe input.exe --hle-manifest hle-manifest.tsv --json
 ```
 
 Exit status is 0 if all ordinary static imports have registrations for
@@ -17,6 +18,10 @@ registrars in the runtime and built companions. A registered handler may
 still reject arguments or implement only part of an API. Delay imports
 are flagged separately; dynamically resolved exports, project-provided
 handlers, and transitive imports are outside this report.
+
+`--json` emits a versioned report with the guest architecture, delay-import
+indicator, ordered import entries, and counts. `registration` describes what
+the manifest contains; `available` also accounts for guest architecture.
 
 ## What can be decided statically
 
