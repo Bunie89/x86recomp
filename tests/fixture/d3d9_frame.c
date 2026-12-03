@@ -54,6 +54,52 @@ static void TestMaterialAndLights(IDirect3DDevice9* device) {
     ExitProcess(82);
 }
 
+static void TestLitDraw(IDirect3DDevice9* device) {
+  static const float vertices[3][6] = {
+      {-1, -1, 0.5f, 0, 0, -1}, {0, 1, 0.5f, 0, 0, -1},
+      {1, -1, 0.5f, 0, 0, -1}};
+  IDirect3DSurface9 *back = 0, *target = 0, *copy = 0;
+  D3DLIGHT9 light = {0};
+  D3DMATERIAL9 material = {0};
+  D3DLOCKED_RECT lock;
+  light.Type = D3DLIGHT_DIRECTIONAL;
+  light.Direction.z = 1.0f;
+  light.Diffuse.r = 1.0f;
+  material.Diffuse.r = material.Diffuse.a = 1.0f;
+  material.Emissive.b = 1.0f;
+  if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &back)) ||
+      FAILED(IDirect3DDevice9_CreateRenderTarget(device, 8, 8, D3DFMT_A8R8G8B8,
+          D3DMULTISAMPLE_NONE, 0, FALSE, &target, 0)) ||
+      FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, 8, 8,
+          D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, 0)) ||
+      FAILED(IDirect3DDevice9_SetRenderTarget(device, 0, target)) ||
+      FAILED(IDirect3DDevice9_SetMaterial(device, &material)) ||
+      FAILED(IDirect3DDevice9_SetLight(device, 17, &light)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, TRUE)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ | D3DFVF_NORMAL)))
+    ExitProcess(83);
+  for (BOOL enabled = FALSE; enabled <= TRUE; ++enabled) {
+    if (FAILED(IDirect3DDevice9_LightEnable(device, 17, enabled)) ||
+        FAILED(IDirect3DDevice9_Clear(device, 0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0)) ||
+        FAILED(IDirect3DDevice9_BeginScene(device)) ||
+        FAILED(IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1,
+            vertices, sizeof vertices[0])) ||
+        FAILED(IDirect3DDevice9_EndScene(device)) ||
+        FAILED(IDirect3DDevice9_GetRenderTargetData(device, target, copy)) ||
+        FAILED(IDirect3DSurface9_LockRect(copy, &lock, 0, D3DLOCK_READONLY)))
+      ExitProcess(84);
+    const DWORD* row = (const DWORD*)((const char*)lock.pBits + 4 * lock.Pitch);
+    if (row[4] != (enabled ? 0xFFFF00FFu : 0xFF0000FFu)) ExitProcess(85 + enabled);
+    IDirect3DSurface9_UnlockRect(copy);
+  }
+  IDirect3DDevice9_LightEnable(device, 17, FALSE);
+  IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+  if (FAILED(IDirect3DDevice9_SetRenderTarget(device, 0, back))) ExitProcess(87);
+  IDirect3DSurface9_Release(copy);
+  IDirect3DSurface9_Release(target);
+  IDirect3DSurface9_Release(back);
+}
+
 // Read back a real alpha-bearing render target and check lock exclusion.
 // Deliberately use offscreen plain surfaces, not texture-level aliases.
 static void TestReadback(IDirect3DDevice9* device) {
@@ -352,8 +398,9 @@ static void TestNullTarget(IDirect3DDevice9* device) {
 // float/16-bit precision. The native oracle (D3DX 9.35 on an NVIDIA
 // adapter) reports 65792 calls for 257x256 and the same first texels.
 static LONG fill_calls;
-static void WINAPI FillCallback(D3DXVECTOR4* out, const D3DXVECTOR2* uv,
-                                const D3DXVECTOR2* texel, void* data) {
+// The host invokes this callback; export it as an explicit lift root.
+__declspec(dllexport) void WINAPI FillCallback(D3DXVECTOR4* out, const D3DXVECTOR2* uv,
+                                              const D3DXVECTOR2* texel, void* data) {
   (void)texel;
   (void)data;
   InterlockedIncrement(&fill_calls);
@@ -451,6 +498,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
   TestRasterStatus(device);
   TestMaterialAndLights(device);
+  TestLitDraw(device);
   TestMalformedDds(device);
   TestReadback(device);
   TestUpdateTexture(device);
