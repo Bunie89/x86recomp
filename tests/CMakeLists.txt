@@ -290,6 +290,11 @@ if(WIN32)
     PROPERTIES
     TIMEOUT 60
     ENVIRONMENT_MODIFICATION "${_hle_fixture_path}")
+  # The two loader-barrier scenarios keep a companion in DllMain while
+  # several threads resolve. Their event waits are bounded well below this,
+  # but a loaded CI runner needs more than the default headroom.
+  set_tests_properties(hle_runtime_stage hle_runtime_dependency
+    PROPERTIES TIMEOUT 120)
 endif()
 
 # display_modes_test: the display mode list (hle/display_modes.h) for

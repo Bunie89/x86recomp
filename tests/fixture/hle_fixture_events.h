@@ -41,7 +41,9 @@ inline void SignalEvent(const wchar_t* variable) {
 }
 
 // A bounded wait: a missing fixture must not hang the loader forever.
-inline void WaitEvent(const wchar_t* variable, DWORD timeout_ms = 15000) {
+// The bound is only a safety net; the fixture's own waits are much shorter
+// and always signal the release, including on failure.
+inline void WaitEvent(const wchar_t* variable, DWORD timeout_ms = 60000) {
   const std::wstring name = EnvName(variable);
   if (name.empty()) return;
   HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, name.c_str());

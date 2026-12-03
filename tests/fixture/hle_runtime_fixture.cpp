@@ -175,16 +175,21 @@ void TestStage() {
   const std::wstring release_name = EventName(L"release");
   const std::wstring load_go_name = EventName(L"load_go");
   const std::wstring resolve_go_name = EventName(L"resolve_go");
+  const std::wstring resolver_ready_name = EventName(L"resolver_ready");
   const std::wstring resolver_entered_name = EventName(L"resolver_entered");
   HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, ready_name.c_str());
   HANDLE release = CreateEventW(nullptr, TRUE, FALSE, release_name.c_str());
   HANDLE load_go = CreateEventW(nullptr, TRUE, FALSE, load_go_name.c_str());
   HANDLE resolve_go = CreateEventW(nullptr, TRUE, FALSE, resolve_go_name.c_str());
+  HANDLE resolver_ready =
+      CreateEventW(nullptr, FALSE, FALSE, resolver_ready_name.c_str());
   HANDLE resolver_entered =
       CreateEventW(nullptr, FALSE, FALSE, resolver_entered_name.c_str());
-  if (!ready || !release || !load_go || !resolve_go || !resolver_entered) {
+  if (!ready || !release || !load_go || !resolve_go || !resolver_ready ||
+      !resolver_entered) {
     Check(false, "cannot create the stage fixture events");
-    for (HANDLE event : {ready, release, load_go, resolve_go, resolver_entered})
+    for (HANDLE event : {ready, release, load_go, resolve_go, resolver_ready,
+                         resolver_entered})
       if (event) CloseHandle(event);
     return;
   }
@@ -202,18 +207,24 @@ void TestStage() {
   // Both threads exist before the load begins. Windows does not run a
   // thread created after another thread has entered DllMain until that
   // initialization finishes, so creating the resolver later would prove
-  // nothing about the HLE's own wait.
+  // nothing about the HLE's own wait. Even a resolver created before the
+  // load can still be blocked at thread startup if it has not been
+  // scheduled when the loader lock is taken, so it signals resolver_ready
+  // before waiting for its turn.
   std::thread loader([&] {
-    if (!Wait(load_go, 15000)) return;
+    if (!Wait(load_go, 30000)) return;
     loader_started = true;
     first = ProcAddress(module, "HleFixtureStageExport");
   });
   std::thread resolver([&] {
-    if (!Wait(resolve_go, 15000)) return;
+    SetEvent(resolver_ready);
+    if (!Wait(resolve_go, 30000)) return;
     resolver_started = true;
     SetEvent(resolver_entered);
     second = ProcAddress(module, "HleFixtureStageExport");
   });
+  Check(Wait(resolver_ready, 15000),
+        "the stage resolver thread is running before the load");
   SetEvent(load_go);
   Check(Wait(ready, 15000), "stage companion reached its DllMain barrier");
   SetEvent(resolve_go);
@@ -287,6 +298,7 @@ void TestStage() {
         "resolved calls never enter companion loading");
 
   CloseHandle(resolver_entered);
+  CloseHandle(resolver_ready);
   CloseHandle(resolve_go);
   CloseHandle(load_go);
   CloseHandle(release);
@@ -543,21 +555,27 @@ void TestDependency() {
   const std::wstring release_name = EventName(L"release2");
   const std::wstring load_go_name = EventName(L"load_go2");
   const std::wstring resolve_go_name = EventName(L"resolve_go2");
+  const std::wstring parent_ready_name = EventName(L"parent_ready2");
+  const std::wstring child_ready_name = EventName(L"child_ready2");
   const std::wstring parent_entered_name = EventName(L"parent_entered2");
   const std::wstring child_entered_name = EventName(L"child_entered2");
   HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, ready_name.c_str());
   HANDLE release = CreateEventW(nullptr, TRUE, FALSE, release_name.c_str());
   HANDLE load_go = CreateEventW(nullptr, TRUE, FALSE, load_go_name.c_str());
   HANDLE resolve_go = CreateEventW(nullptr, TRUE, FALSE, resolve_go_name.c_str());
+  HANDLE parent_ready =
+      CreateEventW(nullptr, FALSE, FALSE, parent_ready_name.c_str());
+  HANDLE child_ready =
+      CreateEventW(nullptr, FALSE, FALSE, child_ready_name.c_str());
   HANDLE parent_entered =
       CreateEventW(nullptr, FALSE, FALSE, parent_entered_name.c_str());
   HANDLE child_entered =
       CreateEventW(nullptr, FALSE, FALSE, child_entered_name.c_str());
-  if (!ready || !release || !load_go || !resolve_go || !parent_entered ||
-      !child_entered) {
+  if (!ready || !release || !load_go || !resolve_go || !parent_ready ||
+      !child_ready || !parent_entered || !child_entered) {
     Check(false, "cannot create the dependency fixture events");
-    for (HANDLE event :
-         {ready, release, load_go, resolve_go, parent_entered, child_entered})
+    for (HANDLE event : {ready, release, load_go, resolve_go, parent_ready,
+                         child_ready, parent_entered, child_entered})
       if (event) CloseHandle(event);
     return;
   }
@@ -569,29 +587,39 @@ void TestDependency() {
   std::atomic<uint32_t> parent_result{0xFFFFFFFF}, parent_proc{0}, child_proc{0};
   std::atomic<bool> loader_started{false}, parent_started{false},
       child_started{false};
-  // All three threads exist before LoadLibrary begins. The parent resolver
-  // waits on the parent host's publication; the child resolver waits on the
-  // managed load gate because the OS already loaded the child as an
-  // implicit dependency but its HLE entry has no managed load yet.
+  // All three threads exist before LoadLibrary begins, and both resolvers
+  // signal that they are running before the loader is released. A thread
+  // created before the load can still be blocked at thread startup if it
+  // has not been scheduled when the Windows loader lock is taken. The
+  // parent resolver waits on the parent host's publication; the child
+  // resolver waits on the managed load gate because the OS already loaded
+  // the child as an implicit dependency but its HLE entry has no managed
+  // load yet.
   std::thread loader([&] {
-    if (!Wait(load_go, 15000)) return;
+    if (!Wait(load_go, 30000)) return;
     loader_started = true;
     parent_result = CallHandler(parent, {});
   });
   std::thread parent_resolver([&] {
-    if (!Wait(resolve_go, 15000)) return;
+    SetEvent(parent_ready);
+    if (!Wait(resolve_go, 30000)) return;
     parent_started = true;
     SetEvent(parent_entered);
     parent_proc = ProcAddress(ModuleHandle("d3d8.dll"), "HleFixtureParentHandler");
   });
   std::thread child_resolver([&] {
-    if (!Wait(resolve_go, 15000)) return;
+    SetEvent(child_ready);
+    if (!Wait(resolve_go, 30000)) return;
     child_started = true;
     SetEvent(child_entered);
     child_proc =
         ProcAddress(ModuleHandle("d3d9.dll"), "HleFixtureChildHandler");
   });
 
+  const bool parent_ready_ok = Wait(parent_ready, 15000);
+  const bool child_ready_ok = Wait(child_ready, 15000);
+  Check(parent_ready_ok && child_ready_ok,
+        "both dependency resolvers are running before the load");
   SetEvent(load_go);
   Check(Wait(ready, 15000), "the parent companion reached its DllMain barrier");
   Check(GetModuleHandleW(L"librecomp_d3d9.dll") != nullptr,
@@ -674,6 +702,8 @@ void TestDependency() {
 
   CloseHandle(child_entered);
   CloseHandle(parent_entered);
+  CloseHandle(child_ready);
+  CloseHandle(parent_ready);
   CloseHandle(resolve_go);
   CloseHandle(load_go);
   CloseHandle(release);

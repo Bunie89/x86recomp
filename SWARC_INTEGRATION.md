@@ -780,6 +780,18 @@ the observed state on failure. `hle_modules`' cross-host test also asserts the
 load-gate wait, so the portable state machine and the real Windows loader are
 covered by the same evidence.
 
+*The first hosted run of the corrected dependency test still exposed a
+thread-start race.* The docs-only follow-up run (`0544184`) failed
+`hle_runtime_dependency`: a resolver thread created before the load had not been
+scheduled when the loader lock was taken, so it did not reach its event wait
+before the test-only companion's 15 s barrier expired. The runtime was not at
+fault; the fixture assumed that creating a thread meant it was running. Each
+resolver now signals a `*_ready` event before waiting for its turn, and the main
+thread waits for every resolver to report running *before* releasing
+`LoadLibraryW`. The resolver event waits are 30 s, the test-only companion
+barrier is 60 s, and the two loader-barrier tests have a 120 s CTest timeout. A
+100x local loop (1,000 scenario runs) after the change is green.
+
 *Resolution consulted the loader before published definitions.* `ProcAddress` and
 the unresolved path of `CallThunk` called `EnsureCompanion` first. A published
 static handler could therefore be preceded by an unnecessary load attempt, and a
@@ -858,12 +870,14 @@ HLE module until the declaration API exists.
 
 - Native Windows x64, RelWithDebInfo, UCRT GCC 16.2.0 for C and Clang 23.1.5 for
   C++.
-- Full suite: **67/67 passed in 61.47 s** (one new test, `hle_runtime_modules`).
+- Full suite: **67/67 passed** (61.47 s in the first run; the final run took
+  90.06 s on a busy host, with the same result).
 - `hle_modules`: **1001/1001 runs, 0 failures, 0 hangs** (32.5 s). The table,
   mapping and load-gate-waiter additions are included.
 - Windows companion fixture: all ten scenarios (stage, fail-load, data-fail, dep,
   static-fallback, modules, real-proc, real-d3d, real-audio, real-input) were
-  repeated **50 times, 500 runs, 0 failures** (30.8 s).
+  repeated **50 times, 500 runs, 0 failures** (30.8 s) before the resolver-ready
+  handshake, and **100 times, 1,000 runs, 0 failures** (62.7 s) after it.
 - The corrected `stage` and `dep` runs report a nonzero waiter/gate count while the
   companion is blocked in `DllMain`, so the concurrent resolution is proven to be
   inside the runtime's wait, not merely an unscheduled thread.
@@ -889,6 +903,9 @@ enhancements disabled (AA, anisotropic filtering and render-target effects off).
 
 **Hosted CI.** Run `46999357041` passed on `82df248` (Windows x64 UCRT64,
 7m19s), including the full suite with `hle_runtime_modules` and the corrected
-loader-concurrency scenarios. The external-`DllMain`/external-`LoadLibrary` cases,
-allocation failure during publication and the lazy data-export binding described
-above remain outside this pass's guarantees.
+loader-concurrency scenarios. The docs-only follow-up on `0544184` failed only
+`hle_runtime_dependency` because of the thread-start race described above; the
+resolver-ready handshake is the fix and is covered by the 1,000-run local loop.
+The external-`DllMain`/external-`LoadLibrary` cases, allocation failure during
+publication and the lazy data-export binding described above remain outside this
+pass's guarantees.
