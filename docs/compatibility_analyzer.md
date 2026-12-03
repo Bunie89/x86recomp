@@ -48,7 +48,7 @@ The analyzer can therefore fail a build early for missing imports and
 unimplemented instructions. It cannot prove that a game's own data,
 timing, or GPU use is compatible.
 
-## Proposed pieces
+## Report formats and remaining work
 
 ### 1. Machine-readable HLE manifest (implemented)
 
@@ -62,23 +62,21 @@ Status is `handler-x86`, `handler-x86-x64`, `declared`, `data`, or
 `provided-only`; the last has an empty export field. The optional
 companion column identifies the runtime's mapped DLL.
 
-### 2. Lift report as data
+### 2. Lift diagnostics (implemented)
 
-The lifter's text summary already counts functions, instructions, jump
-tables and unimplemented sites. Add `--report-json` beside it:
+The lifter produces `lift_diagnostics.tsv` alongside `lift_report.txt`.
+The first line is `recomp-lift-diagnostics<TAB>1`. The following rows
+identify a site by guest virtual address:
 
-```json
-{
-  "image": {"x64": false, "sections": [...]},
-  "functions": [{"va": "0x401000", "size": 32, "source": "export"}],
-  "unimplemented": [{"va": "0x402000", "mnemonic": "insb"}],
-  "jump_tables": [{"va": "0x403000", "kind": "sub", "recovered": true}],
-  "weak_targets": [{"va": "0x404000", "reason": "undecodable"}]
-}
+```text
+unsupported<TAB>0x402000<TAB>insb
+indirect<TAB>0x403000<TAB>indexed-memory
 ```
 
-The internal statistics and table records exist; this is mostly
-serialization.
+With `--lift-diagnostics` and `--json`, the analyzer adds
+`unsupported_instructions` and `unresolved_indirect_jumps` arrays. Each
+entry has `va` and either `mnemonic` or `kind`. These fields are absent
+when no diagnostics were supplied.
 
 ### 3. Comparison and policy
 
@@ -135,11 +133,8 @@ the evidence.
 - Full behavioural compatibility: **not feasible statically**. Keep it as
   a runtime smoke/SEH/frame test, outside the analyzer.
 
-## Suggested first deliverable
+## Possible workflow improvement
 
-A `recomp_compat` host tool that takes `--exe`, `--symbols`, `--manifest`,
-`--hle-manifest`, and `--json-out`, runs the existing lifter in a
-report-only mode, and prints the three sections above. It should exit
-non-zero for the fatal class only. This is a build-time tool, not a new
-runtime dependency, and it can share the lifter's decoder and image
-reader rather than growing a second PE parser.
+A future report-only lifter mode could skip writing generated C++ and
+let the analyzer invoke it directly with the project's symbols and
+manifest.
