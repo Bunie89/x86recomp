@@ -856,6 +856,7 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceData", DID8_GetDeviceDa
   InputDevice* d = Dev(c);
   uint32_t obj_size = Arg(c, 1), out = Arg(c, 2), inout = Arg(c, 3), flags = Arg(c, 4);
   if (!d->acquired) return DIERR_NOTACQUIRED;
+  if (!inout) return DIERR_INVALIDPARAM;
   if (!d->buffer_size) return DIERR_INVALIDPARAM;  // DIERR_NOTBUFFERED
   if (obj_size != 16 && obj_size != 20) return DIERR_INVALIDPARAM;
   std::lock_guard<std::mutex> l(g_mu);
@@ -896,6 +897,7 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8W::EnumObjects", DID8W_EnumObjects,
 uint32_t GetObjectInfo(Ctx& c, bool wide) {
   InputDevice* d = Dev(c);
   uint32_t out = Arg(c, 1), obj = Arg(c, 2), how = Arg(c, 3);
+  if (!out || Rd32(out) < 4) return DIERR_INVALIDPARAM;
   if (d->pad < 0) return DIERR_NOTFOUND;
   uint8_t o[kObjectInstanceSize];
   for (int i = 0; i < kPadObjects; i++) {
@@ -906,9 +908,9 @@ uint32_t GetObjectInfo(Ctx& c, bool wide) {
     if ((how == DIPH_BYOFFSET && ofs == obj) || (how == DIPH_BYID && (type & 0xFFFFFF) == (obj & 0xFFFFFF))) {
       uint8_t w[kObjectInstanceSizeW];
       if (wide) WidenObject(o, w);
-      const uint32_t size =
-          std::min<uint32_t>(Rd32(out), wide ? kObjectInstanceSizeW : kObjectInstanceSize);
-      std::memcpy(GPtr(out + 4), (wide ? w : o) + 4, size - 4);
+      const uint32_t native = wide ? kObjectInstanceSizeW : kObjectInstanceSize;
+      const uint32_t size = std::min<uint32_t>(Rd32(out), native);
+      if (size > 4) std::memcpy(GPtr(out + 4), (wide ? w : o) + 4, size - 4);
       return DI_OK;
     }
   }

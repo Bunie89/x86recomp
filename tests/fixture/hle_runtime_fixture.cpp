@@ -1306,9 +1306,22 @@ void TestLegacy() {
   constexpr recomp::gaddr kStr2 = kScratch + 0x2900;
   constexpr recomp::gaddr kAccel = kScratch + 0x2A00;
   constexpr recomp::gaddr kDdbltfx = kScratch + 0x2B00;
+  constexpr recomp::gaddr kDeviceId = kScratch + 0x3000;
+  constexpr recomp::gaddr kDiOut = kScratch + 0x3400;
+  constexpr recomp::gaddr kDiGuid = kScratch + 0x3440;
+  constexpr recomp::gaddr kDiDeviceOut = kScratch + 0x3480;
+  constexpr recomp::gaddr kDiObjectInfo = kScratch + 0x3500;
 
   const GUID iid_dd2 = {0xB3A6F3E0, 0x2B43, 0x11CF,
                         {0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56}};
+  const GUID iid_dd4 = {0x9c59509a, 0x39bd, 0x11d1,
+                        {0x8c, 0x4a, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5}};
+  const GUID iid_unknown = {0x00000000, 0x0000, 0x0000,
+                            {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+  const GUID iid_dinput8 = {0xBF798030, 0x483A, 0x4DA2,
+                            {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+  const GUID pad_guid = {0x9A6F1D20, 0xD5A0, 0x11CF,
+                         {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
   const GUID iid_dds7 = {0x06675a80, 0x3b9b, 0x11d2,
                          {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
   const GUID iid_clipper = {0x6C14DB85, 0xA733, 0x11CE,
@@ -1325,6 +1338,43 @@ void TestLegacy() {
   Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0 && Rd32(kOut2) == dd,
         "IDirectDraw2 QueryInterface returns the same object");
   (void)LegacyMethod(dd, 2, {});  // the interface reference
+
+  // IDirectDraw4::GetDeviceIdentifier fills the 1064-byte
+  // DDDEVICEIDENTIFIER; IDirectDraw7 fills DDDEVICEIDENTIFIER2 (1072).
+  // The old interface must not write the extra dwWHQLLevel word.
+  WriteGuid(kGuid, iid_dd4);
+  Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0 && Rd32(kOut2) != 0,
+        "IDirectDraw4 QueryInterface returns a facade");
+  const uint32_t dd4 = Rd32(kOut2);
+  std::memset(GPtr(kDeviceId), 0xA5, 1080);
+  Check(LegacyMethod(dd4, 27, {kDeviceId, 0}) == 0 &&
+            std::strcmp(reinterpret_cast<const char*>(GPtr(kDeviceId)),
+                        "nv4_disp.dll") == 0 &&
+            Rd32(kDeviceId + 1032) == 0x10DE,
+        "IDirectDraw4 GetDeviceIdentifier fills DDDEVICEIDENTIFIER");
+  Check(recomp::Rd8(kDeviceId + 1064) == 0xA5 &&
+            recomp::Rd8(kDeviceId + 1079) == 0xA5,
+        "IDirectDraw4 GetDeviceIdentifier leaves bytes past 1064 alone");
+  WriteGuid(kGuid, iid_dd4);
+  Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0 && Rd32(kOut2) == dd4,
+        "repeated IDirectDraw4 QueryInterface returns the same facade");
+  (void)LegacyMethod(dd4, 2, {});  // the second facade reference
+  WriteGuid(kGuid, iid_unknown);
+  Check(LegacyMethod(dd4, 0, {kGuid, kOut}) == 0 && Rd32(kOut) == dd,
+        "a DirectDraw 4 facade shares the canonical IUnknown identity");
+  (void)LegacyMethod(dd, 2, {});   // the IUnknown reference
+  (void)LegacyMethod(dd4, 2, {});  // the facade reference
+
+  std::memset(GPtr(kDeviceId), 0xA5, 1080);
+  Check(LegacyMethod(dd, 27, {kDeviceId, 0}) == 0 &&
+            Rd32(kDeviceId + 1064) == 1,
+        "IDirectDraw7 GetDeviceIdentifier writes dwWHQLLevel");
+  Check(recomp::Rd8(kDeviceId + 1072) == 0xA5,
+        "IDirectDraw7 GetDeviceIdentifier leaves bytes past 1072 alone");
+  Check(LegacyMethod(dd, 27, {0, 0}) == 0x80070057 &&
+            LegacyMethod(dd, 27, {kDeviceId, 1}) == 0x80070057,
+        "GetDeviceIdentifier rejects a null output or nonzero flags");
+
   WriteGuid(kGuid, iid_dds7);
   Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0x80004002 &&
             Rd32(kOut2) == 0,
@@ -1481,6 +1531,28 @@ void TestLegacy() {
         "GetCaps returns the palette flags");
   Check(LegacyMethod(surface, 17, {kOut}) == 0x80004001,
         "GetDC fails explicitly (no GDI rasterisation)");
+
+  // DirectInput's GetObjectInfo used to subtract 4 from a guest-supplied
+  // dwSize without checking it. A zero or tiny size wrapped the copy length
+  // and overwrote the guest stack.
+  WriteGuid(kDiGuid, iid_dinput8);
+  Wr32(kDiOut, 0);
+  Check(LegacyCall("dinput8.dll", "DirectInput8Create",
+                   {0, 0x0800, kDiGuid, kDiOut, 0}) == 0 &&
+            Rd32(kDiOut) != 0,
+        "DirectInput8Create returns an object");
+  const uint32_t dinput = Rd32(kDiOut);
+  WriteGuid(kDiGuid, pad_guid);
+  Wr32(kDiDeviceOut, 0);
+  Check(LegacyMethod(dinput, 3, {kDiGuid, kDiDeviceOut, 0}) == 0 &&
+            Rd32(kDiDeviceOut) != 0,
+        "DirectInput creates a virtual pad");
+  const uint32_t di_device = Rd32(kDiDeviceOut);
+  Wr32(kDiObjectInfo, 0);
+  Check(LegacyMethod(di_device, 14, {kDiObjectInfo, 0, 1}) == 0x80070057,
+        "GetObjectInfo rejects a zero dwSize without wrapping the copy");
+  (void)LegacyMethod(di_device, 2, {});
+  (void)LegacyMethod(dinput, 2, {});
 
   // Global memory and process memory.
   std::memset(GPtr(kBuf), 0x5A, 64);

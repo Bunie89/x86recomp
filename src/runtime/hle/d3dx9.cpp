@@ -112,8 +112,12 @@ uint32_t LevelSize(gfx::Format f, uint32_t w, uint32_t h) {
   return gfx::RowPitch(f, w) * gfx::RowCount(f, h);
 }
 
-// Parses a DDS file; false (with *why) if it is not one we read.
-bool ParseDds(const uint8_t* p, uint32_t size, Image* img, std::string* why) {
+// Parses a DDS file; false (with *why) if it is not one we read. A
+// structurally invalid file is a data error (`unsupported` stays false);
+// a valid file the runtime cannot upload sets `unsupported`.
+bool ParseDds(const uint8_t* p, uint32_t size, Image* img, std::string* why,
+              bool* unsupported) {
+  *unsupported = false;
   if (size < 128 || std::memcmp(p, "DDS ", 4) != 0) {
     *why = "not a DDS file";
     return false;
@@ -126,6 +130,7 @@ bool ParseDds(const uint8_t* p, uint32_t size, Image* img, std::string* why) {
   }
   if (h.caps2 & DDSCAPS2_VOLUME) {
     *why = "volume DDS";
+    *unsupported = true;
     return false;
   }
   img->width = h.width;
@@ -145,18 +150,45 @@ bool ParseDds(const uint8_t* p, uint32_t size, Image* img, std::string* why) {
                   h.pf.flags, h.pf.fourcc, h.pf.rgb_bits, h.pf.r_mask, h.pf.g_mask,
                   h.pf.b_mask, h.pf.a_mask);
     *why = buf;
+    *unsupported = true;
     return false;
   }
-  uint32_t need = 0;
-  for (uint32_t i = 0; i < img->levels; i++)
-    need += LevelSize(f, std::max(1u, img->width >> i), std::max(1u, img->height >> i));
-  if (img->cube) need *= 6;
-  if (size - 128 < need) {
-    *why = "truncated DDS";
+  // A corrupt header must not index past the file or wrap the size sum.
+  // The device's 8192 limit also bounds every shift below by 14.
+  if (!img->width || !img->height || img->width > 8192 || img->height > 8192) {
+    *why = "DDS dimensions out of range";
     return false;
+  }
+  uint32_t max_levels = 1;
+  for (uint32_t w = img->width, hgt = img->height; w > 1 || hgt > 1;) {
+    w = std::max(1u, w >> 1);
+    hgt = std::max(1u, hgt >> 1);
+    max_levels++;
+  }
+  if (img->levels > max_levels) {
+    *why = "DDS has more mip levels than its dimensions allow";
+    return false;
+  }
+  const uint64_t available = size - 128;
+  uint64_t need = 0;
+  for (uint32_t i = 0; i < img->levels; i++) {
+    const uint32_t lw = std::max(1u, img->width >> i);
+    const uint32_t lh = std::max(1u, img->height >> i);
+    need += uint64_t(gfx::RowPitch(f, lw)) * gfx::RowCount(f, lh);
+    if (need > available) {
+      *why = "truncated DDS";
+      return false;
+    }
+  }
+  if (img->cube) {
+    need *= 6;
+    if (need > available) {
+      *why = "truncated cube DDS";
+      return false;
+    }
   }
   img->data = p + 128;
-  img->size = need;
+  img->size = uint32_t(need);
   return true;
 }
 
@@ -194,13 +226,18 @@ uint32_t CreateFromMemory(Ctx& c, bool cube, uint32_t device, uint32_t src, uint
   const uint8_t* p = reinterpret_cast<const uint8_t*>(GPtr(src));
   Image img;
   std::string why;
-  if (!ParseDds(p, size, &img, &why)) {
+  bool unsupported = false;
+  if (!ParseDds(p, size, &img, &why, &unsupported)) {
     char magic[5] = {};
     std::memcpy(magic, p, std::min<uint32_t>(4, size));
     for (char& ch : magic)
       if (ch && (ch < 32 || ch > 126)) ch = '.';
-    FatalF("d3dx9: texture from memory: %s (%u bytes, starts \"%s\"): not supported yet",
-           why.c_str(), size, magic);
+    if (unsupported)
+      FatalF("d3dx9: texture from memory: %s (%u bytes, starts \"%s\"): not supported yet",
+             why.c_str(), size, magic);
+    WarnF("d3dx9: texture from memory: %s (%u bytes, starts \"%s\")\n", why.c_str(), size,
+          magic);
+    return D3DXERR_INVALIDDATA;
   }
   if (img.cube != cube)
     FatalF("d3dx9: a %s DDS for a %s texture", img.cube ? "cube" : "2D",

@@ -50,6 +50,12 @@ struct Tagged : Object {
 uint32_t Vtable(const char* dll, const char* iface,
                 const std::vector<const char*>& methods);
 
+// A cached copy of `base` with one method replaced, for an interface whose
+// prefix is identical but one slot has a different signature. The copy is
+// in the same process-lifetime cache as Vtable, so Shutdown resets it.
+uint32_t VtableClone(const char* dll, const char* iface, uint32_t base,
+                     uint32_t method_count, uint32_t index, const char* handler);
+
 // Gives `obj` its guest pointer with `vtable`. Returns the pointer.
 uint32_t Publish(std::shared_ptr<Object> obj, uint32_t vtable);
 

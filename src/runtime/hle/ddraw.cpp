@@ -650,10 +650,44 @@ uint32_t DirectDrawVtable() {
        "GetDeviceIdentifier", "StartModeTest", "EvaluateMode"});
 }
 
-struct DirectDraw : com::Object {};
+struct DirectDraw : com::Object {
+  // A DirectDraw 4 facade is a separate guest interface because
+  // IDirectDraw4::GetDeviceIdentifier fills the 1064-byte
+  // DDDEVICEIDENTIFIER, while IDirectDraw7 fills the 1072-byte
+  // DDDEVICEIDENTIFIER2. `canonical` is the 7 object it came from (zero
+  // on the 7 object itself); the facade holds a reference to it.
+  // The canonical object remembers its one facade so repeated
+  // QueryInterface calls return the same pointer, as COM requires.
+  uint32_t canonical = 0;
+  uint32_t alias4 = 0;
+  DirectDraw* canonical_obj = nullptr;
+  ~DirectDraw() override {
+    if (canonical_obj) canonical_obj->alias4 = 0;
+    if (canonical) com::Release(canonical);
+  }
+};
 
 uint32_t NewDirectDraw() {
   return com::Publish(std::make_shared<DirectDraw>(), DirectDrawVtable());
+}
+
+// The first 27 methods are IDirectDraw4's prefix of the 7 vtable; only
+// GetDeviceIdentifier (slot 27) differs in both the handler and the
+// structure it fills.
+uint32_t DirectDraw4Vtable() {
+  constexpr uint32_t kMethods = 28;  // through GetDeviceIdentifier
+  return com::VtableClone("ddraw.dll", "IDirectDraw4", DirectDrawVtable(), kMethods,
+                          kMethods - 1, "IDirectDraw4::GetDeviceIdentifier");
+}
+
+uint32_t NewDirectDraw4(uint32_t canonical) {
+  auto dd = std::make_shared<DirectDraw>();
+  dd->canonical = canonical;
+  dd->canonical_obj = com::As<DirectDraw>(canonical);
+  com::AddRef(canonical);
+  const uint32_t guest = com::Publish(std::move(dd), DirectDraw4Vtable());
+  if (auto* owner = com::As<DirectDraw>(canonical)) owner->alias4 = guest;
+  return guest;
 }
 
 // DirectDrawEnumerateExA(callback, context, flags): one adapter, the
@@ -716,17 +750,32 @@ HLE("ddraw.dll", DirectDrawCreateEx, 4) {
 
 HLE_NAMED("ddraw.dll", "IDirectDraw7::QueryInterface", DD7_QueryInterface, 3) {
   uint32_t self = Arg(c, 0), iid = Arg(c, 1), out = Arg(c, 2);
-  // The older DirectDraw interfaces are prefixes of the 7 one (methods
-  // were only appended), so the same object answers all of them; a caller
-  // holding IDirectDraw/2/4 calls only the methods it knows.
-  if (com::GuidEq(iid, kIID_IDirectDraw7) || com::GuidEq(iid, kIID_IDirectDraw4) ||
-      com::GuidEq(iid, kIID_IDirectDraw2) || com::GuidEq(iid, kIID_IDirectDraw)) {
-    com::AddRef(self);
-    Wr32(out, self);
+  DirectDraw* dd = com::As<DirectDraw>(self);
+  if (!dd) FatalF("IDirectDraw7::QueryInterface on unknown object %08X", self);
+  const uint32_t canonical = dd->canonical ? dd->canonical : self;
+  // Interfaces 1, 2 and 4 are method prefixes of 7. The 4 interface has
+  // its own GetDeviceIdentifier signature, so it gets a facade with a
+  // distinct vtable; 1 and 2 cannot reach that method and share this one.
+  if (com::GuidEq(iid, kIID_IDirectDraw4)) {
+    if (dd->canonical) {
+      com::AddRef(self);
+      Wr32(out, self);
+    } else if (dd->alias4) {
+      com::AddRef(dd->alias4);
+      Wr32(out, dd->alias4);
+    } else {
+      Wr32(out, NewDirectDraw4(canonical));
+    }
+    return DD_OK;
+  }
+  if (com::GuidEq(iid, kIID_IDirectDraw7) || com::GuidEq(iid, kIID_IDirectDraw2) ||
+      com::GuidEq(iid, kIID_IDirectDraw) || com::GuidEq(iid, kIID_IUnknown)) {
+    com::AddRef(canonical);
+    Wr32(out, canonical);
     return DD_OK;
   }
   if (com::GuidEq(iid, kIID_IDirect3D7)) {
-    Wr32(out, D3D7For(self));
+    Wr32(out, D3D7For(canonical));
     return DD_OK;
   }
   guest::GUID g = com::ReadGuid(iid);
@@ -892,8 +941,8 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::GetFourCCCodes", DD7_GetFourCCCodes, 3) {
   return DD_OK;
 }
 
-HLE_NAMED("ddraw.dll", "IDirectDraw7::GetDeviceIdentifier", DD7_GetDeviceIdentifier, 3) {
-  guest::DDDEVICEIDENTIFIER2 id{};
+guest::DDDEVICEIDENTIFIER DeviceIdentifier() {
+  guest::DDDEVICEIDENTIFIER id{};
   std::strcpy(id.szDriver, "nv4_disp.dll");
   std::strcpy(id.szDescription, "NVIDIA GeForce3");
   id.liDriverVersionHigh = 0x00060000 | 14;  // 6.14.10.xxxx style
@@ -901,8 +950,25 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::GetDeviceIdentifier", DD7_GetDeviceIdentif
   id.dwVendorId = 0x10DE;
   id.dwDeviceId = 0x0200;
   id.guidDeviceIdentifier = {0xD7B71E3E, 0x4340, 0x11CF, {0x83, 0x63, 0x23, 0x01, 0xA4, 0xC2, 0xC3, 0x5B}};
+  return id;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDraw4::GetDeviceIdentifier", DD4_GetDeviceIdentifier, 3) {
+  const uint32_t out = Arg(c, 1);
+  if (!out || Arg(c, 2)) return DDERR_INVALIDPARAMS;
+  const guest::DDDEVICEIDENTIFIER id = DeviceIdentifier();
+  std::memcpy(GPtr(out), &id, sizeof id);
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDraw7::GetDeviceIdentifier", DD7_GetDeviceIdentifier, 3) {
+  const uint32_t out = Arg(c, 1);
+  if (!out || Arg(c, 2)) return DDERR_INVALIDPARAMS;
+  guest::DDDEVICEIDENTIFIER2 id{};
+  const guest::DDDEVICEIDENTIFIER common = DeviceIdentifier();
+  std::memcpy(&id, &common, sizeof common);
   id.dwWHQLLevel = 1;
-  std::memcpy(GPtr(Arg(c, 1)), &id, sizeof id);
+  std::memcpy(GPtr(out), &id, sizeof id);
   return DD_OK;
 }
 

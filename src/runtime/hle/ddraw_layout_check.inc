@@ -96,6 +96,15 @@ static_assert(offsetof(DDCAPS_DX7, dwNLVBCKeyCaps) == 324, "DDCAPS_DX7.dwNLVBCKe
 static_assert(offsetof(DDCAPS_DX7, dwNLVBFXCaps) == 328, "DDCAPS_DX7.dwNLVBFXCaps");
 static_assert(offsetof(DDCAPS_DX7, dwNLVBRops) == 332, "DDCAPS_DX7.dwNLVBRops");
 static_assert(offsetof(DDCAPS_DX7, ddsCaps) == 364, "DDCAPS_DX7.ddsCaps");
+static_assert(sizeof(DDDEVICEIDENTIFIER) == 1064, "DDDEVICEIDENTIFIER size");
+static_assert(offsetof(DDDEVICEIDENTIFIER, szDriver) == 0, "DDDEVICEIDENTIFIER.szDriver");
+static_assert(offsetof(DDDEVICEIDENTIFIER, szDescription) == 512, "DDDEVICEIDENTIFIER.szDescription");
+static_assert(offsetof(DDDEVICEIDENTIFIER, liDriverVersionLow) == 1024, "DDDEVICEIDENTIFIER.liDriverVersionLow");
+static_assert(offsetof(DDDEVICEIDENTIFIER, dwVendorId) == 1032, "DDDEVICEIDENTIFIER.dwVendorId");
+static_assert(offsetof(DDDEVICEIDENTIFIER, dwDeviceId) == 1036, "DDDEVICEIDENTIFIER.dwDeviceId");
+static_assert(offsetof(DDDEVICEIDENTIFIER, dwSubSysId) == 1040, "DDDEVICEIDENTIFIER.dwSubSysId");
+static_assert(offsetof(DDDEVICEIDENTIFIER, dwRevision) == 1044, "DDDEVICEIDENTIFIER.dwRevision");
+static_assert(offsetof(DDDEVICEIDENTIFIER, guidDeviceIdentifier) == 1048, "DDDEVICEIDENTIFIER.guidDeviceIdentifier");
 static_assert(sizeof(DDDEVICEIDENTIFIER2) == 1072, "DDDEVICEIDENTIFIER2 size");
 static_assert(offsetof(DDDEVICEIDENTIFIER2, szDriver) == 0, "DDDEVICEIDENTIFIER2.szDriver");
 static_assert(offsetof(DDDEVICEIDENTIFIER2, szDescription) == 512, "DDDEVICEIDENTIFIER2.szDescription");

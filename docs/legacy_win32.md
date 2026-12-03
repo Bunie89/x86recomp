@@ -43,11 +43,14 @@ size. `EnumDisplayModes` hands the callback the full 124-byte form
 because the callback's interface version is not known; a 108-byte-mode
 caller reads only its prefix.
 
-`GetDeviceIdentifier` is the one structure-filling method that cannot
-honour both layouts: `DDDEVICEIDENTIFIER` (DirectX 4) has no `dwSize`,
-and `DDDEVICEIDENTIFIER2` (DirectX 7) adds `dwWHQLLevel`. The runtime
-fills the 7 form. An old caller that calls this method through the shared
-object reads a 1072-byte structure into a 1064-byte one.
+`GetDeviceIdentifier` has no `dwSize`: `DDDEVICEIDENTIFIER` (DirectX 4)
+is 1064 bytes, while `DDDEVICEIDENTIFIER2` (DirectX 7) adds
+`dwWHQLLevel` and is 1072. QueryInterface for `IID_IDirectDraw4`
+therefore returns a facade with a vtable whose `GetDeviceIdentifier`
+fills only the old structure. `IID_IDirectDraw7` fills the 7 form, and
+both forms reject a null output or nonzero flags with
+`DDERR_INVALIDPARAMS`. The facade shares the canonical object's IUnknown
+identity and state.
 
 ### Clipper
 
@@ -233,14 +236,29 @@ uses those values when the faulting PC is in guest code, so
 `EXCEPTION_RECORD.ExceptionAddress` and the CONTEXT's `Eip`, `Esp`, `Ebp`,
 GP registers and flags are the faulting instruction's entry state, not
 the last spill. A push, call or enter stores the decremented ESP before
-its stack
-write, and leave stores the frame pointer before reading it. An
+its stack write, and leave stores the frame pointer before reading it. An
 instruction with several sequential accesses (a repeated string
 operation, PUSHA/POPA) reports the state at its first access. x87 and SSE
 state already live in `Ctx` and are exact. A fault in host code, or a
 nested fault inside a handler, still falls back to the last spill.
 64-bit guests keep the host-fault report instead of guest SEH dispatch
 (ARCHITECTURE.md).
+
+### Cost of exact fault contexts
+
+A 32-bit guest loop of 50,000 rounds x 4,096 DWORD read-modify-writes
+(204.8M iterations, 409.6M guest memory accesses) was lifted by the
+pre-context lifter at `203a5e3` and by the current lifter, then run
+against the same runtime on native Windows x64. The medians of five runs
+were 51.7 ms before and 652 ms after (12.6x). The loop is vectorisable,
+and the host compiler vectorises it without the compiler barriers that
+order each fault snapshot; the instrumented form cannot vectorise across
+guest instructions without losing the exact fault PC. A serialized
+pointer-chase loop of 200M dependent loads, which neither form can
+vectorise, measured 277.2 ms before and 291.2 ms after (5.0% slower). The
+per-access cost on non-vectorisable code is therefore small; the large
+relative regression is specific to memory loops the host compiler would
+otherwise vectorise. No exactness was traded for this measurement.
 
 ## Remaining deliberate gaps
 
@@ -250,17 +268,18 @@ nested fault inside a handler, still falls back to the last spill.
   while shutting down a worker.
 - `IMAGEHLP.DLL` and `SGL.DLL` are not provided; `LoadLibrary` reports
   `ERROR_MOD_NOT_FOUND`, which the callers tolerate.
-- Direct3D 2, surface device contexts, P8 palette rendering and the old
-  `GetDeviceIdentifier` size are the other deliberate limits described
-  above.
+- Direct3D 2, surface device contexts and P8 palette rendering are the
+  other deliberate limits described above.
 
 ## Verification
 
 - `hle_runtime_legacy` covers `DirectDrawCreate`, old-IID
-  `QueryInterface`, clipper/palette objects, the 108/124-byte descriptor
-  copies, `SetSurfaceDesc`, `GetDDInterface`, clipped colour fills,
-  reference counts, global memory, `ReadProcessMemory`,
-  `GetSystemDefaultLangID`, MCI, OEM conversion and accelerators.
+  `QueryInterface`, the 1064/1072-byte `GetDeviceIdentifier` forms,
+  clipper/palette objects, the 108/124-byte descriptor copies,
+  `SetSurfaceDesc`, `GetDDInterface`, clipped colour fills, reference
+  counts, a small DirectInput `GetObjectInfo` size (no wrapped copy),
+  global memory, `ReadProcessMemory`, `GetSystemDefaultLangID`, MCI, OEM
+  conversion and accelerators.
 - `hle_runtime_registry` covers typed seeding, value types, enumeration
   and bottom-up deletion.
 - `hle_runtime_profile` covers `win.ini` reads, the default return and
@@ -276,5 +295,9 @@ nested fault inside a handler, still falls back to the last spill.
   released page, catches each access violation with a guest SEH handler,
   retries after committing the page, and checks the exact PC, ESP, EBP
   and six GP registers (including the push's decremented ESP).
+- `runtime_d3d9_frame_fixture` exit 70 feeds a DDS with 0xFFFFFFFF mip
+  levels and checks `D3DXCreateTextureFromFileInMemory` returns
+  `D3DXERR_INVALIDDATA` instead of shifting past the word width or
+  wrapping the level-size sum.
 - `runtime_wide_window_fixture` checks `GetClassNameA/W` and
   `EnumWindows` from a real window.

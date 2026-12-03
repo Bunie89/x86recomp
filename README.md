@@ -52,7 +52,8 @@ its own branch.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) describes the design; `docs/` the
 observed behaviour of the middleware reimplemented here
-([docs/miles.md](docs/miles.md)).
+([docs/miles.md](docs/miles.md)). The proposed pre-recompilation audit is
+in [docs/compatibility_analyzer.md](docs/compatibility_analyzer.md).
 
 ## Using it from a game project
 

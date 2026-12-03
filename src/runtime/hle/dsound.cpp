@@ -870,7 +870,8 @@ HLE_NAMED("dsound.dll", "IDirectSoundBuffer8::Unlock", DSB8_Unlock, 5) {
   SoundBuffer* b = Buf(c);
   if (static bool once = false; !once && Env("AUDIO_LOG")) {
     once = true;
-    std::fprintf(stderr, "dsound: Unlock called from %08X (bytes %u)\n", Rd32(c.esp), Arg(c, 2));
+    std::fprintf(stderr, "dsound: Unlock called from %08X (bytes %llu)\n", Rd32(c.esp),
+                 static_cast<unsigned long long>(Arg(c, 2)));
   }
   if (b->primary) return DSERR_INVALIDCALL;
   Data& d = *b->data;

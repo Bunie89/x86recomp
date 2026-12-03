@@ -44,6 +44,21 @@ uint32_t Vtable(const char* dll, const char* iface,
   return vt;
 }
 
+uint32_t VtableClone(const char* dll, const char* iface, uint32_t base,
+                     uint32_t method_count, uint32_t index, const char* handler) {
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  const std::string key = std::string(iface) + "::" + handler;
+  auto it = g_vtables.find(key);
+  if (it != g_vtables.end()) return it->second;
+  if (!base || index >= method_count) return 0;
+  uint32_t vt = HeapAllocProcess(method_count * 4, false);
+  for (uint32_t i = 0; i < method_count; i++)
+    Wr32(vt + 4 * i,
+         i == index ? hle::ThunkFor(dll, handler) : Rd32(base + 4 * i));
+  g_vtables[key] = vt;
+  return vt;
+}
+
 uint32_t Publish(std::shared_ptr<Object> obj, uint32_t vtable) {
   uint32_t p = HeapAllocProcess(16, true);
   Wr32(p, vtable);

@@ -91,6 +91,31 @@ static void TestReadback(IDirect3DDevice9* device) {
   back->lpVtbl->Release(back);
 }
 
+// A corrupt DDS header must be a data error, not an out-of-bounds walk:
+// 0xFFFFFFFF mip levels would shift past the word width and wrap the
+// level-size sum.
+static void TestMalformedDds(IDirect3DDevice9* device) {
+  BYTE data[128] = {0};
+  memcpy(data, "DDS ", 4);
+  *(DWORD*)(data + 4) = 124;         // dwSize
+  *(DWORD*)(data + 12) = 16;         // dwHeight
+  *(DWORD*)(data + 16) = 16;         // dwWidth
+  *(DWORD*)(data + 28) = 0xFFFFFFFF; // dwMipMapCount
+  *(DWORD*)(data + 76) = 32;         // DDS_PIXELFORMAT.dwSize
+  *(DWORD*)(data + 80) = 0x40;       // DDPF_RGB
+  *(DWORD*)(data + 88) = 32;         // dwRGBBitCount
+  *(DWORD*)(data + 92) = 0x00FF0000; // R
+  *(DWORD*)(data + 96) = 0x0000FF00; // G
+  *(DWORD*)(data + 100) = 0x000000FF; // B
+  *(DWORD*)(data + 104) = 0xFF000000; // A
+  *(DWORD*)(data + 108) = 0x1000;    // DDSCAPS_TEXTURE
+  IDirect3DTexture9* texture = 0;
+  const HRESULT hr = D3DXCreateTextureFromFileInMemory(
+      device, data, sizeof data, &texture);
+  if (hr != 0x88760B59 /* D3DXERR_INVALIDDATA */ || texture)
+    ExitProcess(70);
+}
+
 // A system-memory chain's smaller mip must update a matching dynamic
 // destination, including the destination's CPU lock shadow.
 static void TestUpdateTexture(IDirect3DDevice9* device) {
@@ -366,6 +391,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_LIGHTING, FALSE);
   device->lpVtbl->SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+  TestMalformedDds(device);
   TestReadback(device);
   TestUpdateTexture(device);
   TestQueries(device);

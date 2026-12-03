@@ -1,0 +1,121 @@
+# Automatic game compatibility analyzer
+
+This is a feasibility design for a pre-recompilation report. It does not
+change the shipping runtime: the analyzer runs at build time, on the
+guest image and the project's symbol inputs, and reports what the runtime
+would need. It must stay game-agnostic; a game project supplies paths and
+overrides, never checks inside shared code.
+
+## What can be decided statically
+
+| Question | Data source | Confidence |
+| --- | --- | --- |
+| Which DLLs and exports does the image import? | PE import directory | High |
+| Is an imported name implemented by the runtime or a companion? | Generated HLE manifest (below) | High |
+| Which instructions did the lifter not implement? | Lifter decoder statistics | High for reached code |
+| Which indirect jumps and switch tables were not recovered? | Lifter function/table report | Medium; reachability is the limit |
+| Which middleware is present? | Import names, version resources, SHA-256 | High for identification, not for behaviour |
+| Will the game run? | Runtime smoke/SEH/frame checks | Not decidable statically |
+
+The analyzer can therefore fail a build early for missing imports and
+unimplemented instructions. It cannot prove that a game's own data,
+timing, or GPU use is compatible.
+
+## Proposed pieces
+
+### 1. A machine-readable HLE manifest
+
+The runtime already owns the authoritative list in
+`detail::ProvidedDlls()` and the registrar tables. Add a build step (or a
+`recomp_runtime --hle-manifest` mode) that emits:
+
+```text
+dll<TAB>guest name<TAB>host companion<TAB>ordinal<TAB>export<TAB>status
+```
+
+Status is `implemented`, `declared`, `data`, or `provided-only`. The
+manifest is generated from the same registration code the runtime uses,
+so it cannot drift from the handlers. The analyzer never needs to parse
+`src/runtime/hle` text.
+
+### 2. Lift report as data
+
+The lifter's text summary already counts functions, instructions, jump
+tables and unimplemented sites. Add `--report-json` beside it:
+
+```json
+{
+  "image": {"x64": false, "sections": [...]},
+  "functions": [{"va": "0x401000", "size": 32, "source": "export"}],
+  "unimplemented": [{"va": "0x402000", "mnemonic": "insb"}],
+  "jump_tables": [{"va": "0x403000", "kind": "sub", "recovered": true}],
+  "weak_targets": [{"va": "0x404000", "reason": "undecodable"}]
+}
+```
+
+The internal statistics and table records exist; this is mostly
+serialization.
+
+### 3. Comparison and policy
+
+The analyzer joins the PE import table to the HLE manifest and the lift
+report, then applies a policy:
+
+- fatal: a statically imported name has no handler and is not a documented
+  optional DLL;
+- fatal: a strong function contains an unimplemented instruction;
+- warning: an indirect jump or switch table has neither a recovered entry
+  nor a manifest entry;
+- warning: an imported middleware DLL is identified but its version is
+  untested;
+- info: weak pointer targets dropped as data, and manifest-only tables.
+
+A `--strict` mode turns the warnings into failures. A project can add a
+small allow-list for its own deliberate fallbacks, with a reason.
+
+### 4. Reachability is the hard part
+
+The lift report only covers functions the project asked for, plus code
+reached from the entry, exports, symbols and recovered pointers. A
+compatibility report must not claim that an unvisited byte is safe. The
+analyzer therefore reports coverage explicitly:
+
+```text
+code coverage: 3322 functions, 222991 instructions
+unreached executable bytes: ... (requires a whole-section scan to list)
+```
+
+A whole-section decode is a useful separate mode, but it will produce
+false positives from literal pools and data in executable sections. Mark
+those results as "candidate", not "fatal".
+
+### 5. Middleware identification
+
+Read the guest import names first; identify known modules through the
+same companion table the runtime uses. Fingerprint files by SHA-256 and
+version resource where the project supplies them, and report the version
+against the documented middleware notes (`Miles`, `Bink`, EAX builds).
+Do not infer behaviour from a DLL name alone; the hashes and exports are
+the evidence.
+
+## Feasibility and effort
+
+- HLE manifest and import comparison: **high feasibility**, small
+  (one build-time exporter plus a host tool).
+- Lift-report JSON and unimplemented-instruction report: **high**, the
+  lifter already has the data.
+- Jump-table/unreached-code report: **medium**; the manifest fallback and
+  false-positive policy are the real work.
+- Middleware version compatibility: **medium**; identification is easy,
+  claiming a version is supported is not.
+- Full behavioural compatibility: **not feasible statically**. Keep it as
+  a runtime smoke/SEH/frame test, outside the analyzer.
+
+## Suggested first deliverable
+
+A `recomp_compat` host tool that takes `--exe`, `--symbols`, `--manifest`,
+`--hle-manifest`, and `--json-out`, runs the existing lifter in a
+report-only mode, and prints the three sections above. It should exit
+non-zero for the fatal class only. This is a build-time tool, not a new
+runtime dependency, and it can share the lifter's decoder and image
+reader rather than growing a second PE parser.

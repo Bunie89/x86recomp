@@ -82,6 +82,14 @@ struct DDCAPS_DX7 {
   DDSCAPS2 ddsCaps;
 };
 
+struct DDDEVICEIDENTIFIER {
+  char szDriver[512];
+  char szDescription[512];
+  uint32_t liDriverVersionLow, liDriverVersionHigh;  // LARGE_INTEGER
+  DWORD dwVendorId, dwDeviceId, dwSubSysId, dwRevision;
+  GUID guidDeviceIdentifier;
+};
+
 struct DDDEVICEIDENTIFIER2 {
   char szDriver[512];
   char szDescription[512];
@@ -91,6 +99,9 @@ struct DDDEVICEIDENTIFIER2 {
   DWORD dwWHQLLevel;
   DWORD pad_;  // LARGE_INTEGER makes the SDK struct 8-aligned (1072 bytes)
 };
+
+static_assert(sizeof(DDDEVICEIDENTIFIER) == 1064);
+static_assert(sizeof(DDDEVICEIDENTIFIER2) == 1072);
 
 struct DDBLTFX {
   DWORD dwSize, dwDDFX, dwROP, dwDDROP, dwRotationAngle, dwZBufferOpCode,

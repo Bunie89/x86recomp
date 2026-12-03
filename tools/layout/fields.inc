@@ -94,6 +94,15 @@
   F(DDCAPS_DX7, dwNLVBFXCaps, dwNLVBFXCaps);
   F(DDCAPS_DX7, dwNLVBRops, dwNLVBRops);
   F(DDCAPS_DX7, ddsCaps, ddsCaps);
+  S(DDDEVICEIDENTIFIER);
+  F(DDDEVICEIDENTIFIER, szDriver, szDriver);
+  F(DDDEVICEIDENTIFIER, szDescription, szDescription);
+  F(DDDEVICEIDENTIFIER, liDriverVersionLow, liDriverVersion);
+  F(DDDEVICEIDENTIFIER, dwVendorId, dwVendorId);
+  F(DDDEVICEIDENTIFIER, dwDeviceId, dwDeviceId);
+  F(DDDEVICEIDENTIFIER, dwSubSysId, dwSubSysId);
+  F(DDDEVICEIDENTIFIER, dwRevision, dwRevision);
+  F(DDDEVICEIDENTIFIER, guidDeviceIdentifier, guidDeviceIdentifier);
   S(DDDEVICEIDENTIFIER2);
   F(DDDEVICEIDENTIFIER2, szDriver, szDriver);
   F(DDDEVICEIDENTIFIER2, szDescription, szDescription);
