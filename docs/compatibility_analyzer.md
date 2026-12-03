@@ -23,6 +23,16 @@ handlers, and transitive imports are outside this report.
 indicator, ordered import entries, and counts. `registration` describes what
 the manifest contains; `available` also accounts for guest architecture.
 
+Pass `--lift-diagnostics generated/lift_diagnostics.tsv` using the output
+directory from lifting the same image. This adds unsupported instruction
+sites and indirect jumps with no statically resolved targets to both
+report formats. Unsupported instructions cause exit status 1. Unresolved
+jumps are informational: `indexed-memory` may indicate a switch table;
+`dynamic-dispatch` also includes ordinary tail calls through pointers.
+The report covers only code reached by the lift, including any companion
+images lifted with it. The analyzer does not verify that the supplied
+diagnostics came from this image.
+
 ## What can be decided statically
 
 | Question | Data source | Confidence |

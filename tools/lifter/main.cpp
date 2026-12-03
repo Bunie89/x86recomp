@@ -468,6 +468,7 @@ int main(int argc, char** argv) {
   std::filesystem::create_directories(outdir);
   lifter::Emitter em(p, dec);
   lifter::EmitStats stats;
+  std::map<uint64_t, bool> indirect_jumps;
   std::map<std::string, std::string> files;
   std::string body, report_warnings;
   std::set<uint64_t> refs;
@@ -511,6 +512,13 @@ int main(int argc, char** argv) {
     }
     lifter::Function f;
     lifter::BuildFunction(p, dec, e, &f);
+    for (const auto& [va, in] : f.insns) {
+      uint64_t target = 0;
+      if (lifter::Classify(p, f, in, &target) != lifter::Flow::TailDispatch) continue;
+      const auto& operand = in.ops[0];
+      indirect_jumps.try_emplace(va, operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                                     operand.mem.index != ZYDIS_REGISTER_NONE);
+    }
     for (const auto& w : f.warnings) {
       char buf[32];
       std::snprintf(buf, sizeof buf, "%08llX: ", (unsigned long long)e);
@@ -579,6 +587,20 @@ int main(int argc, char** argv) {
     }
   }
   WriteIfChanged(std::filesystem::path(outdir) / "lift_report.txt", report);
+  std::string diagnostics = "recomp-lift-diagnostics\t1\n";
+  auto append_site = [&](const char* kind, uint64_t va, const char* detail) {
+    char address[24];
+    std::snprintf(address, sizeof address, "0x%llx", (unsigned long long)va);
+    diagnostics += std::string(kind) + "\t" + address + "\t" + detail + "\n";
+  };
+  for (const auto& [va, mnemonic] : stats.unsupported_sites)
+    append_site("unsupported", va, mnemonic.c_str());
+  for (const auto& [va, indexed] : indirect_jumps)
+    append_site("indirect", va, indexed ? "indexed-memory" : "dynamic-dispatch");
+  if (!WriteIfChanged(std::filesystem::path(outdir) / "lift_diagnostics.tsv", diagnostics)) {
+    std::fprintf(stderr, "cannot write lift_diagnostics.tsv\n");
+    return 1;
+  }
   std::printf("instructions: %llu, unimplemented sites: %llu, files: %zu\n",
               (unsigned long long)stats.insns, (unsigned long long)unimpl,
               files.size());

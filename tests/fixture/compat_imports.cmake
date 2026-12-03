@@ -29,3 +29,15 @@ file(REMOVE "${empty_manifest}")
 if(NOT result STREQUAL "2" OR NOT error MATCHES "invalid or truncated PE")
   message(FATAL_ERROR "Expected a PE input error: ${result}\n${error}")
 endif()
+
+set(diagnostics "${CMAKE_CURRENT_BINARY_DIR}/compat-lift-diagnostics.tsv")
+file(WRITE "${diagnostics}" "recomp-lift-diagnostics\t1\nunsupported\t0x401000\tinsb\nindirect\t0x401002\tindexed-memory\n")
+execute_process(COMMAND "${COMPAT}" --exe "${IMAGE}" --hle-manifest "${MANIFEST}"
+  --lift-diagnostics "${diagnostics}" --json RESULT_VARIABLE result OUTPUT_VARIABLE json)
+file(REMOVE "${diagnostics}")
+string(JSON mnemonic GET "${json}" unsupported_instructions 0 mnemonic)
+string(JSON jump_kind GET "${json}" unresolved_indirect_jumps 0 kind)
+if(NOT result STREQUAL "1" OR NOT mnemonic STREQUAL "insb" OR
+   NOT jump_kind STREQUAL "indexed-memory")
+  message(FATAL_ERROR "Expected lift diagnostics: ${result}\n${json}")
+endif()

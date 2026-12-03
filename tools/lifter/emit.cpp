@@ -636,6 +636,7 @@ class InsnEmitter {
   void L(const std::string& s) { out_ += "    " + s + "\n"; }
   void Unimpl() {
     stats_.unimplemented[ZydisMnemonicGetString(d_.mnemonic)]++;
+    stats_.unsupported_sites.try_emplace(in_.va, ZydisMnemonicGetString(d_.mnemonic));
     L(Fmt("LIFT_SPILL; ::recomp::Unimplemented(c, %s, \"%s\");",
           Hex(in_.va).c_str(), ZydisMnemonicGetString(d_.mnemonic)));
   }
@@ -3740,6 +3741,7 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
         o += Fmt("    LIFT_SPILL; ::recomp::Unimplemented(c, 0x%llXu, \"undecodable\");\n",
                  U(in.va));
         stats->unimplemented["(undecodable)"]++;
+        stats->unsupported_sites.try_emplace(in.va, "undecodable");
       } else if (in.va == fused_jcc) {
         o += "    // with the compare above\n";
       } else {

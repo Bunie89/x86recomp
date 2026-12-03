@@ -15,6 +15,7 @@ namespace lifter {
 struct EmitStats {
   uint64_t insns = 0;
   std::map<std::string, uint64_t> unimplemented;  // mnemonic -> count
+  std::map<uint64_t, std::string> unsupported_sites;
 };
 
 std::string FnName(uint64_t va);

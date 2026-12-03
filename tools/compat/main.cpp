@@ -163,8 +163,70 @@ void JsonString(std::ostream& out, std::string_view text) {
   out << '"';
 }
 
-int Report(const char* exe, const char* manifest_path, bool json) {
+struct Site {
+  std::string address, detail;
+};
+
+struct Diagnostics {
+  std::vector<Site> unsupported, indirect;
+};
+
+Diagnostics ReadDiagnostics(const char* path) {
+  std::ifstream file(path);
+  std::string line;
+  auto next_line = [&] {
+    if (!std::getline(file, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+  };
+  if (!next_line() || line != "recomp-lift-diagnostics\t1")
+    throw std::runtime_error("invalid lift diagnostics header");
+  Diagnostics result;
+  while (next_line()) {
+    std::istringstream row(line);
+    std::string kind;
+    Site site;
+    if (!std::getline(row, kind, '\t') || !std::getline(row, site.address, '\t') ||
+        !std::getline(row, site.detail) || !site.address.starts_with("0x") ||
+        site.address.size() < 3 || site.address.size() > 18 ||
+        site.address.find_first_not_of("0123456789abcdef", 2) != std::string::npos ||
+        site.detail.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") !=
+            std::string::npos ||
+        (kind != "unsupported" && kind != "indirect"))
+      throw std::runtime_error("invalid lift diagnostics row");
+    auto& sites = kind == "unsupported" ? result.unsupported : result.indirect;
+    sites.push_back(std::move(site));
+  }
+  if (file.bad()) throw std::runtime_error("could not read lift diagnostics");
+  return result;
+}
+
+void ReportSites(const char* key, const char* detail_key,
+                 const std::vector<Site>& sites, bool json) {
+  if (json) std::cout << ",\"" << key << "\":[";
+  else std::cout << key << " (" << sites.size() << "):\n";
+  bool first = true;
+  for (const auto& site : sites) {
+    if (json) {
+      if (!first) std::cout << ',';
+      first = false;
+      std::cout << "{\"va\":";
+      JsonString(std::cout, site.address);
+      std::cout << ",\"" << detail_key << "\":";
+      JsonString(std::cout, site.detail);
+      std::cout << '}';
+    } else {
+      std::cout << "  " << site.address << '\t' << site.detail << '\n';
+    }
+  }
+  if (json) std::cout << ']';
+}
+
+int Report(const char* exe, const char* manifest_path, const char* diagnostics_path,
+           bool json) {
   const auto manifest = ReadManifest(manifest_path);
+  const auto diagnostics = diagnostics_path ? ReadDiagnostics(diagnostics_path)
+                                            : Diagnostics{};
   std::ifstream file(exe, std::ios::binary);
   if (!file) throw std::runtime_error(std::string("cannot open ") + exe);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
@@ -200,13 +262,18 @@ int Report(const char* exe, const char* manifest_path, bool json) {
   }
   if (json) {
     std::cout << "],\"static_import_count\":" << imports.size()
-              << ",\"unavailable_count\":" << missing << "}\n";
+              << ",\"unavailable_count\":" << missing;
   } else {
     std::cout << imports.size() << " static imports, " << missing
               << " without a compatible registration\n";
     if (reader.has_delay_imports) std::cout << "Delay imports present; not analyzed\n";
   }
-  return missing ? 1 : 0;
+  if (diagnostics_path) {
+    ReportSites("unsupported_instructions", "mnemonic", diagnostics.unsupported, json);
+    ReportSites("unresolved_indirect_jumps", "kind", diagnostics.indirect, json);
+  }
+  if (json) std::cout << "}\n";
+  return missing || !diagnostics.unsupported.empty() ? 1 : 0;
 }
 
 }  // namespace
@@ -218,11 +285,22 @@ int main(int argc, char** argv) {
       if (recomp::hle::WriteManifest(argv[2], error)) return 0;
       throw std::runtime_error(error);
     }
-    const bool json = argc == 6 && std::string_view(argv[5]) == "--json";
-    if ((argc == 5 || json) && std::string_view(argv[1]) == "--exe" &&
-        std::string_view(argv[3]) == "--hle-manifest") return Report(argv[2], argv[4], json);
+    if (argc >= 5 && std::string_view(argv[1]) == "--exe" &&
+        std::string_view(argv[3]) == "--hle-manifest") {
+      bool json = false;
+      const char* diagnostics = nullptr;
+      for (int i = 5; i < argc; ++i) {
+        const std::string_view flag = argv[i];
+        if (flag == "--json" && !json) json = true;
+        else if (flag == "--lift-diagnostics" && !diagnostics && i + 1 < argc)
+          diagnostics = argv[++i];
+        else throw std::runtime_error("invalid report option");
+      }
+      return Report(argv[2], argv[4], diagnostics, json);
+    }
     std::cerr << "Usage: recomp_compat --write-hle-manifest FILE\n"
-                 "       recomp_compat --exe PE --hle-manifest FILE [--json]\n";
+                 "       recomp_compat --exe PE --hle-manifest FILE "
+                 "[--lift-diagnostics FILE] [--json]\n";
   } catch (const std::exception& e) {
     std::cerr << "recomp_compat: " << e.what() << '\n';
   }
