@@ -212,6 +212,24 @@ void CompleteHostPage(Ctx& c, uint32_t addr) {
 // calls starts well below the stale ESP so live frames are not clobbered.
 bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
   uint32_t saved_esp = c.esp;
+  uint32_t saved_ebp = c.ebp;
+  // Lifted code publishes the instruction it is about to execute before
+  // every memory access (Ctx::fault_pc). Keep that as the exception's PC
+  // and stack pointer when it names guest code; otherwise fall back to the
+  // last spill (a fault in host code or a nested runtime path).
+  const uint64_t fault_pc = c.fault_pc;
+  const uint64_t fault_esp = c.fault_esp;
+  const uint64_t fault_ebp = c.fault_ebp;
+  uint32_t eip = 0, context_esp = saved_esp;
+  const bool exact = !g_proc->x64 && fault_pc && ImageAt(uint32_t(fault_pc));
+  if (exact) {
+    eip = uint32_t(fault_pc);
+    if (fault_esp) context_esp = uint32_t(fault_esp);
+    if (fault_ebp) c.ebp = uint32_t(fault_ebp);
+    uint32_t* dst[6] = {&c.eax, &c.ecx, &c.edx, &c.ebx, &c.esi, &c.edi};
+    for (int i = 0; i < 6; i++) *dst[i] = uint32_t(c.fault_regs[i]);
+    c.eflags = uint32_t(c.fault_eflags);
+  }
   // The live area below the last spilled ESP is small: stack allocations
   // over 4 KiB go through _chkstk, which is a call (and spills). Nested
   // faults (a filter faulting) each step down by this gap again.
@@ -222,9 +240,10 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
            "(esp %08X, stack %08X-%08X)", addr, c.esp, uint32_t(t->stack_lo), uint32_t(t->stack_hi));
   c.esp -= kGap;
   uint32_t params[2] = {write ? 1u : 0u, addr};
-  bool cont = DispatchException(c, 0xC0000005, 0, 2, params, 0, saved_esp);
+  bool cont = DispatchException(c, 0xC0000005, 0, 2, params, eip, context_esp);
   if (cont) CompleteHostPage(c, addr);
   c.esp = saved_esp;
+  c.ebp = saved_ebp;
   return cont;
 }
 

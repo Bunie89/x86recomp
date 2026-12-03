@@ -47,6 +47,208 @@ unsigned long long U(uint64_t v) { return v; }
 
 std::string Hex(uint64_t v) { return Fmt("0x%llXu", U(v)); }
 
+// True if executing this instruction can touch guest memory (an explicit
+// operand, the stack, a string destination, or the divide/trap paths whose
+// helpers already take the exact VA). Floating-point and SSE memory
+// operands count through the operand scan.
+bool MayFault(const Insn& in) {
+  if (!in.ok) return true;
+  for (int i = 0; i < in.d.operand_count; i++)
+    if (in.ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY) return true;
+  switch (in.d.mnemonic) {
+    case ZYDIS_MNEMONIC_PUSH:
+    case ZYDIS_MNEMONIC_POP:
+    case ZYDIS_MNEMONIC_PUSHA:
+    case ZYDIS_MNEMONIC_POPA:
+    case ZYDIS_MNEMONIC_PUSHFD:
+    case ZYDIS_MNEMONIC_POPFD:
+    case ZYDIS_MNEMONIC_PUSHF:
+    case ZYDIS_MNEMONIC_POPF:
+    case ZYDIS_MNEMONIC_CALL:
+    case ZYDIS_MNEMONIC_RET:
+    case ZYDIS_MNEMONIC_ENTER:
+    case ZYDIS_MNEMONIC_LEAVE:
+    case ZYDIS_MNEMONIC_IRET:
+    case ZYDIS_MNEMONIC_IRETD:
+    case ZYDIS_MNEMONIC_IRETQ:
+    case ZYDIS_MNEMONIC_MOVSB:
+    case ZYDIS_MNEMONIC_MOVSW:
+    case ZYDIS_MNEMONIC_MOVSD:
+    case ZYDIS_MNEMONIC_MOVSQ:
+    case ZYDIS_MNEMONIC_CMPSB:
+    case ZYDIS_MNEMONIC_CMPSW:
+    case ZYDIS_MNEMONIC_CMPSD:
+    case ZYDIS_MNEMONIC_CMPSQ:
+    case ZYDIS_MNEMONIC_SCASB:
+    case ZYDIS_MNEMONIC_SCASW:
+    case ZYDIS_MNEMONIC_SCASD:
+    case ZYDIS_MNEMONIC_SCASQ:
+    case ZYDIS_MNEMONIC_LODSB:
+    case ZYDIS_MNEMONIC_LODSW:
+    case ZYDIS_MNEMONIC_LODSD:
+    case ZYDIS_MNEMONIC_LODSQ:
+    case ZYDIS_MNEMONIC_STOSB:
+    case ZYDIS_MNEMONIC_STOSW:
+    case ZYDIS_MNEMONIC_STOSD:
+    case ZYDIS_MNEMONIC_STOSQ:
+    case ZYDIS_MNEMONIC_INSB:
+    case ZYDIS_MNEMONIC_INSW:
+    case ZYDIS_MNEMONIC_INSD:
+    case ZYDIS_MNEMONIC_OUTSB:
+    case ZYDIS_MNEMONIC_OUTSW:
+    case ZYDIS_MNEMONIC_OUTSD:
+    case ZYDIS_MNEMONIC_XLAT:
+    case ZYDIS_MNEMONIC_DIV:
+    case ZYDIS_MNEMONIC_IDIV:
+    case ZYDIS_MNEMONIC_INT:
+    case ZYDIS_MNEMONIC_INT3:
+    case ZYDIS_MNEMONIC_INTO:
+    case ZYDIS_MNEMONIC_HLT:
+    case ZYDIS_MNEMONIC_UD2:
+    case ZYDIS_MNEMONIC_CMPXCHG8B:
+    case ZYDIS_MNEMONIC_CMPXCHG16B:
+    case ZYDIS_MNEMONIC_FXSAVE:
+    case ZYDIS_MNEMONIC_FXRSTOR:
+    case ZYDIS_MNEMONIC_XSAVE:
+    case ZYDIS_MNEMONIC_XRSTOR:
+    case ZYDIS_MNEMONIC_XSAVEOPT:
+    case ZYDIS_MNEMONIC_XSAVEC:
+    case ZYDIS_MNEMONIC_XSAVES:
+    case ZYDIS_MNEMONIC_XRSTORS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// eax, ecx, edx, ebx, esi, edi — the GP registers a 32-bit fault context
+// reports beyond the stack and frame pointers.
+enum : uint32_t {
+  kFaultEax = 1u << 0,
+  kFaultEcx = 1u << 1,
+  kFaultEdx = 1u << 2,
+  kFaultEbx = 1u << 3,
+  kFaultEsi = 1u << 4,
+  kFaultEdi = 1u << 5,
+  kFaultAll = kFaultEax | kFaultEcx | kFaultEdx | kFaultEbx | kFaultEsi | kFaultEdi,
+};
+
+int GprIndex(ZydisRegister r) {
+  switch (ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r)) {
+    case ZYDIS_REGISTER_RAX: return 0;
+    case ZYDIS_REGISTER_RCX: return 1;
+    case ZYDIS_REGISTER_RDX: return 2;
+    case ZYDIS_REGISTER_RBX: return 3;
+    case ZYDIS_REGISTER_RSI: return 4;
+    case ZYDIS_REGISTER_RDI: return 5;
+    default: return -1;
+  }
+}
+
+// Guest GP registers this instruction may write. Zydis lists implicit
+// operands too, so mul/div/cpuid/popa/string instructions are covered;
+// the switch is a conservative backstop for forms it leaves out.
+uint32_t WrittenGprs(const Insn& in) {
+  if (!in.ok) return 0;
+  uint32_t bits = 0;
+  for (int i = 0; i < in.d.operand_count; i++) {
+    const auto& o = in.ops[i];
+    if (o.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+        !(o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE))
+      continue;
+    const int g = GprIndex(o.reg.value);
+    if (g >= 0 && g < 6) bits |= 1u << g;
+  }
+  switch (in.d.mnemonic) {
+    case ZYDIS_MNEMONIC_MUL:
+    case ZYDIS_MNEMONIC_IMUL:
+    case ZYDIS_MNEMONIC_DIV:
+    case ZYDIS_MNEMONIC_IDIV:
+    case ZYDIS_MNEMONIC_CPUID:
+    case ZYDIS_MNEMONIC_RDTSC:
+    case ZYDIS_MNEMONIC_CMPXCHG:
+    case ZYDIS_MNEMONIC_CMPXCHG8B:
+    case ZYDIS_MNEMONIC_CMPXCHG16B:
+    case ZYDIS_MNEMONIC_XLAT:
+    case ZYDIS_MNEMONIC_POPA:
+    case ZYDIS_MNEMONIC_AAA:
+    case ZYDIS_MNEMONIC_AAS:
+    case ZYDIS_MNEMONIC_AAD:
+    case ZYDIS_MNEMONIC_AAM:
+    case ZYDIS_MNEMONIC_DAA:
+    case ZYDIS_MNEMONIC_DAS:
+    case ZYDIS_MNEMONIC_CBW:
+    case ZYDIS_MNEMONIC_CWDE:
+    case ZYDIS_MNEMONIC_CDQE:
+    case ZYDIS_MNEMONIC_CWD:
+    case ZYDIS_MNEMONIC_CDQ:
+    case ZYDIS_MNEMONIC_CQO:
+    case ZYDIS_MNEMONIC_LAHF:
+    case ZYDIS_MNEMONIC_SAHF:
+    case ZYDIS_MNEMONIC_SALC:
+    case ZYDIS_MNEMONIC_XGETBV:
+    case ZYDIS_MNEMONIC_RDTSCP:
+    case ZYDIS_MNEMONIC_LOOP:
+    case ZYDIS_MNEMONIC_LOOPE:
+    case ZYDIS_MNEMONIC_LOOPNE:
+    case ZYDIS_MNEMONIC_MOVSB:
+    case ZYDIS_MNEMONIC_MOVSW:
+    case ZYDIS_MNEMONIC_MOVSD:
+    case ZYDIS_MNEMONIC_MOVSQ:
+    case ZYDIS_MNEMONIC_CMPSB:
+    case ZYDIS_MNEMONIC_CMPSW:
+    case ZYDIS_MNEMONIC_CMPSD:
+    case ZYDIS_MNEMONIC_CMPSQ:
+    case ZYDIS_MNEMONIC_SCASB:
+    case ZYDIS_MNEMONIC_SCASW:
+    case ZYDIS_MNEMONIC_SCASD:
+    case ZYDIS_MNEMONIC_SCASQ:
+    case ZYDIS_MNEMONIC_LODSB:
+    case ZYDIS_MNEMONIC_LODSW:
+    case ZYDIS_MNEMONIC_LODSD:
+    case ZYDIS_MNEMONIC_LODSQ:
+    case ZYDIS_MNEMONIC_STOSB:
+    case ZYDIS_MNEMONIC_STOSW:
+    case ZYDIS_MNEMONIC_STOSD:
+    case ZYDIS_MNEMONIC_STOSQ:
+    case ZYDIS_MNEMONIC_INSB:
+    case ZYDIS_MNEMONIC_INSW:
+    case ZYDIS_MNEMONIC_INSD:
+    case ZYDIS_MNEMONIC_OUTSB:
+    case ZYDIS_MNEMONIC_OUTSW:
+    case ZYDIS_MNEMONIC_OUTSD:
+      bits |= kFaultAll;
+      break;
+    default:
+      break;
+  }
+  return bits;
+}
+
+// The stores the fault handler reads. They go before the instruction so a
+// faulting load/store sees its own guest PC, stack and registers, rather
+// than the last call's spill. `dirty` says which of the six cached GP
+// registers changed since the previous store; a value not listed there is
+// already current in Ctx. The compiler barriers keep the stores from
+// moving past the memory access they describe.
+std::string FaultPoint(const Insn& in, bool x64, uint32_t dirty) {
+  if (!MayFault(in)) return "";
+  static const char* kRegs32[6] = {"eax", "ecx", "edx", "ebx", "esi", "edi"};
+  static const char* kRegs64[6] = {"rax", "rcx", "rdx", "rbx", "rsi", "rdi"};
+  const char* const* names = x64 ? kRegs64 : kRegs32;
+  std::string s =
+      "  std::atomic_signal_fence(std::memory_order_seq_cst);\n"
+      "  c.fault_pc = " + Hex(in.va) + ";\n" +
+      Fmt("  c.fault_esp = %s;\n", x64 ? "rsp" : "esp") +
+      Fmt("  c.fault_ebp = %s;\n", x64 ? "rbp" : "ebp") +
+      "  c.fault_eflags = ::recomp::lift::MergeEFlags(c.eflags, F, 0x8D5u);\n";
+  for (int i = 0; i < 6; i++)
+    if (dirty & (1u << i))
+      s += Fmt("  c.fault_regs[%d] = %s;\n", i, names[i]);
+  s += "  std::atomic_signal_fence(std::memory_order_seq_cst);\n";
+  return s;
+}
+
 const char* Gpr32Name(ZydisRegister r) {
   switch (r) {
     case ZYDIS_REGISTER_EAX: return "eax";
@@ -658,11 +860,19 @@ class InsnEmitter {
     L(Fmt("  default: LIFT_SPILL; ::recomp::BadJump(c, %s, t);", Hex(in_.va).c_str()));
     L("}");
   }
+  // The stack pointer a fault on the store about to happen sees. A push
+  // decrements before writing, so the pre-instruction snapshot is one
+  // slot too high; this overwrites it.
+  void FaultEsp() { L(X64() ? "c.fault_esp = rsp;" : "c.fault_esp = esp;"); }
   void Push32(const std::string& v) {
-    L(Fmt("esp -= 4; ::recomp::lift::Wr<uint32_t>(B, esp, %s);", v.c_str()));
+    L("esp -= 4;");
+    FaultEsp();
+    L(Fmt("::recomp::lift::Wr<uint32_t>(B, esp, %s);", v.c_str()));
   }
   void Push64(const std::string& v) {
-    L(Fmt("rsp -= 8; ::recomp::lift::Wr<uint64_t>(B, rsp, uint64_t(%s));", v.c_str()));
+    L("rsp -= 8;");
+    FaultEsp();
+    L(Fmt("::recomp::lift::Wr<uint64_t>(B, rsp, uint64_t(%s));", v.c_str()));
   }
 
   // ---- SSE -----------------------------------------------------------------
@@ -2632,7 +2842,9 @@ void InsnEmitter::Emit64() {
     case ZYDIS_MNEMONIC_PUSH:
       if (d_.operand_width == 16) {
         L("const uint32_t v = " + Read(0, 2) + ";");
-        L("rsp -= 2; ::recomp::lift::Wr<uint16_t>(B, rsp, uint16_t(v));");
+        L("rsp -= 2;");
+        FaultEsp();
+        L("::recomp::lift::Wr<uint16_t>(B, rsp, uint16_t(v));");
       } else {
         L("const uint64_t v = " + Read(0, 8) + ";");
         Push64("v");
@@ -2753,7 +2965,9 @@ void InsnEmitter::Emit64() {
       L("rdx = uint64_t(int64_t(rax) >> 63);");
       return;
     case ZYDIS_MNEMONIC_LEAVE:
-      L("rsp = rbp; rbp = ::recomp::lift::Rd<uint64_t>(B, rsp); rsp += 8;");
+      L("rsp = rbp;");
+      FaultEsp();
+      L("rbp = ::recomp::lift::Rd<uint64_t>(B, rsp); rsp += 8;");
       return;
     case ZYDIS_MNEMONIC_ENTER: {
       const uint64_t size = Op(0).imm.value.u;
@@ -2764,7 +2978,9 @@ void InsnEmitter::Emit64() {
         L("const uint64_t frame = rsp;");
         for (uint64_t i = 1; i < level; i++) {
           L("rbp -= 8;");
-          L("rsp -= 8; ::recomp::lift::Wr<uint64_t>(B, rsp, "
+          L("rsp -= 8;");
+          FaultEsp();
+          L("::recomp::lift::Wr<uint64_t>(B, rsp, "
             "::recomp::lift::Rd<uint64_t>(B, rbp));");
         }
         Push64("frame");
@@ -3095,7 +3311,9 @@ void InsnEmitter::Emit() {
     case ZYDIS_MNEMONIC_PUSH: {
       if (d_.operand_width == 16) {
         L("const uint32_t v = " + Read(0, 2) + ";");
-        L("esp -= 2; ::recomp::lift::Wr<uint16_t>(B, esp, uint16_t(v));");
+        L("esp -= 2;");
+        FaultEsp();
+        L("::recomp::lift::Wr<uint16_t>(B, esp, uint16_t(v));");
       } else {
         L("const uint32_t v = " + Read(0, 4) + ";");
         Push32("v");
@@ -3107,11 +3325,13 @@ void InsnEmitter::Emit() {
       // recompute it here instead of using the pre-computed m0.
       const int w = d_.operand_width == 16 ? 2 : 4;
       L(Fmt("const uint32_t v = ::recomp::lift::Rd<%s>(B, esp); esp += %d;", MemType(w), w));
-      if (IsMem(0))
+      if (IsMem(0)) {
+        FaultEsp();
         L(Fmt("::recomp::lift::Wr<%s>(B, %s, %s);", MemType(w), AddrExpr(0).c_str(),
               w == 2 ? "uint16_t(v)" : "v"));
-      else
+      } else {
         L(Write(0, "v"));
+      }
       return;
     }
     case ZYDIS_MNEMONIC_PUSHAD:
@@ -3129,8 +3349,11 @@ void InsnEmitter::Emit() {
     // halves, so the upper 16 bits of every register survive.
     case ZYDIS_MNEMONIC_PUSHA:
       L("const uint32_t s = esp;");
-      for (const char* r : {"eax", "ecx", "edx", "ebx", "s", "ebp", "esi", "edi"})
-        L(Fmt("esp -= 2; ::recomp::lift::Wr<uint16_t>(B, esp, uint16_t(%s));", r));
+      for (const char* r : {"eax", "ecx", "edx", "ebx", "s", "ebp", "esi", "edi"}) {
+        L("esp -= 2;");
+        FaultEsp();
+        L(Fmt("::recomp::lift::Wr<uint16_t>(B, esp, uint16_t(%s));", r));
+      }
       return;
     case ZYDIS_MNEMONIC_POPA: {
       int off = 0;
@@ -3156,7 +3379,9 @@ void InsnEmitter::Emit() {
     // only the low 16 EFLAGS bits, so AC and ID (bits 18 and 21) survive.
     case ZYDIS_MNEMONIC_PUSHF:
       L("{ const uint16_t v = uint16_t(::recomp::lift::MergeEFlags(c.eflags, F, 0x8D5u));");
-      L("  esp -= 2; ::recomp::lift::Wr<uint16_t>(B, esp, v); }");
+      L("  esp -= 2;");
+      FaultEsp();
+      L("  ::recomp::lift::Wr<uint16_t>(B, esp, v); }");
       return;
     case ZYDIS_MNEMONIC_POPF:
       L("{ const uint32_t v = ::recomp::lift::Rd<uint16_t>(B, esp); esp += 2;");
@@ -3250,7 +3475,9 @@ void InsnEmitter::Emit() {
       L("edx = ::recomp::lift::SetLo16(edx, (eax & 0x8000u) ? 0xFFFFu : 0u);");
       return;
     case ZYDIS_MNEMONIC_LEAVE:
-      L("esp = ebp; ebp = ::recomp::lift::Rd<uint32_t>(B, esp); esp += 4;");
+      L("esp = ebp;");
+      FaultEsp();
+      L("ebp = ::recomp::lift::Rd<uint32_t>(B, esp); esp += 4;");
       return;
     case ZYDIS_MNEMONIC_ENTER: {
       const uint32_t size = static_cast<uint32_t>(Op(0).imm.value.u);
@@ -3261,7 +3488,9 @@ void InsnEmitter::Emit() {
         L("const uint32_t frame = esp;");
         for (uint32_t i = 1; i < level; i++) {
           L("ebp -= 4;");
-          L("esp -= 4; ::recomp::lift::Wr<uint32_t>(B, esp, "
+          L("esp -= 4;");
+          FaultEsp();
+          L("::recomp::lift::Wr<uint32_t>(B, esp, "
             "::recomp::lift::Rd<uint32_t>(B, ebp));");
         }
         Push32("frame");
@@ -3438,16 +3667,27 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
   }
   uint64_t skip_until = 0;
   uint64_t fused_jcc = 0;  // a jcc emitted with the (U)COMIS before it
+  // Guest GP registers written since the last fault snapshot. A branch
+  // target is a join of paths, so it publishes all of them; the entry's
+  // locals came straight from Ctx.
+  uint32_t dirty = 0;
 
   for (auto it = f.insns.begin(); it != f.insns.end(); ++it) {
     const Insn& in = it->second;
-    if (labels.count(in.va)) o += Fmt("L_%08llX:\n", U(in.va));
-    if (in.va < skip_until) continue;  // replaced by a hook
+    if (labels.count(in.va)) {
+      o += Fmt("L_%08llX:\n", U(in.va));
+      if (in.va != f.entry) dirty = kFaultAll;
+    }
+    if (in.va < skip_until) {
+      dirty = 0;  // the hook spilled and reloaded Ctx
+      continue;
+    }
     if (auto h = hooks.find(in.va); h != hooks.end()) {
       o += Fmt("  { // %08llX..%08llX: hook\n    void hook_%08llX(::recomp::Ctx&);\n"
                "    LIFT_SPILL; hook_%08llX(c); LIFT_RELOAD;\n    goto L_%08llX;\n  }\n",
                U(in.va), U(h->second), U(in.va), U(in.va), U(h->second));
       skip_until = h->second;
+      dirty = 0;
       continue;
     }
     if (eh != p_.eh_frames.end() && in.va == eh->second.prolog_end) {
@@ -3479,11 +3719,16 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
       flags_check(use, kill);
       EmitX87Run(f, it, last, &o, refs, stats);
       it = last;
+      dirty = kFaultAll;  // the run may write a GP register (fstsw, ...)
     } else {
       stats->insns++;
       if (in.ok && in.va != fused_jcc) {
         const FlagEffect fe = InsnFlags(in);
         flags_check(fe.use, fe.kill);
+        if (MayFault(in)) {
+          o += FaultPoint(in, p_.x64, dirty);
+          dirty = 0;  // the snapshot published every changed register
+        }
       }
       o += Fmt("  { // %08llX %s\n", U(in.va), dec_.Format(in).c_str());
       if (!in.ok) {
@@ -3522,6 +3767,7 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
       }
       o += "  }\n";
     }
+    dirty |= WrittenGprs(in);
 
     // Continue to the next instruction if it isn't laid out next.
     const Insn& done = it->second;
@@ -3637,6 +3883,7 @@ void Emitter::EmitX87Run(const Function& f, std::map<uint64_t, Insn>::const_iter
       doubles = true;
   for (auto j = first; doubles && j != end; ++j) {
     const Insn& in = j->second;
+    if (MayFault(in)) dbody += FaultPoint(in, p_.x64, kFaultAll);
     dbody += Fmt("  { // %08llX %s\n", U(in.va), dec_.Format(in).c_str());
     std::string fail = Fmt("{ rk = %zu; goto XS_%08llX; }", resume.size(), U(id));
     bool can_fail;
@@ -3652,6 +3899,7 @@ void Emitter::EmitX87Run(const Function& f, std::map<uint64_t, Insn>::const_iter
     const Insn& in = j->second;
     if (doubles && std::find(resume.begin(), resume.end(), in.va) != resume.end())
       body += Fmt("  XR_%08llX:;\n", U(in.va));
+    if (MayFault(in)) body += FaultPoint(in, p_.x64, kFaultAll);
     body += Fmt("  { // %08llX %s\n", U(in.va), dec_.Format(in).c_str());
     InsnEmitter(p_, f, in, &body, refs, &fast_stats).EmitInRun(sim);
     body += "  }\n";

@@ -128,8 +128,16 @@ bool Program::Load(const std::string& path, const std::string& symdir,
         if (!in_text(entry)) return;
         entries.insert(entry);
         if (plain_functions) {
+          if (c.size() > 1 && !c[1].empty()) {
+            const uint64_t end = Hex(c[1]) + delta;
+            if (end > entry) function_ends[entry] = end;
+          }
           if (c.size() > 2 && !c[2].empty()) names[entry] = c[2];
           return;
+        }
+        if (c.size() > 2 && !c[2].empty()) {
+          const uint64_t end = Hex(c[2]) + delta;
+          if (end > entry) function_ends[entry] = end;
         }
         if (c.size() > 5 && c[5] == "1") noreturn.insert(entry);
         if (c.size() > 7 && c[7].rfind("FUN_", 0) != 0) names[entry] = c[7];

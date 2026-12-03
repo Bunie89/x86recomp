@@ -38,6 +38,9 @@ enum class Flow : uint8_t {
 
 struct Function {
   uint64_t entry = 0;
+  // Symbol end (exclusive), when the function list gives one; 0 if not.
+  // A recovered switch table must keep its targets inside this range.
+  uint64_t end = 0;
   std::map<uint64_t, Insn> insns;
   std::set<uint64_t> labels;            // addresses needing a goto label
   std::set<uint64_t> direct_calls;      // call targets (for discovery)

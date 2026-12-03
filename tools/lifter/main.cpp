@@ -70,6 +70,32 @@ void Shorten(std::string& s) {
   ReplaceAll(s, "::recomp::x87::", "x87::");
 }
 
+// A weak entry is only a candidate: a dword in data or an immediate that
+// happens to point into code. If its bytes decode to an undecodable site
+// or a privileged port instruction, they are data (or the middle of
+// another function), not a function this runtime can call. Strong entries
+// are never dropped: a direct call or a symbol made them real.
+bool WeakDataLike(const lifter::Function& f) {
+  for (const auto& [va, in] : f.insns) {
+    (void)va;
+    if (!in.ok) return true;
+    switch (in.d.mnemonic) {
+      case ZYDIS_MNEMONIC_IN:
+      case ZYDIS_MNEMONIC_INSB:
+      case ZYDIS_MNEMONIC_INSW:
+      case ZYDIS_MNEMONIC_INSD:
+      case ZYDIS_MNEMONIC_OUT:
+      case ZYDIS_MNEMONIC_OUTSB:
+      case ZYDIS_MNEMONIC_OUTSW:
+      case ZYDIS_MNEMONIC_OUTSD:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 bool WriteIfChanged(const std::filesystem::path& path, const std::string& data) {
   {
     std::ifstream in(path, std::ios::binary);
@@ -374,10 +400,25 @@ int main(int argc, char** argv) {
       }
     drain();
   }
+  // Drop weak pointer targets whose bytes are data, once discovery has
+  // settled: a later direct call would have promoted them to strong.
+  size_t weak_data = 0;
+  if (only.empty()) {
+    std::vector<uint64_t> weak(p.weak.begin(), p.weak.end());
+    for (uint64_t e : weak) {
+      lifter::Function f;
+      lifter::BuildFunction(p, dec, e, &f);
+      if (!WeakDataLike(f)) continue;
+      p.entries.erase(e);
+      p.weak.erase(e);
+      weak_data++;
+    }
+  }
   std::printf("functions: %zu (%zu from Ghidra/exports, %zu discovered: "
               "%zu via code pointers, %zu via data pointers; %zu weak)\n",
               p.entries.size(), initial, p.entries.size() - initial,
               from_code_ptrs, from_data_ptrs, p.weak.size());
+  if (weak_data) std::printf("skipped %zu weak data target(s)\n", weak_data);
   std::printf("jump tables: %zu from Ghidra (%zu completed from the image), %zu recovered\n",
               p.jumptables.size() - recovered_tables, completed_tables, recovered_tables);
 

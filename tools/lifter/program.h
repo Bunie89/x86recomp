@@ -65,6 +65,9 @@ struct Program {
   // (a tail call) rather than continuing inline.
   bool Splits(uint64_t t) const { return entries.count(t) && !weak.count(t); }
   std::map<uint64_t, std::string> names;      // demangled or Ghidra names
+  // Symbol end addresses (plain end_va column or Ghidra's max), used to
+  // keep a recovered switch table inside its function.
+  std::map<uint64_t, uint64_t> function_ends;
   std::set<uint64_t> noreturn;                // functions that never return
   std::map<uint64_t, std::vector<uint64_t>> jumptables;  // jmp va -> targets
   std::set<uint64_t> ret_table_sites;        // explicit 32-bit computed RET sites

@@ -1,0 +1,2 @@
+# The image's PE entry point is lifted automatically; the immediate that
+# points at the insb bytes is discovered as a weak target.

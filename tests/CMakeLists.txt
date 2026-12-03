@@ -496,8 +496,26 @@ if(WIN32)
     # function list.
     recomp_add_runtime_fixture(runtime_switch2_fixture switch2 switch2.s FUNCTIONS3)
     set_tests_properties(runtime_switch2_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_switch_neg_fixture switch_neg switch_neg.s)
+    set_tests_properties(runtime_switch_neg_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_weak_data_fixture weak_data weak_data.s
+      MANIFEST weak_data.manifest)
+    set_tests_properties(runtime_weak_data_fixture PROPERTIES TIMEOUT 15)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixture-weak_data/filter-out")
+    add_test(NAME runtime_weak_data_filter
+      COMMAND "${CMAKE_COMMAND}" -E env "PATH=$<TARGET_FILE_DIR:recomp_image>;$ENV{PATH}"
+        "$<TARGET_FILE:recomp_lift>"
+        --exe "${CMAKE_CURRENT_BINARY_DIR}/fixture-weak_data/weak_data.exe"
+        --symbols "${CMAKE_CURRENT_BINARY_DIR}/fixture-weak_data/symbols"
+        --manifest "${CMAKE_CURRENT_SOURCE_DIR}/fixture/weak_data.manifest"
+        --out "${CMAKE_CURRENT_BINARY_DIR}/fixture-weak_data/filter-out")
+    set_tests_properties(runtime_weak_data_filter PROPERTIES
+      PASS_REGULAR_EXPRESSION "skipped 1 weak data target\\(s\\)")
     recomp_add_runtime_fixture(runtime_legacy_insn_fixture legacy_insn legacy_insn.s)
     set_tests_properties(runtime_legacy_insn_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_fault_context_fixture fault_context fault_context.c
+      MANIFEST fault_context.manifest)
+    set_tests_properties(runtime_fault_context_fixture PROPERTIES TIMEOUT 15)
     recomp_add_runtime_fixture(runtime_scoped_fixture scoped scoped.s
       MANIFEST scoped.manifest LAUNCHER scoped_launcher.cpp
       LDFLAGS "-Wl,--section-start,.extcode=0x406000")

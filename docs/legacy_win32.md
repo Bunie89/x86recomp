@@ -206,14 +206,41 @@ codes. `joyConfigChanged` returns `JOYERR_NOERROR` for zero flags and
   are ignored in the flat model, as segment-register writes already are.
   `ENTER` with a nonzero nesting level now builds the frame-pointer
   chain; `ENTER` with level 0 was already supported.
-- Still supplied through `symbols/jumptables.tsv`: compiler tail
-  dispatches that have no bounds check at the jump (the `jb`/`sub`
-  `_memmove` tails and the `neg` table), and the two tables in `.data`.
-  Heuristically accepting them would risk decoding unrelated data; the
-  symbol file stays the source of truth for those sites.
-- `INSB` and the other port instructions remain unimplemented: the
+- A `_memmove`-style tail dispatch whose index is adjusted after the
+  bounds check (`sub r, k; jb ...` or `cmp r, N; jb ...; neg r`) is
+  recovered from the branch that reaches it. The table ends at the jmp
+  displacement for `sub` and at the last entry for `neg`; both forms are
+  read backwards to the first case. An unmasked `and r, mask;
+  jmp [r*4+table]` is read with `mask + 1` entries even when the table is
+  in `.data`, and a table with no bounds check is read in `.text` while
+  its entries stay in the jmp's function. Every entry must be executable
+  code in that function. Existing `symbols/jumptables.tsv` entries are
+  merged, not required.
+- A weak entry (a pointer candidate, not a symbol or a direct call) whose
+  bytes decode to an undecodable site or `IN`/`INSB`/`OUT*` is data, not
+  code, and is dropped instead of emitted as a fatal `Unimplemented` site.
+  A strong function using a port instruction remains unimplemented: the
   runtime has no I/O-port model, and inventing one would make a device
   read return data the guest never asked for.
+
+## Access-violation context
+
+Lifted 32-bit code stores the guest PC, ESP, EBP, EFLAGS and the six
+cached GP registers before each instruction that can touch memory. Only
+registers written since the previous store are written again; a branch
+target publishes all of them because it joins paths. `RaiseAccessViolation`
+uses those values when the faulting PC is in guest code, so
+`EXCEPTION_RECORD.ExceptionAddress` and the CONTEXT's `Eip`, `Esp`, `Ebp`,
+GP registers and flags are the faulting instruction's entry state, not
+the last spill. A push, call or enter stores the decremented ESP before
+its stack
+write, and leave stores the frame pointer before reading it. An
+instruction with several sequential accesses (a repeated string
+operation, PUSHA/POPA) reports the state at its first access. x87 and SSE
+state already live in `Ctx` and are exact. A fault in host code, or a
+nested fault inside a handler, still falls back to the last spill.
+64-bit guests keep the host-fault report instead of guest SEH dispatch
+(ARCHITECTURE.md).
 
 ## Remaining deliberate gaps
 
@@ -221,10 +248,6 @@ codes. `joyConfigChanged` returns `JOYERR_NOERROR` for zero flags and
   warning. Suspending lifted code safely needs a cooperative safepoint
   that the runtime does not have; the callers seen so far use it only
   while shutting down a worker.
-- `UnhandledExceptionFilter` still reports a guest access violation with
-  `EIP = 0`: lifted code does not retain an instruction pointer at every
-  memory access, and the guest register context is the last spill, not an
-  exact fault context. Host-side fault logging remains the diagnostic.
 - `IMAGEHLP.DLL` and `SGL.DLL` are not provided; `LoadLibrary` reports
   `ERROR_MOD_NOT_FOUND`, which the callers tolerate.
 - Direct3D 2, surface device contexts, P8 palette rendering and the old
@@ -244,7 +267,14 @@ codes. `joyConfigChanged` returns `JOYERR_NOERROR` for zero flags and
   `ReadProcessMemory`'s partial-copy/invalid-handle errors on a real
   guest thread.
 - `runtime_switch2_fixture` lifts a two-level switch with a duplicate
-  target from a plain three-column function list; `runtime_legacy_insn_fixture`
+  target from a plain three-column function list; `runtime_switch_neg_fixture`
+  recovers the `sub`, `neg` and masked `.data` forms; `runtime_legacy_insn_fixture`
   executes `AAS`, `LES` and `LDS`.
+- `runtime_weak_data_filter` checks that an `insb` byte pattern reached
+  only by a weak pointer is dropped, leaving no unimplemented sites.
+- `runtime_fault_context_fixture` faults on a load and on a push in a
+  released page, catches each access violation with a guest SEH handler,
+  retries after committing the page, and checks the exact PC, ESP, EBP
+  and six GP registers (including the push's decremented ESP).
 - `runtime_wide_window_fixture` checks `GetClassNameA/W` and
   `EnumWindows` from a real window.

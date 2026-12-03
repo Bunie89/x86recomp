@@ -311,9 +311,13 @@ bool RecoverJumpTable64(const Program& p, const Function& f, const Insn& jmp,
 
 }  // namespace
 
-bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
-                      std::vector<uint64_t>* targets) {
-  if (p.x64) return RecoverJumpTable64(p, f, jmp, targets);
+namespace {
+
+// The bounds-checked forms whose table is read forward from the jmp's
+// displacement. Split out so the negative-index and unmasked forms below
+// can run when this shape does not match.
+bool RecoverLinearTable32(const Program& p, const Function& f, const Insn& jmp,
+                          std::vector<uint64_t>* targets) {
   const auto& m = jmp.ops[0];
   if (!jmp.ok || jmp.d.mnemonic != ZYDIS_MNEMONIC_JMP ||
       m.type != ZYDIS_OPERAND_TYPE_MEMORY || m.mem.base != ZYDIS_REGISTER_NONE ||
@@ -477,10 +481,203 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
   return false;
 }
 
+// True if [va, va+n) is inside one mapped section of m. Switch tables may
+// live in .data (an x87 or floating-point dispatch), not just .text.
+bool InSection(const Module& m, uint64_t va, uint64_t n) {
+  for (const auto& s : m.img.sections)
+    if (va >= s.va && va - s.va <= s.vsize && n <= s.vsize - (va - s.va))
+      return true;
+  return false;
+}
+
+const recomp::PeSection* SectionAt(const Module& m, uint64_t va) {
+  for (const auto& s : m.img.sections)
+    if (va >= s.va && va - s.va < s.vsize) return &s;
+  return nullptr;
+}
+
+// A recovered table entry must be executable code in the same function.
+// Without a symbol end, keep it within a generous distance of the entry:
+// a switch table never points into an unrelated function.
+bool IsTableTarget(const Program& p, const Module& m, const Function& f,
+                   uint64_t t) {
+  if (p.TextOf(t) != &m || !p.ContainsCode(t, 1)) return false;
+  if (f.end) return t >= f.entry && t < f.end;
+  return t >= f.entry && t < f.entry + 0x100000;
+}
+
+bool ReadTableTargets(const Program& p, const Module& m, const Function& f,
+                      uint64_t table, uint32_t cases,
+                      std::vector<uint64_t>* targets) {
+  if (!cases || cases > 4096) return false;
+  if (!InSection(m, table, uint64_t(cases) * 4)) return false;
+  targets->clear();
+  for (uint32_t i = 0; i < cases; i++) {
+    const uint64_t t = p.mem.read<uint32_t>(table + 4 * i);
+    if (!IsTableTarget(p, m, f, t)) return false;
+    if (std::find(targets->begin(), targets->end(), t) == targets->end())
+      targets->push_back(t);
+  }
+  return !targets->empty();
+}
+
+bool FindJccTo(const Function& f, uint64_t target, const Insn** branch) {
+  for (const auto& [va, in] : f.insns) {
+    (void)va;
+    if (in.ok && IsJcc(in.d.mnemonic) && RelTarget(in) == target) {
+      *branch = &in;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The bounds check feeding a negative-index table is either a `jb`/`jbe`
+// after `sub r, k` (the tail of _memmove) or a `cmp r, N; jb` before a
+// `neg r`. The linear scan above cannot see the first form because the
+// instruction before the jmp is the other branch's table, and cannot see
+// the second because the `neg` intervenes.
+bool RecoverNegativeIndexTable32(const Program& p, const Function& f,
+                                 const Insn& jmp,
+                                 std::vector<uint64_t>* targets) {
+  const auto& m = jmp.ops[0];
+  if (jmp.d.mnemonic != ZYDIS_MNEMONIC_JMP ||
+      m.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+      m.mem.base != ZYDIS_REGISTER_NONE ||
+      m.mem.index == ZYDIS_REGISTER_NONE || m.mem.scale != 4)
+    return false;
+  const Module* mod = p.TextOf(jmp.va);
+  if (!mod) return false;
+  const ZydisRegister idx = Full(m.mem.index);
+  const uint32_t disp = uint32_t(m.mem.disp.value);
+
+  // neg r; jmp [r*4+disp]: cmp r,N; jb neg
+  if (const Insn* neg = Before(f, jmp.va);
+      neg && neg->ok && neg->d.mnemonic == ZYDIS_MNEMONIC_NEG &&
+      neg->ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+      Full(neg->ops[0].reg.value) == idx) {
+    const Insn* br = nullptr;
+    if (!FindJccTo(f, neg->va, &br)) return false;
+    const Insn* cmp = Before(f, br->va);
+    if (!cmp || !cmp->ok || cmp->d.mnemonic != ZYDIS_MNEMONIC_CMP ||
+        cmp->ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+        Full(cmp->ops[0].reg.value) != idx ||
+        cmp->ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+      return false;
+    const uint64_t n = cmp->ops[1].imm.value.u;
+    uint32_t cases;
+    switch (br->d.mnemonic) {
+      case ZYDIS_MNEMONIC_JB:
+      case ZYDIS_MNEMONIC_JL:
+        cases = uint32_t(n);  // index 0 .. n-1
+        break;
+      case ZYDIS_MNEMONIC_JBE:
+      case ZYDIS_MNEMONIC_JLE:
+        cases = uint32_t(n) + 1;  // index 0 .. n
+        break;
+      default:
+        return false;
+    }
+    if (cases == 0 || cases > 4096) return false;
+    const uint32_t table = disp - 4u * (cases - 1);
+    return ReadTableTargets(p, *mod, f, table, cases, targets);
+  }
+
+  // sub r,k; jb jmp [r*4+disp]: r is -k..-1 (or -k..0 for jbe).
+  const Insn* br = nullptr;
+  if (!FindJccTo(f, jmp.va, &br)) return false;
+  const Insn* sub = Before(f, br->va);
+  if (!sub || !sub->ok || sub->d.mnemonic != ZYDIS_MNEMONIC_SUB ||
+      sub->ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+      Full(sub->ops[0].reg.value) != idx ||
+      sub->ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+    return false;
+  const uint64_t k = sub->ops[1].imm.value.u;
+  if (k == 0 || k > 4096) return false;
+  uint32_t cases;
+  if (br->d.mnemonic == ZYDIS_MNEMONIC_JB)
+    cases = uint32_t(k);
+  else if (br->d.mnemonic == ZYDIS_MNEMONIC_JBE)
+    cases = uint32_t(k) + 1;
+  else
+    return false;
+  const uint32_t table = disp - 4u * uint32_t(k);
+  return ReadTableTargets(p, *mod, f, table, cases, targets);
+}
+
+// MSVC switches with no bounds check at the jmp: `and r, mask; jmp
+// [r*4+table]` (the table may be in .data), or a table in .text whose
+// entries all target the same function. Every entry is validated as code
+// in that function, so reading a few words of unrelated data cannot turn
+// it into case labels.
+bool RecoverUnmaskedTable32(const Program& p, const Function& f,
+                            const Insn& jmp,
+                            std::vector<uint64_t>* targets) {
+  const auto& m = jmp.ops[0];
+  if (jmp.d.mnemonic != ZYDIS_MNEMONIC_JMP ||
+      m.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+      m.mem.base != ZYDIS_REGISTER_NONE ||
+      m.mem.index == ZYDIS_REGISTER_NONE || m.mem.scale != 4)
+    return false;
+  const Module* mod = p.TextOf(jmp.va);
+  if (!mod) return false;
+  const ZydisRegister idx = Full(m.mem.index);
+  const uint32_t disp = uint32_t(m.mem.disp.value);
+  if (!SectionAt(*mod, disp)) return false;
+
+  uint32_t cases = 0;
+  const Insn* in = &jmp;
+  for (int steps = 0; steps < 8; steps++) {
+    in = Before(f, in->va);
+    if (!in) break;
+    if (in->d.mnemonic == ZYDIS_MNEMONIC_AND &&
+        in->ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+        Full(in->ops[0].reg.value) == idx &&
+        in->ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        in->ops[1].imm.value.u < 4096) {
+      cases = uint32_t(in->ops[1].imm.value.u) + 1;
+      break;
+    }
+    if (WritesReg(*in, idx) || in->d.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE)
+      break;
+  }
+
+  // Without a mask, only an executable table may be read: .data there is
+  // just data, and its values may be code addresses by coincidence.
+  if (!cases && !p.ContainsCode(disp, 4)) return false;
+
+  const uint32_t limit = cases ? cases : 4096;
+  targets->clear();
+  for (uint32_t i = 0; i < limit; i++) {
+    const uint64_t at = disp + 4 * i;
+    if (!InSection(*mod, at, 4)) break;
+    const uint64_t t = p.mem.read<uint32_t>(at);
+    if (!IsTableTarget(p, *mod, f, t)) {
+      if (cases) return false;  // the mask promised this many entries
+      break;
+    }
+    if (std::find(targets->begin(), targets->end(), t) == targets->end())
+      targets->push_back(t);
+  }
+  return !targets->empty();
+}
+
+}  // namespace
+
+bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+                      std::vector<uint64_t>* targets) {
+  if (p.x64) return RecoverJumpTable64(p, f, jmp, targets);
+  if (RecoverLinearTable32(p, f, jmp, targets)) return true;
+  if (RecoverNegativeIndexTable32(p, f, jmp, targets)) return true;
+  return RecoverUnmaskedTable32(p, f, jmp, targets);
+}
+
 void BuildFunction(const Program& p, const Decoder& dec, uint64_t entry,
                    Function* out) {
   Function& f = *out;
   f.entry = entry;
+  if (auto it = p.function_ends.find(entry); it != p.function_ends.end())
+    f.end = it->second;
   std::deque<uint64_t> work{entry};
   f.labels.insert(entry);
 

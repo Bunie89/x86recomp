@@ -1,0 +1,2 @@
+# The image's PE entry point is lifted automatically; pointer discovery
+# finds the exception handler whose address the entry stores.
