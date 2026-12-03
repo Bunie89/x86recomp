@@ -117,6 +117,13 @@ which is not provided). `dinput.dll` maps to the same companion as
 `IID_IDirectInput[A/W]`, `2[A/W]`, `7[A/W]`, `8[A/W]` and the matching
 device IIDs with the same pointer.
 
+Native 32-bit DirectInput 8 `GetObjectInfo` accepts exactly the DX3 and
+full structure sizes (292/316 bytes ANSI, 552/576 Unicode); adjacent
+sizes return `DIERR_INVALIDPARAM`. For buffered `GetDeviceData`, the
+DirectInput 8 device accepts the 20-byte event layout, and an unbuffered
+device returns `DIERR_NOTBUFFERED`. The legacy factory also supports the
+old 16-byte event layout. The runtime rejects a null count pointer.
+
 ## Win32 compatibility handlers
 
 ### kernel32

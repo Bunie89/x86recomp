@@ -145,6 +145,7 @@ struct DIDEVICEOBJECTDATA {
 
 struct Direct8 : com::Object {
   bool wide = false;  // IDirectInput8W: its devices are IDirectInputDevice8W
+  bool legacy = false;
 };
 
 // A pad axis' reporting (DIPROP_RANGE, _DEADZONE, _SATURATION).
@@ -165,6 +166,7 @@ struct Effect : com::Object {
 struct InputDevice : com::Object {
   bool keyboard = false;
   bool wide = false;  // IDirectInputDevice8W
+  bool legacy = false;
   uint32_t data_size = 0;  // the data format's state size; 0 = not set
   uint32_t coop = 0;
   uint32_t hwnd = 0;
@@ -527,6 +529,9 @@ HLE("dinput8.dll", DirectInput8Create, 5) {
   RECOMP_TRACE("  DirectInput8Create version %X%s\n", uint32_t(Arg(c, 1)), wide ? " (W)" : "");
   auto di = std::make_shared<Direct8>();
   di->wide = wide;
+  // Older API adapters may reuse this factory with their original version.
+  const uint32_t version = Arg(c, 1);
+  di->legacy = version >= 0x0300 && version < 0x0800;
   Wr32(out, com::Publish(di, DirectInputVtable(wide)));
   return DI_OK;
 }
@@ -547,7 +552,7 @@ HLE("dinput.dll", DirectInputCreateA, 4) {
     return DIERR_BETADIRECTINPUTVERSION;
   RECOMP_TRACE("  DirectInputCreateA version %X\n", version);
   auto di = std::make_shared<Direct8>();
-  di->wide = false;
+  di->legacy = true;
   Wr32(out, com::Publish(di, DirectInputVtable(false)));
   return DI_OK;
 }
@@ -579,6 +584,7 @@ HLE_NAMED("dinput8.dll", "IDirectInput8A::CreateDevice", DI8_CreateDevice, 4) {
   d->pad = pad;
   const Direct8* di = com::As<Direct8>(Arg(c, 0));
   d->wide = di && di->wide;
+  d->legacy = di && di->legacy;
   Wr32(out, com::Publish(d, DeviceVtable(d->wide)));
   SetRawInputSink(&OnRawInput);
   return DI_OK;
@@ -857,9 +863,10 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceData", DID8_GetDeviceDa
   uint32_t obj_size = Arg(c, 1), out = Arg(c, 2), inout = Arg(c, 3), flags = Arg(c, 4);
   if (!d->acquired) return DIERR_NOTACQUIRED;
   if (!inout) return DIERR_INVALIDPARAM;
-  if (!d->buffer_size) return DIERR_INVALIDPARAM;  // DIERR_NOTBUFFERED
-  if (obj_size != 16 && obj_size != 20) return DIERR_INVALIDPARAM;
   std::lock_guard<std::mutex> l(g_mu);
+  if (!d->buffer_size) return d->legacy ? DIERR_INVALIDPARAM : 0x80040207u;  // DIERR_NOTBUFFERED
+  if (obj_size != sizeof(DIDEVICEOBJECTDATA) && !(d->legacy && obj_size == 16))
+    return DIERR_INVALIDPARAM;
   uint32_t n = std::min<uint32_t>(Rd32(inout), uint32_t(d->buffer.size()));
   for (uint32_t i = 0; out && i < n; i++)
     std::memcpy(GPtr(out + i * obj_size), &d->buffer[i], obj_size);
@@ -950,9 +957,8 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::CreateEffect", DID8_CreateEffect
 }
 
 // (lpszFileName, pec, pvRef, dwFlags): the effects saved in a file
-// (DIFILEEFFECT: dwSize, GuidEffect, lpDiEffect, szFriendlyName). Games
-// ship their rumbles that way; where the file is missing (Getting Up's
-// Steam build has none) one short rumble stands in for them.
+// (DIFILEEFFECT: dwSize, GuidEffect, lpDiEffect, szFriendlyName).
+// The runtime currently enumerates a single synthetic rumble effect.
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::EnumEffectsInFile", DID8_EnumEffectsInFile, 5) {
   InputDevice* d = Dev(c);
   uint32_t cb = Arg(c, 2), ref = Arg(c, 3);

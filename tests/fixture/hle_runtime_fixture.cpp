@@ -1584,6 +1584,24 @@ void TestLegacy() {
               Rd32(kDiObjectInfo) == size && recomp::Rd8(kDiObjectInfo + size) == 0xA5,
           "GetObjectInfo fills the requested layout and preserves its guard byte");
   }
+  Wr32(kDescOut + 12, 80);  // DIDATAFORMAT.dwDataSize for a joystick
+  Check(LegacyMethod(di_device, 11, {kDescOut}) == 0 &&
+            LegacyMethod(di_device, 7, {}) == 0,
+        "acquire the virtual DirectInput 8 pad");
+  Wr32(kOut, 1);
+  Check(LegacyMethod(di_device, 10, {20, kBuf, kOut, 0}) == 0x80040207 &&
+            Rd32(kOut) == 1,
+        "unbuffered DirectInput 8 returns DIERR_NOTBUFFERED");
+  Wr32(kDescOut + 16, 8);  // DIPROPDWORD.dwData
+  Check(LegacyMethod(di_device, 8, {}) == 0 &&
+            LegacyMethod(di_device, 6, {1, kDescOut}) == 0 &&
+            LegacyMethod(di_device, 7, {}) == 0,
+        "enable the virtual pad's event buffer");
+  Check(LegacyMethod(di_device, 10, {16, kBuf, kOut, 0}) == 0x80070057 &&
+            Rd32(kOut) == 1,
+        "DirectInput 8 rejects the old 16-byte event layout");
+  Check(LegacyMethod(di_device, 10, {20, kBuf, kOut, 0}) == 0 && Rd32(kOut) == 0,
+        "DirectInput 8 accepts its 20-byte event layout");
   (void)LegacyMethod(di_device, 2, {});
   (void)LegacyMethod(dinput, 2, {});
 
