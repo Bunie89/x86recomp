@@ -1004,3 +1004,7 @@ Native return codes on this Windows 11 host with no controller connected:
   behaviour, not a hardware observation here.
 - The reviewed commit `59d0149` itself remains unsigned; only the follow-up
   corrections are signed.
+**Hosted CI.** Run `47013369507` passed on `001c171` (Windows x64 UCRT64,
+9m18s), including both XInput scenarios and the full 69-test suite. The reviewed
+commit `59d0149` was never hosted-tested because it did not build; the green run
+covers the corrected tree.
