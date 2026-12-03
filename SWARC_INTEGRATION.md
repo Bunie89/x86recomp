@@ -904,8 +904,8 @@ enhancements disabled (AA, anisotropic filtering and render-target effects off).
 **Hosted CI.** Run `46999357041` passed on `82df248` (Windows x64 UCRT64,
 7m19s), including the full suite with `hle_runtime_modules` and the corrected
 loader-concurrency scenarios. The docs-only follow-up on `0544184` failed only
-`hle_runtime_dependency` because of the thread-start race described above; the
-resolver-ready handshake is the fix and is covered by the 1,000-run local loop.
-The external-`DllMain`/external-`LoadLibrary` cases, allocation failure during
-publication and the lazy data-export binding described above remain outside this
-pass's guarantees.
+`hle_runtime_dependency` because of the thread-start race described above. Run
+`47002412147` then passed on `63b158a` (10m34s) with the resolver-ready
+handshake. The external-`DllMain`/external-`LoadLibrary` cases, allocation
+failure during publication and the lazy data-export binding described above
+remain outside this pass's guarantees.
