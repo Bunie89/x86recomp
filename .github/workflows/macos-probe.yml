@@ -1,0 +1,11 @@
+name: macOS runner probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-14
+    steps:
+      - name: Report the runner
+        run: uname -a; sw_vers; xcodebuild -version
