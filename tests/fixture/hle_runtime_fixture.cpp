@@ -27,6 +27,10 @@
 //             ordinal from a 32- or 64-bit guest: guest GetProcAddress,
 //             static imports, native index/flag/null return codes, the
 //             virtual pad's outputs, and the missing-export/LastError path.
+//   legacy    the old-DirectX surface: DirectDrawCreate and old-IID
+//             QueryInterface, clipper and palette objects, caller-sized
+//             DDSURFACEDESC, SetSurfaceDesc/GetDDInterface, plus the
+//             realloc/global, MCI, OEM conversion and accelerator paths.
 //
 // Every scenario runs in a fresh process. Use only the real HLE API and
 // the actual Windows loader.
@@ -50,6 +54,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <tuple>
 #include <functional>
 #include <future>
 #include <string>
@@ -58,6 +65,7 @@
 
 #include "runtime/hle/com.h"
 #include "runtime/hle/hle.h"
+#include "runtime/hle/kernel32_state.h"
 #include "runtime/hle/user32_window.h"
 #include "runtime/log.h"
 #include "runtime/runtime.h"
@@ -93,7 +101,7 @@ void Check(bool ok, const char* what) {
   }
 }
 
-bool SetupGuest(bool x64 = false) {
+bool SetupGuest(bool x64 = false, bool kernel_state = false) {
   // A fatal error in this test is an expected outcome (data-fail), not a
   // game crash: do not leave a crash report in the user's data directory.
   recomp::g_fatal_report = nullptr;
@@ -122,6 +130,27 @@ bool SetupGuest(bool x64 = false) {
     return false;
   }
   std::memset(recomp::GPtr(base + kInvalidIidVa), 0, 16);
+  if (kernel_state) {
+    // The DirectDraw handlers allocate surfaces and COM objects from the
+    // process heap. Set up the allocator and PEB the way RunProcess does;
+    // the legacy scenario's scratch pages are committed first so the heap
+    // cannot take them.
+    if (!recomp::g_proc->mem.Commit(base + 0x20000, 0x10000, Prot::RW)) {
+      std::fprintf(stderr, "FAIL: cannot commit legacy scratch pages\n");
+      return false;
+    }
+    if (x64) {
+      recomp::g_proc->vm.Init(&recomp::g_proc->mem, recomp::kUserLo64,
+                              recomp::kTebLo64);
+      if (!recomp::g_proc->mem.Commit(recomp::kPebVa64, 0x1000, Prot::RW))
+        return false;
+    } else {
+      recomp::g_proc->vm.Init(&recomp::g_proc->mem, 0x00010000, recomp::kThunkBase);
+      if (!recomp::g_proc->mem.Commit(recomp::kPebVa, 0x1000, Prot::RW))
+        return false;
+    }
+    recomp::InitKernel32State();
+  }
   return true;
 }
 
@@ -131,17 +160,21 @@ void WriteGuid(gaddr va, const recomp::guest::GUID& guid) {
 
 // Calls a resolved thunk as a 32-bit guest would. Every thread uses its own
 // stack slot; the handler's stdcall pop is irrelevant after the call.
-uint32_t CallHandler(gaddr thunk, std::initializer_list<uint32_t> args,
+uint32_t CallHandler(gaddr thunk, const std::vector<uint32_t>& args,
                      int slot = 0) {
   recomp::Ctx c{};
   const uint32_t sp = uint32_t(kStackBase) + uint32_t(slot % 16) * 0x100;
   recomp::Wr32(sp, 0xC0DEC0DE);
-  int i = 0;
-  for (uint32_t arg : args)
-    recomp::Wr32(sp + 4 + 4 * uint32_t(i++), arg);
+  for (size_t i = 0; i < args.size(); i++)
+    recomp::Wr32(sp + 4 + 4 * uint32_t(i), args[i]);
   c.esp = sp;
   CallThunk(c, thunk);
   return c.eax;
+}
+
+uint32_t CallHandler(gaddr thunk, std::initializer_list<uint32_t> args,
+                     int slot = 0) {
+  return CallHandler(thunk, std::vector<uint32_t>(args), slot);
 }
 
 void RunThreads(int count, const std::function<void(int)>& body) {
@@ -1071,16 +1104,488 @@ void TestRealInput() {
 
 }  // namespace
 
+// ---- legacy DirectDraw and Win32 compatibility ----------------------------
+
+uint32_t LegacyCall(const char* dll, const char* name,
+                    std::initializer_list<uint32_t> args) {
+  const uint32_t thunk = ProcAddress(ModuleHandle(dll), name);
+  if (!thunk) {
+    std::fprintf(stderr, "legacy: %s!%s did not resolve\n", dll, name);
+    ++g_failures;
+    return 0xDEADBEEF;
+  }
+  return CallHandler(thunk, args);
+}
+
+// A COM method call: read the object's vtable, then dispatch the thunk at
+// `index` with `this` first.
+uint32_t LegacyMethod(uint32_t object, uint32_t index,
+                      std::initializer_list<uint32_t> args) {
+  const uint32_t vtable = recomp::Rd32(object);
+  const uint32_t thunk = recomp::Rd32(vtable + 4 * index);
+  std::vector<uint32_t> all{object};
+  all.insert(all.end(), args.begin(), args.end());
+  return CallHandler(thunk, all);
+}
+
+void TestProfile() {
+  using recomp::Rd32;
+  using recomp::Wr32;
+
+  constexpr recomp::gaddr kScratch = 0x20000;
+  constexpr recomp::gaddr kOut = kScratch + 0x100;
+  constexpr recomp::gaddr kSection = kScratch + 0x200;
+  constexpr recomp::gaddr kKey = kScratch + 0x240;
+  constexpr recomp::gaddr kDefault = kScratch + 0x280;
+  constexpr recomp::gaddr kBuffer = kScratch + 0x300;
+
+  recomp::g_proc->game.id = "hle_runtime_fixture_profile";
+  std::error_code ec;
+  recomp::MakeDirs(recomp::DataDir() + "/drive_c/WINDOWS");
+  {
+    std::ofstream ini(recomp::DataDir() + "/drive_c/WINDOWS/win.ini");
+    ini << "[HleFixture]\nKey=value\n";
+  }
+
+  recomp::Thread* t = recomp::CreateGuestThread(0);
+  std::promise<void> done;
+  std::future<void> finished = done.get_future();
+  recomp::StartServiceThread(t, [&] {
+    WriteStr(kSection, "HleFixture");
+    WriteStr(kKey, "Key");
+    WriteStr(kDefault, "fallback");
+    Check(LegacyCall("kernel32.dll", "GetProfileStringA",
+                     {kSection, kKey, kDefault, kBuffer, 64}) == 5 &&
+              std::strcmp(reinterpret_cast<const char*>(recomp::GPtr(kBuffer)),
+                          "value") == 0,
+          "GetProfileStringA reads win.ini");
+    WriteStr(kKey, "Missing");
+    Check(LegacyCall("kernel32.dll", "GetProfileStringA",
+                     {kSection, kKey, kDefault, kBuffer, 64}) == 8 &&
+              std::strcmp(reinterpret_cast<const char*>(recomp::GPtr(kBuffer)),
+                          "fallback") == 0,
+          "GetProfileStringA returns the default when the key is absent");
+    Check(LegacyCall("kernel32.dll", "GetLastError", {}) == 2,
+          "a missing profile key reports ERROR_FILE_NOT_FOUND");
+
+    WriteStr(kBuffer, "source");
+    Wr32(kOut, 99);
+    Check(LegacyCall("kernel32.dll", "ReadProcessMemory",
+                     {0xFFFFFFFF, 0x50000000, kScratch + 0x800, 8, kOut}) == 0 &&
+              Rd32(kOut) == 0,
+          "ReadProcessMemory fails on an inaccessible address");
+    Check(LegacyCall("kernel32.dll", "GetLastError", {}) == 299,
+          "a partial read reports ERROR_PARTIAL_COPY");
+    Wr32(kOut, 99);
+    Check(LegacyCall("kernel32.dll", "ReadProcessMemory",
+                     {0, kBuffer, kScratch + 0x800, 4, kOut}) == 0,
+          "ReadProcessMemory rejects a foreign process handle");
+    Check(LegacyCall("kernel32.dll", "GetLastError", {}) == 6,
+          "a foreign process handle reports ERROR_INVALID_HANDLE");
+    done.set_value();
+  });
+  finished.wait();
+  std::filesystem::remove_all(recomp::DataDir(), ec);
+}
+
+void TestRegistry() {
+  using recomp::Rd32;
+  using recomp::Wr32;
+  using recomp::GPtr;
+
+  constexpr recomp::gaddr kScratch = 0x20000;
+  constexpr recomp::gaddr kOut = kScratch + 0x100;
+  constexpr recomp::gaddr kSize = kScratch + 0x140;
+  constexpr recomp::gaddr kType = kScratch + 0x180;
+  constexpr recomp::gaddr kData = kScratch + 0x200;
+  constexpr recomp::gaddr kName = kScratch + 0x400;
+  constexpr uint32_t kHkeyLocalMachine = 0x80000002;
+
+  recomp::g_proc->game.id = "hle_runtime_fixture_registry";
+  recomp::g_proc->game.registry = {
+      {"HKLM\\Software\\LegacyFixture", "Text", "seeded"},
+      recomp::GameConfig::RegistryString::Dword(
+          "HKLM\\Software\\LegacyFixture", "Number", 0x12345678),
+      recomp::GameConfig::RegistryString::Binary(
+          "HKLM\\Software\\LegacyFixture", "Bytes", {0x00, 0x7F, 0x80, 0xFF}),
+  };
+  std::error_code ec;
+  std::filesystem::remove_all(recomp::DataDir(), ec);
+
+  auto query = [&](uint32_t key, const char* name, uint32_t type, uint32_t size) {
+    WriteStr(kData, name);
+    Wr32(kSize, size);
+    const uint32_t r = LegacyCall("advapi32.dll", "RegQueryValueExA",
+                                  {key, kData, 0, kType, kOut, kSize});
+    return std::make_tuple(r, Rd32(kType), Rd32(kSize));
+  };
+
+  const uint32_t hkey = [&] {
+    WriteStr(kData, "Software\\LegacyFixture");
+    Wr32(kOut, 0);
+    Check(LegacyCall("advapi32.dll", "RegOpenKeyExA",
+                     {kHkeyLocalMachine, kData, 0, 0x20019, kOut}) == 0,
+          "RegOpenKeyExA opens the seeded key");
+    return Rd32(kOut);
+  }();
+
+  auto [r1, t1, s1] = query(hkey, "Text", 0, 16);
+  Check(r1 == 0 && t1 == 1 && s1 == 7 &&
+            std::strcmp(reinterpret_cast<const char*>(GPtr(kOut)), "seeded") == 0,
+        "a seeded REG_SZ value round-trips");
+  auto [r2, t2, s2] = query(hkey, "Number", 0, 8);
+  Check(r2 == 0 && t2 == 4 && s2 == 4 && Rd32(kOut) == 0x12345678,
+        "a seeded REG_DWORD value round-trips");
+  auto [r3, t3, s3] = query(hkey, "Bytes", 0, 8);
+  Check(r3 == 0 && t3 == 3 && s3 == 4 &&
+            std::memcmp(GPtr(kOut), "\x00\x7F\x80\xFF", 4) == 0,
+        "a seeded REG_BINARY value round-trips");
+
+  // Create two children, enumerate them, then delete bottom-up.
+  auto create = [&](const char* sub) {
+    WriteStr(kData, sub);
+    Wr32(kOut, 0);
+    Check(LegacyCall("advapi32.dll", "RegCreateKeyA", {hkey, kData, kOut}) == 0,
+          "RegCreateKeyA creates a child");
+    return Rd32(kOut);
+  };
+  const uint32_t child_a = create("ChildA");
+  create("ChildB");
+  Check(LegacyCall("advapi32.dll", "RegEnumKeyA", {hkey, 0, kName, 64}) == 0,
+        "RegEnumKeyA returns the first child");
+  Check(std::strcmp(reinterpret_cast<const char*>(GPtr(kName)), "childa") == 0,
+        "RegEnumKeyA returns a child name");
+  Check(LegacyCall("advapi32.dll", "RegEnumKeyA", {hkey, 1, kName, 64}) == 0 &&
+            std::strcmp(reinterpret_cast<const char*>(GPtr(kName)), "childb") == 0,
+        "RegEnumKeyA returns the second child");
+  Check(LegacyCall("advapi32.dll", "RegEnumKeyA", {hkey, 2, kName, 64}) == 259,
+        "RegEnumKeyA ends with ERROR_NO_MORE_ITEMS");
+  WriteStr(kData, "Software\\LegacyFixture");
+  Check(LegacyCall("advapi32.dll", "RegDeleteKeyA",
+                   {kHkeyLocalMachine, kData}) == 5,
+        "RegDeleteKeyA refuses a key with subkeys");
+  WriteStr(kData, "ChildA");
+  Check(LegacyCall("advapi32.dll", "RegDeleteKeyA", {hkey, kData}) == 0,
+        "RegDeleteKeyA deletes a leaf");
+  Check(LegacyCall("advapi32.dll", "RegDeleteKeyA", {hkey, 0}) == 87,
+        "RegDeleteKeyA rejects a null subkey");
+  Check(LegacyCall("advapi32.dll", "RegFlushKey", {hkey}) == 0,
+        "RegFlushKey succeeds");
+  Check(LegacyCall("advapi32.dll", "RegCloseKey", {hkey}) == 0, "RegCloseKey closes");
+  Check(LegacyCall("advapi32.dll", "RegCloseKey", {child_a}) == 0,
+        "RegCloseKey closes a child handle");
+
+  std::filesystem::remove_all(recomp::DataDir(), ec);
+}
+
+void TestLegacy() {
+  using recomp::Rd32;
+  using recomp::Wr8;
+  using recomp::Wr16;
+  using recomp::Wr32;
+  using recomp::GPtr;
+  using recomp::guest::DDSURFACEDESC2;
+  using recomp::guest::DDPIXELFORMAT;
+  using recomp::guest::GUID;
+
+  constexpr recomp::gaddr kScratch = 0x20000;
+  constexpr recomp::gaddr kOut = kScratch + 0x100;
+  constexpr recomp::gaddr kOut2 = kScratch + 0x140;
+  constexpr recomp::gaddr kGuid = kScratch + 0x180;
+  constexpr recomp::gaddr kDesc = kScratch + 0x200;
+  constexpr recomp::gaddr kDesc2 = kScratch + 0x300;
+  constexpr recomp::gaddr kDesc3 = kScratch + 0x400;
+  constexpr recomp::gaddr kDescOut = kScratch + 0x500;
+  constexpr recomp::gaddr kRectOut = kScratch + 0x700;
+  constexpr recomp::gaddr kRgn = kScratch + 0x800;
+  constexpr recomp::gaddr kRgnOut = kScratch + 0x900;
+  constexpr recomp::gaddr kColors = kScratch + 0x1000;
+  constexpr recomp::gaddr kBuf = kScratch + 0x2000;
+  constexpr recomp::gaddr kMem = kScratch + 0x2400;
+  constexpr recomp::gaddr kStr = kScratch + 0x2800;
+  constexpr recomp::gaddr kStr2 = kScratch + 0x2900;
+  constexpr recomp::gaddr kAccel = kScratch + 0x2A00;
+  constexpr recomp::gaddr kDdbltfx = kScratch + 0x2B00;
+
+  const GUID iid_dd2 = {0xB3A6F3E0, 0x2B43, 0x11CF,
+                        {0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56}};
+  const GUID iid_dds7 = {0x06675a80, 0x3b9b, 0x11d2,
+                         {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
+  const GUID iid_clipper = {0x6C14DB85, 0xA733, 0x11CE,
+                            {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+  const GUID iid_palette = {0x6C14DB84, 0xA733, 0x11CE,
+                            {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+
+  // DirectDrawCreate + old-interface QueryInterface.
+  Check(LegacyCall("ddraw.dll", "DirectDrawCreate", {0, kOut, 0}) == 0,
+        "DirectDrawCreate succeeds");
+  const uint32_t dd = Rd32(kOut);
+  Check(dd != 0, "DirectDrawCreate returns an object");
+  WriteGuid(kGuid, iid_dd2);
+  Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0 && Rd32(kOut2) == dd,
+        "IDirectDraw2 QueryInterface returns the same object");
+  (void)LegacyMethod(dd, 2, {});  // the interface reference
+  WriteGuid(kGuid, iid_dds7);
+  Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0x80004002 &&
+            Rd32(kOut2) == 0,
+        "a DirectDraw object does not answer a surface IID");
+
+  Check(LegacyCall("ddraw.dll", "DirectDrawEnumerateA", {0, 0}) ==
+            0x80070057,
+        "DirectDrawEnumerateA rejects a null callback");
+
+  // Clipper: create, initialize, set a one-rectangle list, read it back
+  // and enforce the window/ list exclusivity.
+  Check(LegacyMethod(dd, 4, {0, kOut2, 0}) == 0, "CreateClipper succeeds");
+  const uint32_t clipper = Rd32(kOut2);
+  Check(clipper != 0, "CreateClipper returns an object");
+  WriteGuid(kGuid, iid_clipper);
+  Check(LegacyMethod(clipper, 0, {kGuid, kOut}) == 0 && Rd32(kOut) == clipper,
+        "IDirectDrawClipper QueryInterface returns the same object");
+  (void)LegacyMethod(clipper, 2, {});  // the interface reference
+  Check(LegacyMethod(clipper, 5, {dd, 0}) == 0, "clipper Initialize succeeds");
+  Check(LegacyMethod(clipper, 5, {dd, 0}) == 0x88760005,
+        "a second clipper Initialize is already initialized");
+  Wr32(kRgn, 48);
+  Wr32(kRgn + 4, 1);   // RDH_RECTANGLES
+  Wr32(kRgn + 8, 1);   // nCount
+  Wr32(kRgn + 12, 16);
+  Wr32(kRgn + 16, 10);
+  Wr32(kRgn + 20, 20);
+  Wr32(kRgn + 24, 30);
+  Wr32(kRgn + 28, 40);
+  Wr32(kRgn + 32, 10);
+  Wr32(kRgn + 36, 20);
+  Wr32(kRgn + 40, 30);
+  Wr32(kRgn + 44, 40);
+  Check(LegacyMethod(clipper, 7, {kRgn, 0}) == 0, "SetClipList accepts RGNDATA");
+  Check(LegacyMethod(clipper, 6, {kOut}) == 0 && Rd32(kOut) == 1,
+        "IsClipListChanged reports the new list");
+  Check(LegacyMethod(clipper, 6, {kOut}) == 0 && Rd32(kOut) == 0,
+        "IsClipListChanged clears its flag");
+  Wr32(kOut, 48);
+  Check(LegacyMethod(clipper, 3, {kRectOut, kRgnOut, kOut}) == 0,
+        "GetClipList fills a large enough RGNDATA");
+  Check(Rd32(kRgnOut + 8) == 1 && Rd32(kRgnOut + 32) == 10 &&
+            Rd32(kRgnOut + 44) == 40 && Rd32(kRectOut + 8) == 30,
+        "GetClipList returns the stored rectangle and bound");
+  Wr32(kOut, 16);
+  Check(LegacyMethod(clipper, 3, {0, 0, kOut}) == 0 && Rd32(kOut) == 48,
+        "GetClipList reports the required size for a null buffer");
+  Wr32(kOut, 16);
+  Check(LegacyMethod(clipper, 3, {0, kRgnOut, kOut}) == 0x88760236,
+        "GetClipList reports a too-small buffer");
+  Check(LegacyMethod(clipper, 8, {0, 0x1234}) == 0, "SetHWnd accepts a window");
+  Check(LegacyMethod(clipper, 4, {kOut}) == 0 && Rd32(kOut) == 0x1234,
+        "GetHWnd returns the window");
+  Check(LegacyMethod(clipper, 7, {kRgn, 0}) == 0x88760237,
+        "SetClipList refuses a window clipper");
+  Check(LegacyMethod(clipper, 8, {0, 0}) == 0, "SetHWnd can clear the window");
+
+  // A 16-bit offscreen surface: caller-sized descriptors, parent object,
+  // palette attachment and external memory.
+  std::memset(GPtr(kDesc), 0, sizeof(DDSURFACEDESC2));
+  auto* desc = reinterpret_cast<DDSURFACEDESC2*>(GPtr(kDesc));
+  desc->dwSize = sizeof *desc;
+  desc->dwFlags = 0x1007;  // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+  desc->dwWidth = 64;
+  desc->dwHeight = 32;
+  desc->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+  desc->ddpfPixelFormat.dwFlags = 0x40;  // DDPF_RGB
+  desc->ddpfPixelFormat.dwRGBBitCount = 16;
+  desc->ddpfPixelFormat.dwRBitMask = 0xF800;
+  desc->ddpfPixelFormat.dwGBitMask = 0x07E0;
+  desc->ddpfPixelFormat.dwBBitMask = 0x001F;
+  desc->ddsCaps.dwCaps = 0x40 | 0x800;  // OFFSCREENPLAIN | SYSTEMMEMORY
+  Check(LegacyMethod(dd, 6, {kDesc, kOut2, 0}) == 0, "CreateSurface succeeds");
+  const uint32_t surface = Rd32(kOut2);
+
+  std::memset(GPtr(kDescOut), 0xA5, 128);
+  Wr32(kDescOut, 108);
+  Check(LegacyMethod(surface, 22, {kDescOut}) == 0,
+        "GetSurfaceDesc accepts a 108-byte descriptor");
+  Check(Rd32(kDescOut) == 108 && Rd32(kDescOut + 12) == 64 &&
+            Rd32(kDescOut + 8) == 32,
+        "GetSurfaceDesc fills the DirectX 5 layout");
+  Check(recomp::Rd8(kDescOut + 108) == 0xA5,
+        "GetSurfaceDesc leaves bytes past the caller's size alone");
+  Wr32(kDescOut, 124);
+  Check(LegacyMethod(surface, 22, {kDescOut}) == 0 && Rd32(kDescOut) == 124,
+        "GetSurfaceDesc accepts the DirectX 7 layout");
+  std::memset(GPtr(kDescOut), 0xA5, 160);
+  Wr32(kDescOut, 0);
+  Check(LegacyMethod(surface, 22, {kDescOut}) == 0 && Rd32(kDescOut) == 124 &&
+            recomp::Rd8(kDescOut + 124) == 0xA5,
+        "a zero dwSize fills the full structure without writing past it");
+  Check(LegacyMethod(surface, 36, {kOut}) == 0 && Rd32(kOut) == dd,
+        "GetDDInterface returns the creating DirectDraw object");
+  (void)LegacyMethod(dd, 2, {});  // GetDDInterface's reference
+
+  std::memset(GPtr(kDesc2), 0, sizeof(DDSURFACEDESC2));
+  auto* external = reinterpret_cast<DDSURFACEDESC2*>(GPtr(kDesc2));
+  external->dwSize = sizeof *external;
+  external->dwFlags = 0x800 | 0x8 | 0x4 | 0x2 | 0x1000;
+  external->dwWidth = 64;
+  external->dwHeight = 32;
+  external->lPitch = 128;
+  external->lpSurface = kMem;
+  external->ddpfPixelFormat = desc->ddpfPixelFormat;
+  Check(LegacyMethod(surface, 39, {kDesc2, 0}) == 0,
+        "SetSurfaceDesc accepts caller memory");
+  std::memset(GPtr(kDesc3), 0, sizeof(DDSURFACEDESC2));
+  Wr32(kDesc3, 124);
+  Check(LegacyMethod(surface, 25, {0, kDesc3, 0}) == 0, "Lock succeeds");
+  Check(Rd32(kDesc3 + 36) == kMem && Rd32(kDesc3 + 16) == 128,
+        "Lock reports the surface-description memory and pitch");
+  Check(LegacyMethod(surface, 32, {0}) == 0, "Unlock succeeds");
+
+  // Clipping: a color fill only touches the clip rectangle's pixels.
+  Check(LegacyMethod(surface, 28, {clipper}) == 0, "SetClipper attaches it");
+  Check(LegacyMethod(surface, 15, {kOut}) == 0 && Rd32(kOut) == clipper,
+        "GetClipper returns the attached clipper");
+  (void)LegacyMethod(clipper, 2, {});  // GetClipper's reference
+  Check(LegacyMethod(clipper, 7, {kRgn, 0}) == 0, "the clip list can be set again");
+  std::memset(GPtr(kMem), 0, 64 * 32 * 2);
+  Wr32(kDdbltfx, 100);
+  Wr32(kDdbltfx + 80, 0xFFFF);  // DDBLTFX.dwFillColor
+  Check(LegacyMethod(surface, 5, {0, 0, 0, 0x400, kDdbltfx}) == 0,
+        "a clipped color fill succeeds");
+  Check(recomp::Rd16(kMem) == 0 &&
+            recomp::Rd16(kMem + 20 * 128 + 10 * 2) == 0xFFFF &&
+            recomp::Rd16(kMem + 40 * 128 + 30 * 2) == 0,
+        "the fill touches only the clip rectangle");
+
+  // Palette: 256 entries initialized through CreatePalette.
+  for (uint32_t i = 0; i < 256; i++) {
+    recomp::Wr8(kColors + 4 * i, uint8_t(i));
+    recomp::Wr8(kColors + 4 * i + 1, uint8_t(255 - i));
+    recomp::Wr8(kColors + 4 * i + 2, uint8_t(i / 2));
+    recomp::Wr8(kColors + 4 * i + 3, 0);
+  }
+  Check(LegacyMethod(dd, 5, {0x0C, kColors, kOut2, 0}) == 0,
+        "CreatePalette succeeds");
+  const uint32_t palette = Rd32(kOut2);
+  WriteGuid(kGuid, iid_palette);
+  Check(LegacyMethod(palette, 0, {kGuid, kOut}) == 0 && Rd32(kOut) == palette,
+        "IDirectDrawPalette QueryInterface returns the same object");
+  (void)LegacyMethod(palette, 2, {});  // the interface reference
+  Check(LegacyMethod(surface, 31, {palette}) == 0, "SetPalette attaches it");
+  Check(LegacyMethod(surface, 20, {kOut}) == 0 && Rd32(kOut) == palette,
+        "GetPalette returns the attached palette");
+  (void)LegacyMethod(palette, 2, {});  // GetPalette's reference
+  Check(LegacyMethod(palette, 4, {0, kBuf}) == 0 &&
+            recomp::Rd8(kBuf) == 0 && recomp::Rd8(kBuf + 4) == 1 &&
+            recomp::Rd8(kBuf + 4 * 255) == 255,
+        "GetEntries returns the palette entries");
+  Check(LegacyMethod(palette, 3, {kOut}) == 0 && Rd32(kOut) == 0x0C,
+        "GetCaps returns the palette flags");
+  Check(LegacyMethod(surface, 17, {kOut}) == 0x80004001,
+        "GetDC fails explicitly (no GDI rasterisation)");
+
+  // Global memory and process memory.
+  std::memset(GPtr(kBuf), 0x5A, 64);
+  const uint32_t glob = LegacyCall("kernel32.dll", "GlobalAlloc", {0x40, 32});
+  Check(glob != 0, "GlobalAlloc returns a block");
+  std::memset(GPtr(glob), 0x3C, 32);
+  const uint32_t glob2 =
+      LegacyCall("kernel32.dll", "GlobalReAlloc", {glob, 64, 0x40});
+  Check(glob2 != 0 && recomp::Rd8(glob2) == 0x3C, "GlobalReAlloc keeps the data");
+  Check(LegacyCall("kernel32.dll", "GlobalFlags", {glob2}) == 0,
+        "GlobalFlags reports a fixed block");
+  Check(LegacyCall("kernel32.dll", "GlobalCompact", {0}) == 0,
+        "GlobalCompact frees nothing");
+  Check(LegacyCall("kernel32.dll", "GlobalFree", {glob2}) == 0,
+        "GlobalFree succeeds");
+
+  WriteStr(kStr, "legacy");
+  Wr32(kOut, 0);
+  Check(LegacyCall("kernel32.dll", "ReadProcessMemory",
+                   {0xFFFFFFFF, kStr, kStr2, 7, kOut}) == 1 &&
+            Rd32(kOut) == 7 &&
+            std::strcmp(reinterpret_cast<const char*>(GPtr(kStr2)), "legacy") == 0,
+        "ReadProcessMemory copies guest memory and reports the count");
+
+  // MCI: no devices, so open fails and close all succeeds.
+  WriteStr(kStr, "open cdaudio");
+  Check(LegacyCall("winmm.dll", "mciSendStringA", {kStr, kOut2, 64, 0}) == 306,
+        "mciSendStringA reports a missing device");
+  WriteStr(kStr, "close all");
+  Check(LegacyCall("winmm.dll", "mciSendStringA", {kStr, kOut2, 64, 0}) == 0,
+        "mciSendStringA closes all successfully");
+  Check(LegacyCall("winmm.dll", "mciGetErrorStringA", {306, kBuf, 128}) == 1 &&
+            std::strstr(reinterpret_cast<const char*>(GPtr(kBuf)),
+                        "not installed") != nullptr,
+        "mciGetErrorStringA describes a missing device");
+  Check(LegacyCall("winmm.dll", "joyConfigChanged", {0}) == 0,
+        "joyConfigChanged accepts zero flags");
+  Check(LegacyCall("winmm.dll", "joyConfigChanged", {1}) == 165,
+        "joyConfigChanged rejects other flags");
+
+  // CharToOemA: CP1252 e-acute maps to CP437 0x82.
+  const uint8_t ansi[] = {'C', 'a', 'f', 0xE9, 0};
+  std::memcpy(GPtr(kStr), ansi, sizeof ansi);
+  Check(LegacyCall("user32.dll", "CharToOemA", {kStr, kStr2}) == 1 &&
+            std::memcmp(GPtr(kStr2), "Caf\x82", 4) == 0,
+        "CharToOemA converts Windows-1252 to CP437");
+
+  Check(LegacyCall("kernel32.dll", "GetSystemDefaultLangID", {}) == 0x0409,
+        "GetSystemDefaultLangID reports the configured language");
+
+  // Accelerator table lifecycle (the runtime keeps the copy).
+  Wr8(kAccel, 0x01);       // FVIRTKEY
+  Wr16(kAccel + 2, 0x41);  // 'A'
+  Wr16(kAccel + 4, 1);     // command id
+  const uint32_t accel =
+      LegacyCall("user32.dll", "CreateAcceleratorTableA", {kAccel, 1});
+  Check(accel != 0, "CreateAcceleratorTableA returns a table");
+  Check(LegacyCall("user32.dll", "DestroyAcceleratorTable", {accel}) == 1,
+        "DestroyAcceleratorTable releases it");
+
+  // GDI regions and the system palette.
+  const uint32_t region =
+      LegacyCall("gdi32.dll", "CreateRectRgn", {10, 20, 30, 40});
+  Check(region != 0, "CreateRectRgn returns a region");
+  Check(LegacyCall("gdi32.dll", "GetRegionData", {region, 0, 0}) == 48,
+        "GetRegionData reports the RGNDATA size");
+  Check(LegacyCall("gdi32.dll", "GetRegionData", {region, 48, kRgnOut}) == 48 &&
+            Rd32(kRgnOut + 8) == 1 && Rd32(kRgnOut + 32) == 10 &&
+            Rd32(kRgnOut + 44) == 40,
+        "GetRegionData returns the stored rectangle");
+  Check(LegacyCall("gdi32.dll", "DeleteObject", {region}) == 1,
+        "DeleteObject releases the region");
+  Check(LegacyCall("gdi32.dll", "GetSystemPaletteEntries", {0, 0, 256, kBuf}) == 256,
+        "GetSystemPaletteEntries fills the system palette");
+  Check(recomp::Rd8(kBuf) == 0 && recomp::Rd8(kBuf + 36) == 255 &&
+            recomp::Rd8(kBuf + 37) == 0 && recomp::Rd8(kBuf + 4 * 246) == 0 &&
+            recomp::Rd8(kBuf + 4 * 246 + 1) == 255 &&
+            recomp::Rd8(kBuf + 4 * 255) == 128,
+        "the system palette has the static colours at both ends");
+
+  Check(LegacyCall("kernel32.dll", "FreeResource", {0}) == 0,
+        "FreeResource reports success");
+
+  // The surface owns references to its clipper, palette and DirectDraw
+  // object; releasing everything also exercises those destructor paths.
+  Check(LegacyMethod(surface, 2, {}) == 0, "the surface releases");
+  Check(LegacyMethod(clipper, 2, {}) == 0, "the clipper releases");
+  Check(LegacyMethod(palette, 2, {}) == 0, "the palette releases");
+  Check(LegacyMethod(dd, 2, {}) == 0, "the DirectDraw object releases");
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::fprintf(stderr,
                  "usage: hle_runtime_fixture "
                  "<stage|fail-load|data-fail|dep|static-fallback|modules|"
-                 "real-proc|real-d3d|real-audio|real-input|xinput32|xinput64>\n");
+                 "real-proc|real-d3d|real-audio|real-input|xinput32|xinput64|"
+                 "legacy|registry|profile>\n");
     return 2;
   }
   const std::string scenario = argv[1];
-  if (!SetupGuest(scenario == "xinput64")) return 2;
+  if (!SetupGuest(scenario == "xinput64",
+                  scenario == "legacy" || scenario == "registry" ||
+                      scenario == "profile"))
+    return 2;
   if (scenario == "stage")
     TestStage();
   else if (scenario == "fail-load")
@@ -1103,6 +1608,12 @@ int main(int argc, char** argv) {
     TestRealInput();
   else if (scenario == "xinput32" || scenario == "xinput64")
     TestXInput();
+  else if (scenario == "legacy")
+    TestLegacy();
+  else if (scenario == "registry")
+    TestRegistry();
+  else if (scenario == "profile")
+    TestProfile();
   else {
     std::fprintf(stderr, "unknown scenario: %s\n", scenario.c_str());
     return 2;

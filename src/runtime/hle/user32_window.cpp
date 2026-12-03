@@ -98,6 +98,7 @@ constexpr int32_t GWL_WNDPROC = -4, GWL_HINSTANCE = -6, GWL_HWNDPARENT = -8,
 
 struct WndClass {
   std::string name;  // lower case
+  std::string name_original;  // as registered, for GetClassName
   uint32_t style = 0, wndproc = 0, wnd_extra = 0;
   uint16_t atom = 0;
   // Its procedure takes WCHARs (RegisterClassW/ExW), so messages that
@@ -107,7 +108,8 @@ struct WndClass {
 
 struct Window {
   uint32_t hwnd = 0;
-  std::string cls;
+  std::string cls;      // lower-case lookup key
+  std::string cls_name; // as registered (GetClassName)
   uint32_t wndproc = 0, style = 0, exstyle = 0, parent = 0, id = 0;
   uint32_t hinst = 0, userdata = 0, class_style = 0;
   int x = 0, y = 0, w = 0, h = 0;  // window rect (screen)
@@ -167,6 +169,10 @@ struct HotKey {
   uint32_t hwnd, id, mods, vk, tid;
 };
 std::vector<HotKey> g_hotkeys;
+// CreateAcceleratorTable: the ACCEL array copied out of the caller's
+// memory, keyed by the handle returned to the guest.
+std::map<uint32_t, std::vector<uint8_t>> g_accel;
+uint32_t g_next_accel = 0x00A00010;
 std::condition_variable_any g_queue_cv;
 uint32_t g_next_hwnd = 0x00010010;
 uint16_t g_next_atom = 0xC100;
@@ -1406,7 +1412,11 @@ uint32_t RegisterWndClass(uint32_t wc, bool wide = false) {
   k.style = Rd32(wc + 0);
   k.wndproc = Rd32(wc + 4);
   k.wnd_extra = Rd32(wc + 12);
-  k.name = ClassKey(Rd32(wc + 36), wide);
+  const uint32_t name_va = Rd32(wc + 36);
+  k.name = ClassKey(name_va, wide);
+  k.name_original =
+      name_va >= 0x10000 ? (wide ? win32::Narrow(GWStr(name_va)) : GStr(name_va))
+                         : k.name;
   k.unicode = wide;
   std::lock_guard<std::recursive_mutex> l(g_mu);
   if (g_classes.count(k.name)) {
@@ -1494,6 +1504,7 @@ uint32_t CreateWindowEx(Ctx& c, bool wide) {
     win.hwnd = g_next_hwnd;
     g_next_hwnd += 0x10;
     win.cls = cls;
+    win.cls_name = it->second.name_original.empty() ? cls : it->second.name_original;
     win.wndproc = it->second.wndproc;
     win.class_style = it->second.style;
     proc_wide = it->second.unicode;
@@ -1580,6 +1591,85 @@ uint32_t CreateWindowEx(Ctx& c, bool wide) {
 
 HLE("user32.dll", CreateWindowExA, 12) { return CreateWindowEx(c, false); }
 HLE("user32.dll", CreateWindowExW, 12) { return CreateWindowEx(c, true); }
+
+// GetClassNameA/W(hwnd, buf, max): the name the class was registered
+// with, truncated to max-1 characters.
+HLE("user32.dll", GetClassNameA, 3) {
+  Window* w = Win(Arg(c, 0));
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
+  const uint32_t buf = Arg(c, 1), max = Arg(c, 2);
+  if (!buf || !max) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  const size_t n = std::min<size_t>(w->cls_name.size(), max - 1);
+  if (n) std::memcpy(GPtr(buf), w->cls_name.data(), n);
+  *GPtr(buf + n) = 0;
+  return uint32_t(n);
+}
+
+HLE("user32.dll", GetClassNameW, 3) {
+  Window* w = Win(Arg(c, 0));
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
+  const uint32_t buf = Arg(c, 1), max = Arg(c, 2);
+  if (!buf || !max) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  const std::u16string name = win32::Widen(w->cls_name);
+  const size_t n = std::min<size_t>(name.size(), max - 1);
+  for (size_t i = 0; i < n; i++) Wr16(buf + 2 * gaddr(i), name[i]);
+  Wr16(buf + 2 * gaddr(n), 0);
+  return uint32_t(n);
+}
+
+// EnumWindows(callback, lparam): every top-level window, live at the
+// start of the call; a callback returning FALSE stops the enumeration.
+HLE("user32.dll", EnumWindows, 2) {
+  const uint32_t cb = Arg(c, 0), param = Arg(c, 1);
+  if (!cb) return 0;
+  std::vector<uint32_t> windows;
+  {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    for (const auto& [hwnd, w] : g_windows)
+      if (!w.destroyed && !w.parent) windows.push_back(hwnd);
+  }
+  for (uint32_t hwnd : windows)
+    if (!CallGuest(c, cb, {hwnd, param})) return 0;
+  return 1;
+}
+
+// The runtime never delivers WM_PAINT (DirectDraw owns presentation), so
+// a window has no pending update region. Invalidate/Validate are accepted
+// and GetUpdateRgn reports NULLREGION, as BeginPaint would leave it.
+HLE("user32.dll", InvalidateRgn, 3) { return Win(Arg(c, 0)) ? 1 : 0; }
+HLE("user32.dll", ValidateRgn, 2) { return Win(Arg(c, 0)) ? 1 : 0; }
+HLE("user32.dll", GetUpdateRgn, 3) {
+  if (!Win(Arg(c, 0))) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;  // ERROR
+  }
+  return 1;  // NULLREGION
+}
+HLE("user32.dll", GetUpdateRect, 3) {
+  if (!Win(Arg(c, 0))) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
+  if (Arg(c, 1)) {
+    Wr32(Arg(c, 1), 0);
+    Wr32(Arg(c, 1) + 4, 0);
+    Wr32(Arg(c, 1) + 8, 0);
+    Wr32(Arg(c, 1) + 12, 0);
+  }
+  return 0;  // no update rectangle
+}
 
 HLE("user32.dll", DestroyWindow, 1) {
   uint32_t hwnd = Arg(c, 0);
@@ -2356,7 +2446,90 @@ HLE("user32.dll", TranslateMessage, 1) {
   return 1;
 }
 
-HLE("user32.dll", TranslateAcceleratorA, 3) { return 0; }
+// ACCEL: 6 bytes, { BYTE fVirt; WORD key; WORD cmd; } with 2-byte packing.
+constexpr uint32_t kAccelSize = 6;
+constexpr uint8_t kAccelVirtKey = 0x01;
+constexpr uint8_t kAccelShift = 0x04, kAccelControl = 0x08, kAccelAlt = 0x10;
+
+uint32_t CreateAccelTable(uint32_t entries, uint32_t count) {
+  if (!entries || !count || count > 0x10000) return 0;
+  std::vector<uint8_t> bytes(size_t(count) * kAccelSize);
+  std::memcpy(bytes.data(), GPtr(entries), bytes.size());
+  const uint32_t handle = g_next_accel += 0x10;
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  g_accel[handle] = std::move(bytes);
+  return handle;
+}
+
+HLE("user32.dll", CreateAcceleratorTableA, 2) {
+  return CreateAccelTable(Arg(c, 0), Arg(c, 1));
+}
+HLE("user32.dll", CreateAcceleratorTableW, 2) {
+  return CreateAccelTable(Arg(c, 0), Arg(c, 1));
+}
+HLE("user32.dll", DestroyAcceleratorTable, 1) {
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  return g_accel.erase(Arg(c, 0)) ? 1 : 0;
+}
+
+// TranslateAcceleratorA(hwnd, hAccel, lpMsg): match a key-down message
+// against the table (modifiers must match exactly) and send WM_COMMAND
+// with MAKELONG(cmd, 1), as Windows does.
+uint32_t TranslateAccelerator(Ctx& c, bool wide) {
+  const uint32_t hwnd = Arg(c, 0), table = Arg(c, 1), msg = Arg(c, 2);
+  if (!hwnd || !msg) return 0;
+  const uint32_t kind = Rd32(msg + 4), key = Rd32(msg + 8);
+  if (kind != 0x100 && kind != 0x104 && kind != 0x102 && kind != 0x106) return 0;
+  std::vector<uint8_t> entries;
+  {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    auto it = g_accel.find(table);
+    if (it == g_accel.end()) return 0;
+    entries = it->second;
+  }
+  const bool shift = g_key_down[0x10], ctrl = g_key_down[0x11], alt = g_key_down[0x12];
+  for (size_t i = 0; i + kAccelSize <= entries.size(); i += kAccelSize) {
+    const uint8_t fVirt = entries[i];
+    const uint16_t accel_key = uint16_t(entries[i + 2] | (entries[i + 3] << 8));
+    const uint16_t cmd = uint16_t(entries[i + 4] | (entries[i + 5] << 8));
+    const bool wants_shift = fVirt & kAccelShift, wants_ctrl = fVirt & kAccelControl,
+               wants_alt = fVirt & kAccelAlt;
+    if (wants_shift != shift || wants_ctrl != ctrl || wants_alt != alt) continue;
+    const bool char_message = kind == 0x102 || kind == 0x106;
+    if (char_message == bool(fVirt & kAccelVirtKey)) continue;
+    if (key != accel_key) continue;
+    Send(hwnd, 0x111 /* WM_COMMAND */, uint32_t(cmd) | (1u << 16), 0);
+    return 1;
+  }
+  return 0;
+}
+
+// CharToOemA: Windows-1252 to the OEM code page reported by GetOEMCP
+// (437). Bytes below 0x80 are unchanged; the table is the CP1252 to CP437
+// mapping, with '?' for characters CP437 cannot represent.
+HLE("user32.dll", CharToOemA, 2) {
+  static const uint8_t kOem[128] = {
+      0x3F, 0x3F, 0x3F, 0x9F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F,
+      0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F,
+      0xFF, 0xAD, 0x9B, 0x9C, 0x3F, 0x9D, 0x3F, 0x3F, 0x3F, 0x3F, 0xA6, 0xAE, 0xAA, 0x3F, 0x3F, 0x3F,
+      0xF8, 0xF1, 0xFD, 0x3F, 0x3F, 0xE6, 0x3F, 0xFA, 0x3F, 0x3F, 0xA7, 0xAF, 0xAC, 0xAB, 0x3F, 0xA8,
+      0x3F, 0x3F, 0x3F, 0x3F, 0x8E, 0x8F, 0x92, 0x80, 0x3F, 0x90, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F,
+      0x3F, 0xA5, 0x3F, 0x3F, 0x3F, 0x3F, 0x99, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x9A, 0x3F, 0x3F, 0xE1,
+      0x85, 0xA0, 0x83, 0x3F, 0x84, 0x86, 0x91, 0x87, 0x8A, 0x82, 0x88, 0x89, 0x8D, 0xA1, 0x8C, 0x8B,
+      0x3F, 0xA4, 0x95, 0xA2, 0x93, 0x3F, 0x94, 0xF6, 0x3F, 0x97, 0xA3, 0x96, 0x81, 0x3F, 0x3F, 0x98,
+  };
+  const uint32_t src = Arg(c, 0), dst = Arg(c, 1);
+  if (!src || !dst) return 0;
+  for (uint32_t i = 0;; i++) {
+    const uint8_t ch = g_proc->mem.read<uint8_t>(src + i);
+    const uint8_t out = ch < 0x80 ? ch : kOem[ch - 0x80];
+    Wr8(dst + i, out);
+    if (!ch) return 1;
+  }
+}
+
+HLE("user32.dll", TranslateAcceleratorA, 3) { return TranslateAccelerator(c, false); }
+HLE("user32.dll", TranslateAcceleratorW, 3) { return TranslateAccelerator(c, true); }
 HLE("user32.dll", IsDialogMessageA, 2) { return 0; }
 
 HLE("user32.dll", CallWindowProcA, 5) {

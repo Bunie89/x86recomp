@@ -40,9 +40,27 @@ using guest::DDSURFACEDESC2;
 
 namespace {
 
+constexpr guest::GUID kIID_IDirectDraw = {0x6C14DB80, 0xA733, 0x11CE, {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+constexpr guest::GUID kIID_IDirectDraw2 = {0xB3A6F3E0, 0x2B43, 0x11CF, {0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56}};
+constexpr guest::GUID kIID_IDirectDraw4 = {0x9c59509a, 0x39bd, 0x11d1, {0x8c, 0x4a, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5}};
 constexpr guest::GUID kIID_IDirectDraw7 = {0x15e65ec0, 0x3b9c, 0x11d2, {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
+constexpr guest::GUID kIID_IDirectDrawSurface = {0x6C14DB81, 0xA733, 0x11CE, {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+constexpr guest::GUID kIID_IDirectDrawSurface2 = {0x57805885, 0x6eec, 0x11cf, {0x94, 0x41, 0xa8, 0x23, 0x03, 0xc1, 0x0e, 0x27}};
+constexpr guest::GUID kIID_IDirectDrawSurface3 = {0xDA044E00, 0x69B2, 0x11D0, {0xA1, 0xD5, 0x00, 0xAA, 0x00, 0xB8, 0xDF, 0xBB}};
+constexpr guest::GUID kIID_IDirectDrawSurface4 = {0x0B2B8630, 0xAD35, 0x11D0, {0x8E, 0xA6, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B}};
 constexpr guest::GUID kIID_IDirectDrawSurface7 = {0x06675a80, 0x3b9b, 0x11d2, {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
 constexpr guest::GUID kIID_IDirectDrawGammaControl = {0x69C11C3E, 0xB46B, 0x11D1, {0xAD, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x9B, 0x4E}};
+constexpr guest::GUID kIID_IDirectDrawClipper = {0x6C14DB85, 0xA733, 0x11CE, {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+constexpr guest::GUID kIID_IDirectDrawPalette = {0x6C14DB84, 0xA733, 0x11CE, {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
+constexpr guest::GUID kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr uint32_t kDDSurfaceDescV1Size = 108;  // DDSURFACEDESC (DirectX 5/6)
+constexpr uint32_t kDDErrNoClipperAttached = 0x88760238;
+constexpr uint32_t kDDErrNoPaletteAttached = 0x8876023C;
+constexpr uint32_t kDDErrClipperIsUsingHwnd = 0x88760237;
+constexpr uint32_t kDDErrRegionTooSmall = 0x88760236;
+constexpr uint32_t kDDErrInvalidClipList = 0x8876006E;
+constexpr uint32_t kDDErrAlreadyInitialized = 0x88760005;
+constexpr uint32_t kDDErrNoAggregation = 0x80040110;
 
 // GameConfig::video_memory_mb, with 8 MB in use (the primary surface).
 uint32_t VidMemTotal() { return Game().video_memory_mb << 20; }
@@ -190,9 +208,15 @@ Surface::~Surface() {
   if (shadow) {
     shadow.reset();
     g_proc->vm.Release(mem);
-  } else if (mem) {
+  } else if (mem && !external_mem) {
     HeapFreeProcess(mem);
   }
+  // Each of these holds a reference taken when it was attached, so it
+  // cannot already have been destroyed; dropping it here also keeps
+  // Shutdown's arbitrary object order safe.
+  if (clipper) com::Release(clipper);
+  if (palette) com::Release(palette);
+  if (dd) com::Release(dd);
   if (s.backbuffer == this) s.backbuffer = nullptr;
 }
 
@@ -287,7 +311,15 @@ Surface* Self(Ctx& c) {
   return s;
 }
 
-uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
+// A surface keeps its DirectDraw object alive: GetDDInterface returns it,
+// and a surface can outlive the guest's own reference to the object.
+void AttachDirectDraw(Surface& s, uint32_t dd) {
+  if (!dd) return;
+  s.dd = dd;
+  com::AddRef(dd);
+}
+
+uint32_t CreateSurfaceImpl(uint32_t dd, uint32_t desc_va, uint32_t* out) {
   const DDSURFACEDESC2& d = *G<DDSURFACEDESC2>(desc_va);
   uint32_t caps = d.ddsCaps.dwCaps, caps2 = d.ddsCaps.dwCaps2;
   int w = (d.dwFlags & DDSD_WIDTH) ? int(d.dwWidth) : 0;
@@ -306,6 +338,7 @@ uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
                            caps | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM |
                                DDSCAPS_FRONTBUFFER,
                            caps2);
+    AttachDirectDraw(*prim, dd);
     uint32_t backs = (d.dwFlags & DDSD_BACKBUFFERCOUNT) ? d.dwBackBufferCount : 0;
     if (backs) {
       prim->desc.dwFlags |= DDSD_BACKBUFFERCOUNT;
@@ -315,6 +348,7 @@ uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
                                DDSCAPS_BACKBUFFER | DDSCAPS_VIDEOMEMORY |
                                DDSCAPS_LOCALVIDMEM,
                            caps2);
+      AttachDirectDraw(*bb, dd);
       prim->attached.push_back(bb);
       g_state.backbuffer = bb.get();
       if (backs > 1)
@@ -334,6 +368,7 @@ uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
     }
     auto z = NewSurface(Surface::Kind::ZBuffer, w, h, fmt,
                         caps | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM, caps2);
+    AttachDirectDraw(*z, dd);
     z->depth = Gfx()->CreateDepth(w, h, fmt);
     if (!z->depth) {
       com::Release(z->guest);
@@ -374,6 +409,7 @@ uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
       int lw = std::max(1, w >> l), lh = std::max(1, h >> l);
       auto s = NewSurface(Surface::Kind::Texture, lw, lh, fmt, tcaps,
                           caps2 | (l ? DDSCAPS2_MIPMAPSUBLEVEL : 0));
+      AttachDirectDraw(*s, dd);
       s->tex = tex;
       s->level = l;
       AllocMem(*s);
@@ -398,6 +434,7 @@ uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
   auto s = NewSurface(Surface::Kind::Offscreen, w, h, fmt,
                       caps | ((caps & DDSCAPS_VIDEOMEMORY) ? 0 : DDSCAPS_SYSTEMMEMORY),
                       caps2);
+  AttachDirectDraw(*s, dd);
   AllocMem(*s);
   s->desc.lPitch = int32_t(s->pitch);
   if (d.dwFlags & DDSD_CKSRCBLT) {
@@ -470,6 +507,42 @@ void PushFront(Surface& s, const gfx::Rect& r) {
   if (r.right <= r.left || r.bottom <= r.top) return;
   Gfx()->BlitFront(GPtr(s.mem), s.pitch, s.fmt, r, r);
   if (SDL_GetTicks() - g_last_present_ms > 50) Gfx()->PresentFront();
+}
+
+bool EmptyRect(const guest::RECT& r) {
+  return r.right <= r.left || r.bottom <= r.top;
+}
+
+guest::RECT IntersectRect(const guest::RECT& a, const guest::RECT& b) {
+  return {std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right),
+          std::min(a.bottom, b.bottom)};
+}
+
+// The parts of `dr` the destination's clipper leaves visible. An attached
+// clipper with neither a clip list nor a window has no clipping (the
+// DirectDraw documentation treats the list as optional); an empty list
+// clips everything. Returns false when nothing is visible.
+bool ClipParts(const Surface& dst, const guest::RECT& dr,
+               std::vector<guest::RECT>* parts) {
+  parts->clear();
+  Clipper* c = dst.clipper ? com::As<Clipper>(dst.clipper) : nullptr;
+  if (!c || (!c->hwnd && !c->has_list)) {
+    parts->push_back(dr);
+    return !EmptyRect(dr);
+  }
+  std::vector<guest::RECT> clips;
+  if (c->hwnd) {
+    int w = 0, h = 0;
+    ClientAreaSize(c->hwnd, &w, &h);
+    clips.push_back({0, 0, w, h});
+  } else {
+    clips = c->rects;
+  }
+  for (const guest::RECT& clip : clips) {
+    guest::RECT r = IntersectRect(dr, clip);
+    if (!EmptyRect(r)) parts->push_back(r);
+  }
+  return !parts->empty();
 }
 
 // `fill_raw` is DDBLTFX's dwFillColor/dwFillDepth union.
@@ -579,11 +652,16 @@ uint32_t DirectDrawVtable() {
 
 struct DirectDraw : com::Object {};
 
+uint32_t NewDirectDraw() {
+  return com::Publish(std::make_shared<DirectDraw>(), DirectDrawVtable());
+}
+
 // DirectDrawEnumerateExA(callback, context, flags): one adapter, the
 // primary display (NULL GUID). Callback: BOOL(GUID*, LPSTR desc, LPSTR
 // name, LPVOID ctx, HMONITOR).
 HLE("ddraw.dll", DirectDrawEnumerateExA, 3) {
   uint32_t cb = Arg(c, 0), ctx = Arg(c, 1);
+  if (!cb) return DDERR_INVALIDPARAMS;
   uint32_t strs = HeapAllocProcess(64, true);
   PutStr(strs, "Primary Display Driver");
   PutStr(strs + 32, "display");
@@ -592,15 +670,45 @@ HLE("ddraw.dll", DirectDrawEnumerateExA, 3) {
   return DD_OK;
 }
 
+// DirectDrawEnumerateA(callback, context): the pre-DirectX 6 callback has
+// no HMONITOR argument.
+HLE("ddraw.dll", DirectDrawEnumerateA, 2) {
+  const uint32_t cb = Arg(c, 0), ctx = Arg(c, 1);
+  if (!cb) return DDERR_INVALIDPARAMS;
+  const uint32_t strs = HeapAllocProcess(64, true);
+  PutStr(strs, "Primary Display Driver");
+  PutStr(strs + 32, "display");
+  CallGuest(c, cb, {0, strs, strs + 32, ctx});
+  HeapFreeProcess(strs);
+  return DD_OK;
+}
+
+// DirectDrawCreate(lpGUID, lplpDD, pUnkOuter): the DirectX 1 interface is
+// a prefix of the 7 vtable, so the same object serves it.
+HLE("ddraw.dll", DirectDrawCreate, 3) {
+  uint32_t guid = Arg(c, 0), out = Arg(c, 1);
+  if (!out) return DDERR_INVALIDPARAMS;
+  if (Arg(c, 2)) {  // aggregation is not supported
+    Wr32(out, 0);
+    return kDDErrNoAggregation;
+  }
+  if (guid > 2 && Rd32(guid)) {  // only the primary display (NULL GUID)
+    Wr32(out, 0);
+    return DDERR_INVALIDPARAMS;
+  }
+  Wr32(out, NewDirectDraw());
+  return DD_OK;
+}
+
 HLE("ddraw.dll", DirectDrawCreateEx, 4) {
   uint32_t guid = Arg(c, 0), out = Arg(c, 1), iid = Arg(c, 2);
+  if (!out) return DDERR_INVALIDPARAMS;
   if (guid > 2 && Rd32(guid)) {  // only the primary display (NULL GUID)
     Wr32(out, 0);
     return DDERR_INVALIDPARAMS;
   }
   if (!com::GuidEq(iid, kIID_IDirectDraw7)) return com::kE_NOINTERFACE;
-  auto dd = std::make_shared<DirectDraw>();
-  Wr32(out, com::Publish(dd, DirectDrawVtable()));
+  Wr32(out, NewDirectDraw());
   return DD_OK;
 }
 
@@ -608,7 +716,11 @@ HLE("ddraw.dll", DirectDrawCreateEx, 4) {
 
 HLE_NAMED("ddraw.dll", "IDirectDraw7::QueryInterface", DD7_QueryInterface, 3) {
   uint32_t self = Arg(c, 0), iid = Arg(c, 1), out = Arg(c, 2);
-  if (com::GuidEq(iid, kIID_IDirectDraw7)) {
+  // The older DirectDraw interfaces are prefixes of the 7 one (methods
+  // were only appended), so the same object answers all of them; a caller
+  // holding IDirectDraw/2/4 calls only the methods it knows.
+  if (com::GuidEq(iid, kIID_IDirectDraw7) || com::GuidEq(iid, kIID_IDirectDraw4) ||
+      com::GuidEq(iid, kIID_IDirectDraw2) || com::GuidEq(iid, kIID_IDirectDraw)) {
     com::AddRef(self);
     Wr32(out, self);
     return DD_OK;
@@ -618,6 +730,9 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::QueryInterface", DD7_QueryInterface, 3) {
     return DD_OK;
   }
   guest::GUID g = com::ReadGuid(iid);
+  // IID_IDirect3D2: the immediate-mode API whose device is not a 7
+  // device; reporting NOINTERFACE keeps a game on its software renderer
+  // rather than handing it an incompatible vtable.
   WarnF("IDirectDraw7::QueryInterface({%08X-...}): no interface\n", g.Data1);
   Wr32(out, 0);
   return com::kE_NOINTERFACE;
@@ -631,6 +746,25 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::SetCooperativeLevel", DD7_SetCooperativeLe
   if (Arg(c, 1)) s.hwnd = Arg(c, 1);
   s.coop_flags = Arg(c, 2);
   RECOMP_TRACE("  SetCooperativeLevel(hwnd %X, flags %X)\n", uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+  return DD_OK;
+}
+
+// DirectDraw 7's DDSURFACEDESC2 is 124 bytes; the DirectX 5/6 form is 108
+// (DDSCAPS, not DDSCAPS2, at 104). Older callers pass the smaller dwSize,
+// and filling 124 bytes unconditionally overwrites their stack. Fill only
+// the caller's layout and leave its dwSize alone, as the old interfaces
+// do; a size below the 108-byte structure is not a structure.
+uint32_t WriteSurfaceDesc(uint32_t va, const DDSURFACEDESC2& d) {
+  if (!va) return DDERR_INVALIDPARAMS;
+  // A zero dwSize has always meant "the runtime's full structure" here;
+  // some wrappers fill a temporary and never initialize it. A nonzero
+  // size below the DirectX 5 layout is a bad argument, not a buffer to
+  // overwrite.
+  const uint32_t given = Rd32(va);
+  const uint32_t size = given ? given : uint32_t(sizeof d);
+  if (size < kDDSurfaceDescV1Size) return DDERR_INVALIDPARAMS;
+  std::memcpy(GPtr(va), &d, std::min<uint32_t>(size, sizeof d));
+  Wr32(va, size);
   return DD_OK;
 }
 
@@ -650,9 +784,14 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::EnumDisplayModes", DD7_EnumDisplayModes, 5
   uint32_t cb = Arg(c, 4), ctx = Arg(c, 3);
   EnsureSdlVideo();
   uint32_t d = HeapAllocProcess(sizeof(DDSURFACEDESC2), true);
+  Wr32(d, sizeof(DDSURFACEDESC2));
   for (int bpp : {16, 32})
     for (const ModeSize& m : DisplayModeSizes()) {
-      FillModeDesc(G<DDSURFACEDESC2>(d), m.w, m.h, bpp);
+      DDSURFACEDESC2 mode;
+      FillModeDesc(&mode, m.w, m.h, bpp);
+      // The callback sees the same caller-sized structure a direct
+      // GetDisplayMode would fill.
+      if (WriteSurfaceDesc(d, mode) != DD_OK) goto done;
       if (!CallGuest(c, cb, {d, ctx})) goto done;
     }
 done:
@@ -664,8 +803,9 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::GetDisplayMode", DD7_GetDisplayMode, 2) {
   State& s = St();
   EnsureSdlVideo();
   int w = s.mode_w ? s.mode_w : g_display_w, h = s.mode_h ? s.mode_h : g_display_h;
-  FillModeDesc(G<DDSURFACEDESC2>(Arg(c, 1)), w, h, s.mode_bpp ? s.mode_bpp : 32);
-  return DD_OK;
+  DDSURFACEDESC2 d;
+  FillModeDesc(&d, w, h, s.mode_bpp ? s.mode_bpp : 32);
+  return WriteSurfaceDesc(Arg(c, 1), d);
 }
 
 HLE_NAMED("ddraw.dll", "IDirectDraw7::SetDisplayMode", DD7_SetDisplayMode, 6) {
@@ -768,16 +908,267 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::GetDeviceIdentifier", DD7_GetDeviceIdentif
 
 HLE_NAMED("ddraw.dll", "IDirectDraw7::CreateSurface", DD7_CreateSurface, 4) {
   uint32_t out = 0;
-  uint32_t hr = CreateSurfaceImpl(Arg(c, 1), &out);
+  uint32_t hr = CreateSurfaceImpl(Arg(c, 0), Arg(c, 1), &out);
   Wr32(Arg(c, 2), out);
   return hr;
+}
+
+// ---- IDirectDrawClipper ------------------------------------------------------------
+
+Clipper* SelfClipper(Ctx& c) {
+  Clipper* cl = com::As<Clipper>(Arg(c, 0));
+  if (!cl) FatalF("IDirectDrawClipper call on unknown object %08X", uint32_t(Arg(c, 0)));
+  return cl;
+}
+
+uint32_t ClipperVtable() {
+  return com::Vtable("ddraw.dll", "IDirectDrawClipper",
+                     {"QueryInterface", "AddRef", "Release", "GetClipList", "GetHWnd",
+                      "Initialize", "IsClipListChanged", "SetClipList", "SetHWnd"});
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDraw7::CreateClipper", DD7_CreateClipper, 4) {
+  const uint32_t flags = Arg(c, 1), out = Arg(c, 2);
+  if (!out || flags) return DDERR_INVALIDPARAMS;
+  if (Arg(c, 3)) {  // no aggregation
+    Wr32(out, 0);
+    return kDDErrNoAggregation;
+  }
+  Wr32(out, com::Publish(std::make_shared<Clipper>(), ClipperVtable()));
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::QueryInterface", DDC_QueryInterface, 3) {
+  if (com::GuidEq(Arg(c, 1), kIID_IDirectDrawClipper) ||
+      com::GuidEq(Arg(c, 1), kIID_IUnknown)) {
+    com::AddRef(Arg(c, 0));
+    Wr32(Arg(c, 2), Arg(c, 0));
+    return DD_OK;
+  }
+  Wr32(Arg(c, 2), 0);
+  return com::kE_NOINTERFACE;
+}
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::AddRef", DDC_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::Release", DDC_Release, 1) { return com::Release(Arg(c, 0)); }
+
+// The rectangles the clipper currently clips to, and their bounding box.
+void ClipperRects(Clipper& cl, std::vector<guest::RECT>* rects, guest::RECT* bound) {
+  rects->clear();
+  *bound = {};
+  if (cl.hwnd) {
+    int w = 0, h = 0;
+    ClientAreaSize(cl.hwnd, &w, &h);
+    rects->push_back({0, 0, w, h});
+  } else if (cl.has_list) {
+    *rects = cl.rects;
+  }
+  if (rects->empty()) return;
+  *bound = (*rects)[0];
+  for (const guest::RECT& r : *rects) {
+    bound->left = std::min(bound->left, r.left);
+    bound->top = std::min(bound->top, r.top);
+    bound->right = std::max(bound->right, r.right);
+    bound->bottom = std::max(bound->bottom, r.bottom);
+  }
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::GetClipList", DDC_GetClipList, 4) {
+  Clipper* cl = SelfClipper(c);
+  const uint32_t rect_out = Arg(c, 1), data = Arg(c, 2), size_ptr = Arg(c, 3);
+  if (!size_ptr) return DDERR_INVALIDPARAMS;
+  std::vector<guest::RECT> rects;
+  guest::RECT bound;
+  ClipperRects(*cl, &rects, &bound);
+  if (rect_out) *G<guest::RECT>(rect_out) = bound;
+  const uint32_t needed = 32 + uint32_t(rects.size()) * 16;
+  const uint32_t have = Rd32(size_ptr);
+  Wr32(size_ptr, needed);
+  if (!data) return DD_OK;
+  if (have < needed) return kDDErrRegionTooSmall;
+  Wr32(data, needed);
+  Wr32(data + 4, 1);  // RDH_RECTANGLES
+  Wr32(data + 8, uint32_t(rects.size()));
+  Wr32(data + 12, uint32_t(rects.size()) * 16);
+  // RGNDATA: header (16), rcBound (16), then one RECT per entry (16).
+  Wr32(data + 16, uint32_t(bound.left));
+  Wr32(data + 20, uint32_t(bound.top));
+  Wr32(data + 24, uint32_t(bound.right));
+  Wr32(data + 28, uint32_t(bound.bottom));
+  for (size_t i = 0; i < rects.size(); i++) {
+    const guest::RECT& r = rects[i];
+    const uint32_t at = data + 32 + uint32_t(i) * 16;
+    Wr32(at, uint32_t(r.left));
+    Wr32(at + 4, uint32_t(r.top));
+    Wr32(at + 8, uint32_t(r.right));
+    Wr32(at + 12, uint32_t(r.bottom));
+  }
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::GetHWnd", DDC_GetHWnd, 2) {
+  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  Wr32(Arg(c, 1), SelfClipper(c)->hwnd);
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::Initialize", DDC_Initialize, 3) {
+  Clipper* cl = SelfClipper(c);
+  if (cl->initialized) return kDDErrAlreadyInitialized;
+  if (!Arg(c, 1)) return DDERR_INVALIDOBJECT;
+  if (Arg(c, 2)) return DDERR_INVALIDPARAMS;
+  cl->dd = Arg(c, 1);
+  cl->initialized = true;
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::IsClipListChanged", DDC_IsClipListChanged, 2) {
+  Clipper* cl = SelfClipper(c);
+  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  Wr32(Arg(c, 1), cl->changed ? 1 : 0);
+  cl->changed = false;
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::SetClipList", DDC_SetClipList, 3) {
+  Clipper* cl = SelfClipper(c);
+  const uint32_t data = Arg(c, 1), flags = Arg(c, 2);
+  if (flags) return DDERR_INVALIDPARAMS;
+  if (cl->hwnd) return kDDErrClipperIsUsingHwnd;
+  cl->changed = true;
+  if (!data) {
+    cl->has_list = false;
+    cl->rects.clear();
+    return DD_OK;
+  }
+  const uint32_t size = Rd32(data);
+  if (size < 32 || Rd32(data + 4) != 1) return kDDErrInvalidClipList;
+  const uint32_t count = Rd32(data + 8);
+  if (count > (size - 32) / 16) return kDDErrInvalidClipList;
+  cl->rects.clear();
+  cl->rects.reserve(count);
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t at = data + 32 + i * 16;
+    cl->rects.push_back({int32_t(Rd32(at)), int32_t(Rd32(at + 4)), int32_t(Rd32(at + 8)),
+                         int32_t(Rd32(at + 12))});
+  }
+  cl->has_list = true;
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawClipper::SetHWnd", DDC_SetHWnd, 3) {
+  Clipper* cl = SelfClipper(c);
+  if (Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  cl->hwnd = Arg(c, 2);
+  cl->changed = true;
+  return DD_OK;
+}
+
+// ---- IDirectDrawPalette ------------------------------------------------------------
+
+Palette* SelfPalette(Ctx& c) {
+  Palette* p = com::As<Palette>(Arg(c, 0));
+  if (!p) FatalF("IDirectDrawPalette call on unknown object %08X", uint32_t(Arg(c, 0)));
+  return p;
+}
+
+uint32_t PaletteVtable() {
+  return com::Vtable("ddraw.dll", "IDirectDrawPalette",
+                     {"QueryInterface", "AddRef", "Release", "GetCaps", "GetEntries",
+                      "Initialize", "SetEntries"});
+}
+
+// DDPCAPS_1BIT/2BIT/4BIT/8BIT select the number of entries.
+uint32_t PaletteEntryCount(uint32_t flags) {
+  if (flags & 0x100) return 2;
+  if (flags & 0x200) return 4;
+  if (flags & 0x1) return 16;
+  if (flags & 0x4) return 256;
+  return 0;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDraw7::CreatePalette", DD7_CreatePalette, 5) {
+  const uint32_t flags = Arg(c, 1), colors = Arg(c, 2), out = Arg(c, 3);
+  if (!out) return DDERR_INVALIDPARAMS;
+  if (Arg(c, 4)) {
+    Wr32(out, 0);
+    return kDDErrNoAggregation;
+  }
+  const uint32_t count = PaletteEntryCount(flags);
+  if (!count) return DDERR_INVALIDPARAMS;
+  if ((flags & 0x8) && !colors) return DDERR_INVALIDPARAMS;  // DDPCAPS_INITIALIZE
+  auto p = std::make_shared<Palette>();
+  p->dd = Arg(c, 0);
+  p->flags = flags;
+  p->count = count;
+  p->initialized = true;
+  p->entries.assign(size_t(count) * 4, 0);
+  if (flags & 0x8) std::memcpy(p->entries.data(), GPtr(colors), p->entries.size());
+  Wr32(out, com::Publish(p, PaletteVtable()));
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::QueryInterface", DDP_QueryInterface, 3) {
+  if (com::GuidEq(Arg(c, 1), kIID_IDirectDrawPalette) ||
+      com::GuidEq(Arg(c, 1), kIID_IUnknown)) {
+    com::AddRef(Arg(c, 0));
+    Wr32(Arg(c, 2), Arg(c, 0));
+    return DD_OK;
+  }
+  Wr32(Arg(c, 2), 0);
+  return com::kE_NOINTERFACE;
+}
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::AddRef", DDP_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::Release", DDP_Release, 1) { return com::Release(Arg(c, 0)); }
+
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::GetCaps", DDP_GetCaps, 2) {
+  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  Wr32(Arg(c, 1), SelfPalette(c)->flags);
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::GetEntries", DDP_GetEntries, 3) {
+  Palette* p = SelfPalette(c);
+  const uint32_t flags = Arg(c, 1), out = Arg(c, 2);
+  if (flags || !out) return DDERR_INVALIDPARAMS;
+  std::memcpy(GPtr(out), p->entries.data(), p->entries.size());
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::SetEntries", DDP_SetEntries, 3) {
+  Palette* p = SelfPalette(c);
+  const uint32_t flags = Arg(c, 1), in = Arg(c, 2);
+  if (flags || !in) return DDERR_INVALIDPARAMS;
+  std::memcpy(p->entries.data(), GPtr(in), p->entries.size());
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawPalette::Initialize", DDP_Initialize, 4) {
+  Palette* p = SelfPalette(c);
+  if (p->initialized) return kDDErrAlreadyInitialized;
+  const uint32_t flags = Arg(c, 2), colors = Arg(c, 3);
+  if (!Arg(c, 1)) return DDERR_INVALIDOBJECT;
+  const uint32_t count = PaletteEntryCount(flags);
+  if (!count) return DDERR_INVALIDPARAMS;
+  if ((flags & 0x8) && !colors) return DDERR_INVALIDPARAMS;
+  p->dd = Arg(c, 1);
+  p->flags = flags;
+  p->count = count;
+  p->entries.assign(size_t(count) * 4, 0);
+  if (flags & 0x8) std::memcpy(p->entries.data(), GPtr(colors), p->entries.size());
+  p->initialized = true;
+  return DD_OK;
 }
 
 // ---- IDirectDrawSurface7 ----------------------------------------------------------
 
 HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::QueryInterface", DDS7_QueryInterface, 3) {
   uint32_t self = Arg(c, 0), iid = Arg(c, 1), out = Arg(c, 2);
-  if (com::GuidEq(iid, kIID_IDirectDrawSurface7)) {
+  // As with DirectDraw, surface versions 1-4 are method prefixes of 7.
+  if (com::GuidEq(iid, kIID_IDirectDrawSurface7) ||
+      com::GuidEq(iid, kIID_IDirectDrawSurface4) ||
+      com::GuidEq(iid, kIID_IDirectDrawSurface3) ||
+      com::GuidEq(iid, kIID_IDirectDrawSurface2) ||
+      com::GuidEq(iid, kIID_IDirectDrawSurface)) {
     com::AddRef(self);
     Wr32(out, self);
     return DD_OK;
@@ -803,12 +1194,17 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetSurfaceDesc", DDS7_GetSurfaceDes
   Surface* s = Self(c);
   DDSURFACEDESC2 d = s->desc;
   d.lpSurface = 0;
-  std::memcpy(GPtr(Arg(c, 1)), &d, sizeof d);
-  return DD_OK;
+  return WriteSurfaceDesc(Arg(c, 1), d);
 }
 
 HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetPixelFormat", DDS7_GetPixelFormat, 2) {
-  std::memcpy(GPtr(Arg(c, 1)), &Self(c)->desc.ddpfPixelFormat, sizeof(DDPIXELFORMAT));
+  const uint32_t va = Arg(c, 1);
+  if (!va) return DDERR_INVALIDPARAMS;
+  const uint32_t given = Rd32(va);
+  const uint32_t size = given ? given : uint32_t(sizeof(DDPIXELFORMAT));
+  if (size < sizeof(DDPIXELFORMAT)) return DDERR_INVALIDPARAMS;
+  std::memcpy(GPtr(va), &Self(c)->desc.ddpfPixelFormat, sizeof(DDPIXELFORMAT));
+  Wr32(va, size);
   return DD_OK;
 }
 
@@ -891,8 +1287,7 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::Lock", DDS7_Lock, 5) {
     off = uint32_t(r.top) * s->pitch + uint32_t(r.left) * bpp / 8;
   }
   d.lpSurface = s->mem + off;
-  std::memcpy(GPtr(desc), &d, sizeof d);
-  return DD_OK;
+  return WriteSurfaceDesc(desc, d);
 }
 
 HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::Unlock", DDS7_Unlock, 2) {
@@ -932,8 +1327,32 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::Blt", DDS7_Blt, 6) {
   bool fill = flags & 0x400;          // DDBLT_COLORFILL
   bool zfill = flags & 0x2000000;     // DDBLT_DEPTHFILL
   uint32_t fillv = fx ? G<guest::DDBLTFX>(fx)->dwFillColor : 0;
+  guest::RECT dr = ReadRect(drect, *dst);
   guest::RECT sr = src ? ReadRect(srect, *src) : guest::RECT{};
-  return BltImpl(*dst, ReadRect(drect, *dst), src, sr, key, keyval, fill, zfill, fillv);
+  // Back buffer -> primary is a present, not a pixel copy: clipping the
+  // swap would show only part of the frame.
+  const bool present = dst->kind == Surface::Kind::Primary && src &&
+                       src->kind == Surface::Kind::BackBuffer;
+  if (present) return BltImpl(*dst, dr, src, sr, key, keyval, fill, zfill, fillv);
+  std::vector<guest::RECT> parts;
+  if (!ClipParts(*dst, dr, &parts)) return DD_OK;
+  const int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
+  const int sw = sr.right - sr.left, sh = sr.bottom - sr.top;
+  uint32_t hr = DD_OK;
+  for (const guest::RECT& part : parts) {
+    guest::RECT sub = sr;
+    if (src && dw > 0 && dh > 0) {
+      // Map the visible destination part back to the same part of the
+      // source (the mapping a stretched blit uses).
+      sub.left = sr.left + (part.left - dr.left) * sw / dw;
+      sub.top = sr.top + (part.top - dr.top) * sh / dh;
+      sub.right = sr.left + (part.right - dr.left) * sw / dw;
+      sub.bottom = sr.top + (part.bottom - dr.top) * sh / dh;
+    }
+    hr = BltImpl(*dst, part, src, sub, key, keyval, fill, zfill, fillv);
+    if (hr != DD_OK) break;
+  }
+  return hr;
 }
 
 HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::BltFast", DDS7_BltFast, 6) {
@@ -944,9 +1363,18 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::BltFast", DDS7_BltFast, 6) {
   if (!src) return DDERR_INVALIDPARAMS;
   guest::RECT sr = ReadRect(srect, *src);
   guest::RECT dr{x, y, x + (sr.right - sr.left), y + (sr.bottom - sr.top)};
+  std::vector<guest::RECT> parts;
+  if (!ClipParts(*dst, dr, &parts)) return DD_OK;
   bool key = (flags & 1) && src->has_ck_src;  // DDBLTFAST_SRCCOLORKEY
-  return BltImpl(*dst, dr, src, sr, key, src->ck_src.dwColorSpaceLowValue,
+  uint32_t hr = DD_OK;
+  for (const guest::RECT& part : parts) {
+    guest::RECT sub{sr.left + (part.left - dr.left), sr.top + (part.top - dr.top),
+                    sr.left + (part.right - dr.left), sr.top + (part.bottom - dr.top)};
+    hr = BltImpl(*dst, part, src, sub, key, src->ck_src.dwColorSpaceLowValue,
                  false, false, 0);
+    if (hr != DD_OK) break;
+  }
+  return hr;
 }
 
 HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::Flip", DDS7_Flip, 3) {
@@ -1010,7 +1438,109 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetUniquenessValue", DDS7_GetUnique
   return DD_OK;
 }
 
-HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::SetClipper", DDS7_SetClipper, 2) { return DD_OK; }
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::SetClipper", DDS7_SetClipper, 2) {
+  Surface* s = Self(c);
+  const uint32_t next = Arg(c, 1);
+  if (next && !com::As<Clipper>(next)) return DDERR_INVALIDOBJECT;
+  if (next == s->clipper) return DD_OK;
+  // Take the new reference before dropping the old one, so a guest
+  // handing us its only reference cannot free the object mid-call.
+  if (next) com::AddRef(next);
+  if (s->clipper) com::Release(s->clipper);
+  s->clipper = next;
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetClipper", DDS7_GetClipper, 2) {
+  Surface* s = Self(c);
+  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  if (!s->clipper) {
+    Wr32(Arg(c, 1), 0);
+    return kDDErrNoClipperAttached;
+  }
+  com::AddRef(s->clipper);
+  Wr32(Arg(c, 1), s->clipper);
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::SetPalette", DDS7_SetPalette, 2) {
+  Surface* s = Self(c);
+  const uint32_t next = Arg(c, 1);
+  if (next && !com::As<Palette>(next)) return DDERR_INVALIDOBJECT;
+  if (next == s->palette) return DD_OK;
+  if (next) com::AddRef(next);
+  if (s->palette) com::Release(s->palette);
+  s->palette = next;
+  return DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetPalette", DDS7_GetPalette, 2) {
+  Surface* s = Self(c);
+  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  if (!s->palette) {
+    Wr32(Arg(c, 1), 0);
+    return kDDErrNoPaletteAttached;
+  }
+  com::AddRef(s->palette);
+  Wr32(Arg(c, 1), s->palette);
+  return DD_OK;
+}
+
+// A surface DC would need GDI to draw into the surface's pixels; GDI
+// rasterisation is not implemented (gdi32 answers metrics only). Say so
+// instead of handing back a DC whose drawing silently vanishes.
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetDC", DDS7_GetDC, 2) {
+  WarnF("ddraw: GetDC on a surface is not supported (no GDI rasterisation)\n");
+  if (Arg(c, 1)) Wr32(Arg(c, 1), 0);
+  return DDERR_UNSUPPORTED;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::ReleaseDC", DDS7_ReleaseDC, 2) {
+  return Arg(c, 1) ? DDERR_UNSUPPORTED : DD_OK;
+}
+
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetDDInterface", DDS7_GetDDInterface, 2) {
+  Surface* s = Self(c);
+  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
+  if (!s->dd) return DDERR_INVALIDOBJECT;
+  com::AddRef(s->dd);
+  Wr32(Arg(c, 1), s->dd);
+  return DD_OK;
+}
+
+// SetSurfaceDesc replaces an offscreen surface's memory with the caller's
+// (a game's own framebuffer or decoded image). The runtime must not free
+// that memory with the surface.
+HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::SetSurfaceDesc", DDS7_SetSurfaceDesc, 3) {
+  Surface* s = Self(c);
+  const uint32_t desc = Arg(c, 1);
+  if (!desc) return DDERR_INVALIDPARAMS;
+  if (s->kind != Surface::Kind::Offscreen) return DDERR_INVALIDPARAMS;
+  if (s->locked) return DDERR_INVALIDPARAMS;
+  const uint32_t size = Rd32(desc);
+  if (size < kDDSurfaceDescV1Size) return DDERR_INVALIDPARAMS;
+  const DDSURFACEDESC2& d = *G<DDSURFACEDESC2>(desc);
+  if (!(d.dwFlags & DDSD_LPSURFACE) || !d.lpSurface) return DDERR_INVALIDPARAMS;
+  if (!(d.dwFlags & DDSD_PITCH) || d.lPitch <= 0) return DDERR_INVALIDPARAMS;
+  gfx::Format fmt = s->fmt;
+  if (d.dwFlags & DDSD_PIXELFORMAT) {
+    fmt = FormatFromPixelFormat(d.ddpfPixelFormat);
+    if (fmt == gfx::Format::Unknown) return DDERR_INVALIDPIXELFORMAT;
+  }
+  if (s->mem && !s->external_mem) HeapFreeProcess(s->mem);
+  s->mem = d.lpSurface;
+  s->pitch = uint32_t(d.lPitch);
+  s->fmt = fmt;
+  s->external_mem = true;
+  if (d.dwFlags & DDSD_WIDTH) s->width = int(d.dwWidth);
+  if (d.dwFlags & DDSD_HEIGHT) s->height = int(d.dwHeight);
+  if (d.dwFlags & DDSD_PIXELFORMAT) s->desc.ddpfPixelFormat = d.ddpfPixelFormat;
+  s->desc.dwWidth = uint32_t(s->width);
+  s->desc.dwHeight = uint32_t(s->height);
+  s->desc.lPitch = int32_t(s->pitch);
+  s->desc.dwFlags |= DDSD_LPSURFACE | DDSD_PITCH | DDSD_WIDTH | DDSD_HEIGHT;
+  return DD_OK;
+}
 
 // ---- IDirectDrawGammaControl -------------------------------------------------------
 // The ramp is stored; applying it needs a post-process pass in the backend

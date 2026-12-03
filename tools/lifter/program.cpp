@@ -4,6 +4,7 @@
 #include "runtime/unwind.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstring>
 #include <filesystem>
@@ -29,6 +30,11 @@ uint64_t Hex(const std::string& s) {
   return std::stoull(s, nullptr, 16);
 }
 
+std::string LowerAscii(std::string s) {
+  for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
 std::string_view TrimVa(std::string_view s) {
   const size_t first = s.find_first_not_of(" \t\r");
   if (first == std::string_view::npos) return {};
@@ -45,9 +51,12 @@ bool ParseVa(std::string_view s, uint64_t* va) {
   return result.ec == std::errc{} && result.ptr == end;
 }
 
-// Reads a TSV with a header row; calls fn(columns) per data row.
+// Reads a TSV with a header row; calls fn(columns) per data row. The
+// header is returned when requested, so a reader can recognise an
+// alternative column layout.
 template <typename Fn>
-bool ReadTsv(const std::string& path, Fn fn, std::string* err) {
+bool ReadTsv(const std::string& path, Fn fn, std::string* err,
+             std::vector<std::string>* header = nullptr) {
   std::ifstream f(path);
   if (!f) {
     *err = "cannot open " + path;
@@ -55,6 +64,7 @@ bool ReadTsv(const std::string& path, Fn fn, std::string* err) {
   }
   std::string line;
   std::getline(f, line);  // header
+  if (header) *header = Split(line, '\t');
   while (std::getline(f, line))
     if (!line.empty()) fn(Split(line, '\t'));
   return true;
@@ -94,12 +104,33 @@ bool Program::Load(const std::string& path, const std::string& symdir,
   const uint64_t delta = img.image_base - img.preferred_base;
   auto in_text = [&](uint64_t va) { return m.RangeOf(va) != nullptr; };
 
-  // Ghidra's function list: entry, min, max, chunks, thunk, noreturn,
-  // callconv, name.
+  // Function lists: Ghidra's (entry, min, max, chunks, thunk, noreturn,
+  // callconv, name) or the plain va/end_va/name form other recovery tools
+  // write. The header decides, so neither layout needs an option; a name
+  // in the third column must not be read as a noreturn flag in the other.
+  std::vector<std::string> fn_header;
+  {
+    std::ifstream hf(symdir + "/functions.tsv");
+    if (!hf) {
+      *err = "cannot open " + symdir + "/functions.tsv";
+      return false;
+    }
+    std::string header;
+    std::getline(hf, header);
+    fn_header = Split(header, '\t');
+  }
+  const bool plain_functions =
+      fn_header.size() >= 3 && LowerAscii(fn_header[0]) == "va" &&
+      LowerAscii(fn_header[1]) == "end_va" && LowerAscii(fn_header[2]) == "name";
   if (!ReadTsv(symdir + "/functions.tsv", [&](const auto& c) {
+        if (c.empty()) return;
         uint64_t entry = Hex(c[0]) + delta;
         if (!in_text(entry)) return;
         entries.insert(entry);
+        if (plain_functions) {
+          if (c.size() > 2 && !c[2].empty()) names[entry] = c[2];
+          return;
+        }
         if (c.size() > 5 && c[5] == "1") noreturn.insert(entry);
         if (c.size() > 7 && c[7].rfind("FUN_", 0) != 0) names[entry] = c[7];
       }, err))
@@ -119,7 +150,13 @@ bool Program::Load(const std::string& path, const std::string& symdir,
   if (!ReadTsv(symdir + "/jumptables.tsv", [&](const auto& c) {
         if (c.size() < 2 || c[1].empty()) return;
         auto& t = jumptables[Hex(c[0]) + delta];
-        for (const auto& s : Split(c[1], ',')) t.push_back(Hex(s) + delta);
+        for (const auto& s : Split(c[1], ',')) {
+          const uint64_t target = Hex(s) + delta;
+          // A hand-recovered table often repeats a target (a switch case
+          // that shares code with another); one C++ case label per target.
+          if (std::find(t.begin(), t.end(), target) == t.end())
+            t.push_back(target);
+        }
       }, err))
     return false;
 

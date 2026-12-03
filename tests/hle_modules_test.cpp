@@ -138,7 +138,7 @@ void TestProvidedDlls() {
   Check(std::string(provided[19].name) == "xinput1_3.dll",
         "the original twenty names keep their handles");
   for (const char* name :
-       {"d3d8.dll", "dinput8.dll", "dsound.dll", "xlive.dll", "xinput1_4.dll",
+       {"d3d8.dll", "dinput.dll", "dinput8.dll", "dsound.dll", "xlive.dll", "xinput1_4.dll",
         "xinput9_1_0.dll", "ucrtbase.dll", "msvcp140.dll", "vcruntime140.dll",
         "ws2_32.dll", "shell32.dll", "shlwapi.dll", "wininet.dll", "wintrust.dll",
         "crypt32.dll", "powrprof.dll", "oleaut32.dll", "vcruntime140_1.dll",

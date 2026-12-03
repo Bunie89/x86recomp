@@ -324,13 +324,61 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
   auto in_text = [&](uint64_t a, uint32_t n) {
     return p.TextOf(a) == mod && p.ContainsCode(a, n);
   };
+  // MSVC also loads the byte index into a register's low byte after
+  // clearing the whole register (`xor edx, edx; mov dl, [eax+index]`).
+  // That leaves the upper bits known zero without a movzx, and is common
+  // enough (it is the form the compiler emits when the 8-bit load cannot
+  // use movzx's encoding) that the same bounds-checked shape must accept
+  // it. A low-byte write alone is not enough: the register must be proven
+  // zeroed first, or the jump index would carry stale bits.
+  auto low_byte_of = [](ZydisRegister reg) {
+    switch (reg) {
+      case ZYDIS_REGISTER_EAX: case ZYDIS_REGISTER_RAX: return ZYDIS_REGISTER_AL;
+      case ZYDIS_REGISTER_ECX: case ZYDIS_REGISTER_RCX: return ZYDIS_REGISTER_CL;
+      case ZYDIS_REGISTER_EDX: case ZYDIS_REGISTER_RDX: return ZYDIS_REGISTER_DL;
+      case ZYDIS_REGISTER_EBX: case ZYDIS_REGISTER_RBX: return ZYDIS_REGISTER_BL;
+      case ZYDIS_REGISTER_ESP: case ZYDIS_REGISTER_RSP: return ZYDIS_REGISTER_SPL;
+      case ZYDIS_REGISTER_EBP: case ZYDIS_REGISTER_RBP: return ZYDIS_REGISTER_BPL;
+      case ZYDIS_REGISTER_ESI: case ZYDIS_REGISTER_RSI: return ZYDIS_REGISTER_SIL;
+      case ZYDIS_REGISTER_EDI: case ZYDIS_REGISTER_RDI: return ZYDIS_REGISTER_DIL;
+      case ZYDIS_REGISTER_R8: return ZYDIS_REGISTER_R8B;
+      case ZYDIS_REGISTER_R9: return ZYDIS_REGISTER_R9B;
+      case ZYDIS_REGISTER_R10: return ZYDIS_REGISTER_R10B;
+      case ZYDIS_REGISTER_R11: return ZYDIS_REGISTER_R11B;
+      case ZYDIS_REGISTER_R12: return ZYDIS_REGISTER_R12B;
+      case ZYDIS_REGISTER_R13: return ZYDIS_REGISTER_R13B;
+      case ZYDIS_REGISTER_R14: return ZYDIS_REGISTER_R14B;
+      case ZYDIS_REGISTER_R15: return ZYDIS_REGISTER_R15B;
+      default: return ZYDIS_REGISTER_NONE;
+    }
+  };
+  // True when `in` makes the whole of `reg` zero (and therefore its upper
+  // bits, which is what a following low-byte load needs).
+  auto zeroes_register = [&](const Insn& in, ZydisRegister reg) {
+    const auto& a = in.ops[0];
+    const auto& b = in.ops[1];
+    if (a.type != ZYDIS_OPERAND_TYPE_REGISTER || Full(a.reg.value) != reg)
+      return false;
+    // A 16- or 8-bit write leaves the bits above it unchanged; only a
+    // 32-bit (or wider) clear proves the jump index's upper bits are zero.
+    if (ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LEGACY_32, a.reg.value) < 32)
+      return false;
+    if (in.d.mnemonic == ZYDIS_MNEMONIC_XOR || in.d.mnemonic == ZYDIS_MNEMONIC_SUB)
+      return b.type == ZYDIS_OPERAND_TYPE_REGISTER && Full(b.reg.value) == reg;
+    if (in.d.mnemonic == ZYDIS_MNEMONIC_MOV)
+      return b.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u == 0;
+    if (in.d.mnemonic == ZYDIS_MNEMONIC_AND)
+      return b.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u == 0;
+    return false;
+  };
   // Walk back from the jmp through the straight-line code before it
   // (the compiler schedules unrelated instructions in between, e.g. a
-  // run of x87 loads and stores): an optional movzx from the byte index
-  // table, the ja, then the cmp that sets its flags.
+  // run of x87 loads and stores): an optional movzx (or a proven
+  // zero-extended byte load), the ja, then the cmp that sets its flags.
   ZydisRegister r = m.mem.index;
+  ZydisRegister byte_reg = ZYDIS_REGISTER_NONE;
   uint32_t index = 0;
-  bool two_level = false, seen_ja = false;
+  bool two_level = false, seen_ja = false, byte_zeroed = false;
   const Insn* in = &jmp;
   for (int steps = 0; steps < 16; steps++) {
     in = Before(f, in->va);
@@ -339,6 +387,7 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
     const auto& o1 = in->ops[1];
     if (!seen_ja) {
       if (in->d.mnemonic == ZYDIS_MNEMONIC_JNBE) {
+        if (byte_reg != ZYDIS_REGISTER_NONE && !byte_zeroed) return false;
         seen_ja = true;
       } else if (!two_level && in->d.mnemonic == ZYDIS_MNEMONIC_MOVZX &&
                  o0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -349,6 +398,23 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
         two_level = true;
         index = static_cast<uint32_t>(o1.mem.disp.value);
         r = o1.mem.base;
+      } else if (!two_level && in->d.mnemonic == ZYDIS_MNEMONIC_MOV &&
+                 o0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                 o0.reg.value == low_byte_of(Full(r)) &&
+                 o1.type == ZYDIS_OPERAND_TYPE_MEMORY && o1.size == 8 &&
+                 o1.mem.base != ZYDIS_REGISTER_NONE &&
+                 o1.mem.index == ZYDIS_REGISTER_NONE) {
+        // The jump index is only partially written; the scan below must
+        // find the write that cleared its upper bits before the bounds
+        // check.
+        two_level = true;
+        byte_reg = Full(r);
+        index = static_cast<uint32_t>(o1.mem.disp.value);
+        r = o1.mem.base;
+      } else if (byte_reg != ZYDIS_REGISTER_NONE && !byte_zeroed &&
+                 WritesReg(*in, byte_reg)) {
+        if (!zeroes_register(*in, byte_reg)) return false;
+        byte_zeroed = true;
       } else if (WritesReg(*in, r) || in->d.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) {
         return false;
       }

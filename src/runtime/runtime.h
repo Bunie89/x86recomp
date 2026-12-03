@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "runtime/ctx.h"
@@ -50,9 +51,20 @@ struct GameConfig {
 
   // Registry values the retail installer would have written, seeded on
   // the first run (the registry file does not exist yet). Keys are full
-  // paths with the root abbreviated: "HKLM\Software\...".
+  // paths with the root abbreviated: "HKLM\Software\...". The default is
+  // REG_SZ; Dword() and Binary() seed the other kinds games store.
   struct RegistryString {
     std::string key, name, value;
+    uint32_t type = 1;  // REG_SZ
+    std::vector<uint8_t> data;  // REG_BINARY
+    uint32_t dword = 0;         // REG_DWORD
+    static RegistryString Dword(std::string key, std::string name, uint32_t v) {
+      return {std::move(key), std::move(name), "", 4, {}, v};
+    }
+    static RegistryString Binary(std::string key, std::string name,
+                                 std::vector<uint8_t> bytes) {
+      return {std::move(key), std::move(name), "", 3, std::move(bytes), 0};
+    }
   };
   std::vector<RegistryString> registry;
 

@@ -46,7 +46,19 @@ using guest::GUID;
 constexpr GUID kGUID_SysMouse = {0x6F1D2B60, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr GUID kGUID_SysKeyboard = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr GUID kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIID_IDirectInputA = {0x89521360, 0xAA8A, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInputW = {0x89521361, 0xAA8A, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInput2A = {0x5944E662, 0xAA8A, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInput2W = {0x5944E663, 0xAA8A, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInput7A = {0x9A4CB684, 0x236D, 0x11D3, {0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE}};
+constexpr GUID kIID_IDirectInput7W = {0x9A4CB685, 0x236D, 0x11D3, {0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE}};
 constexpr GUID kIID_IDirectInput8A = {0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+constexpr GUID kIID_IDirectInputDeviceA = {0x5944E680, 0xC92E, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInputDeviceW = {0x5944E681, 0xC92E, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInputDevice2A = {0x5944E682, 0xC92E, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInputDevice2W = {0x5944E683, 0xC92E, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kIID_IDirectInputDevice7A = {0x57D7C6BC, 0x2356, 0x11D3, {0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE}};
+constexpr GUID kIID_IDirectInputDevice7W = {0x57D7C6BD, 0x2356, 0x11D3, {0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE}};
 constexpr GUID kIID_IDirectInputDevice8A = {0x54D41080, 0xDC15, 0x4833, {0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79}};
 // The Unicode interfaces: the same methods; those with names in their
 // structures (DIDEVICEINSTANCEW, DIDEVICEOBJECTINSTANCEW) have W handlers.
@@ -62,6 +74,9 @@ constexpr uint32_t DIERR_UNSUPPORTED = 0x80004001;
 constexpr uint32_t DIERR_DEVICENOTREG = 0x80040154;
 constexpr uint32_t DIERR_NOTACQUIRED = 0x8007000C;
 constexpr uint32_t DIERR_ACQUIRED = 0x800700AA;
+constexpr uint32_t DIERR_OLDDIRECTINPUTVERSION = 0x8007047E;   // ERROR_OLD_WIN_VERSION
+constexpr uint32_t DIERR_BETADIRECTINPUTVERSION = 0x80070481;  // ERROR_RMODE_APP
+constexpr uint32_t DIERR_NOAGGREGATION = 0x80040110;           // CLASS_E_NOAGGREGATION
 
 // Device classes (EnumDevices) and types.
 constexpr uint32_t DI8DEVCLASS_ALL = 0, DI8DEVCLASS_DEVICE = 1,
@@ -488,12 +503,15 @@ bool IsPadGuid(uint32_t guid, int* index) {
   return true;
 }
 
-uint32_t QueryInterfaceFor(Ctx& c, const GUID& iid) {
-  if (com::GuidEq(Arg(c, 1), iid) || com::GuidEq(Arg(c, 1), kIID_IUnknown)) {
-    com::AddRef(Arg(c, 0));
-    Wr32(Arg(c, 2), Arg(c, 0));
-    return DI_OK;
-  }
+// The old DirectInput interfaces are method prefixes of the 8 one, so the
+// same object answers versions 1, 2, 7 and 8.
+uint32_t QueryInterfaceFor(Ctx& c, std::initializer_list<const GUID*> iids) {
+  for (const GUID* iid : iids)
+    if (com::GuidEq(Arg(c, 1), *iid) || com::GuidEq(Arg(c, 1), kIID_IUnknown)) {
+      com::AddRef(Arg(c, 0));
+      Wr32(Arg(c, 2), Arg(c, 0));
+      return DI_OK;
+    }
   Wr32(Arg(c, 2), 0);
   return DIERR_NOINTERFACE;
 }
@@ -513,13 +531,36 @@ HLE("dinput8.dll", DirectInput8Create, 5) {
   return DI_OK;
 }
 
+// DirectInputCreateA(hinst, dwVersion, ppvOut, punkOuter): the
+// pre-DirectInput 8 entry point. Versions 1 (0x0300) and 5 (0x0500) are
+// the documented ones here; 7 uses DirectInputCreateEx, which this
+// runtime does not provide (a game asking for it is newer than the
+// interface it would get).
+HLE("dinput.dll", DirectInputCreateA, 4) {
+  const uint32_t out = Arg(c, 2);
+  if (!out) return DIERR_INVALIDPARAM;
+  Wr32(out, 0);
+  if (Arg(c, 3)) return DIERR_NOAGGREGATION;
+  const uint32_t version = uint32_t(Arg(c, 1));
+  if (version < 0x0300) return DIERR_OLDDIRECTINPUTVERSION;
+  if (version != 0x0300 && version != 0x0500)
+    return DIERR_BETADIRECTINPUTVERSION;
+  RECOMP_TRACE("  DirectInputCreateA version %X\n", version);
+  auto di = std::make_shared<Direct8>();
+  di->wide = false;
+  Wr32(out, com::Publish(di, DirectInputVtable(false)));
+  return DI_OK;
+}
+
 // ---- IDirectInput8A ----------------------------------------------------------------
 
 HLE_NAMED("dinput8.dll", "IDirectInput8A::QueryInterface", DI8_QueryInterface, 3) {
-  return QueryInterfaceFor(c, kIID_IDirectInput8A);
+  return QueryInterfaceFor(c, {&kIID_IDirectInput8A, &kIID_IDirectInput7A,
+                               &kIID_IDirectInput2A, &kIID_IDirectInputA});
 }
 HLE_NAMED("dinput8.dll", "IDirectInput8W::QueryInterface", DI8W_QueryInterface, 3) {
-  return QueryInterfaceFor(c, kIID_IDirectInput8W);
+  return QueryInterfaceFor(c, {&kIID_IDirectInput8W, &kIID_IDirectInput7W,
+                               &kIID_IDirectInput2W, &kIID_IDirectInputW});
 }
 HLE_NAMED("dinput8.dll", "IDirectInput8A::AddRef", DI8_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
 HLE_NAMED("dinput8.dll", "IDirectInput8A::Release", DI8_Release, 1) { return com::Release(Arg(c, 0)); }
@@ -595,10 +636,12 @@ HLE_NAMED("dinput8.dll", "IDirectInput8A::GetDeviceStatus", DI8_GetDeviceStatus,
 // ---- IDirectInputDevice8A ----------------------------------------------------------
 
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::QueryInterface", DID8_QueryInterface, 3) {
-  return QueryInterfaceFor(c, kIID_IDirectInputDevice8A);
+  return QueryInterfaceFor(c, {&kIID_IDirectInputDevice8A, &kIID_IDirectInputDevice7A,
+                               &kIID_IDirectInputDevice2A, &kIID_IDirectInputDeviceA});
 }
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8W::QueryInterface", DID8W_QueryInterface, 3) {
-  return QueryInterfaceFor(c, kIID_IDirectInputDevice8W);
+  return QueryInterfaceFor(c, {&kIID_IDirectInputDevice8W, &kIID_IDirectInputDevice7W,
+                               &kIID_IDirectInputDevice2W, &kIID_IDirectInputDeviceW});
 }
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::AddRef", DID8_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Release", DID8_Release, 1) { return com::Release(Arg(c, 0)); }
@@ -940,7 +983,7 @@ Effect* Eff(Ctx& c) {
 }
 
 HLE_NAMED("dinput8.dll", "IDirectInputEffect::QueryInterface", DIE_QueryInterface, 3) {
-  return QueryInterfaceFor(c, kIID_IDirectInputEffect);
+  return QueryInterfaceFor(c, {&kIID_IDirectInputEffect});
 }
 HLE_NAMED("dinput8.dll", "IDirectInputEffect::AddRef", DIE_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
 HLE_NAMED("dinput8.dll", "IDirectInputEffect::Release", DIE_Release, 1) { return com::Release(Arg(c, 0)); }

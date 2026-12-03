@@ -98,6 +98,10 @@ HLE("kernel32.dll", LoadResource, 2) {
 }
 
 HLE("kernel32.dll", LockResource, 1) { return Arg(c, 0); }
+// Resources live in the mapped image, not in a heap block; there is
+// nothing to free. The API returns NULL on success and on failure alike,
+// which is why callers cannot distinguish the two.
+HLE("kernel32.dll", FreeResource, 1) { return 0; }
 
 // Enumeration callbacks get either an integer id or a guest string.
 uint32_t KeyArg(const std::string& key, uint32_t* tmp) {

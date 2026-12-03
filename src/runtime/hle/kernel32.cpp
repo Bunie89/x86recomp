@@ -836,6 +836,30 @@ HLE("kernel32.dll", GlobalFree, 1) {
   return 0;
 }
 
+HLE("kernel32.dll", GlobalReAlloc, 3) {
+  const uint32_t block = Arg(c, 0), size = Arg(c, 1), flags = Arg(c, 2);
+  if (!block) return HeapAllocProcess(size, flags & 0x40);  // GMEM_ZEROINIT
+  if (!size) {  // zero bytes frees the block, as realloc(3) with 0
+    g_process_heap->Free(block);
+    return 0;
+  }
+  const uint32_t p = g_process_heap->ReAlloc(block, size, flags & 0x40, false);
+  if (!p) SetLastError(kErrorNotEnoughMemory);
+  return p;
+}
+
+// Backing store is non-moveable: the handle is the address, so its flags
+// are GMEM_FIXED (0). A block the heap does not know is invalid.
+HLE("kernel32.dll", GlobalFlags, 1) {
+  const uint32_t block = Arg(c, 0);
+  if (!block) return 0x8000;  // GMEM_INVALID_HANDLE
+  return g_process_heap->Size(block) == 0xFFFFFFFF ? 0x8000 : 0;
+}
+
+// Nothing can be moved out of the way (one process heap, fixed blocks),
+// so compaction frees nothing.
+HLE("kernel32.dll", GlobalCompact, 1) { return 0; }
+
 HLE("kernel32.dll", LocalAlloc, 2) {
   // LMEM_MOVEABLE handles are plain pointers, as GlobalAlloc's.
   return HeapAllocProcess(Arg(c, 1), Arg(c, 0) & 0x40);
@@ -1009,11 +1033,59 @@ bool Readable(uint32_t p, uint32_t n) {
   return true;
 }
 
+// The host may not touch a page that is committed with no access or with
+// read-only protection; a read needs R or X, a write needs W.
+bool Accessible(gaddr p, uint64_t n, bool write) {
+  if (!n) return true;
+  for (gaddr a = p & ~gaddr(0xFFF); a < p + n; a += 0x1000) {
+    const Prot prot = g_proc->mem.QueryProt(a);
+    const uint32_t bits = uint32_t(prot);
+    if (!g_proc->mem.IsCommitted(a) || (write ? !(bits & 2) : !(bits & (1 | 4))))
+      return false;
+  }
+  return true;
+}
+
 HLE("kernel32.dll", IsBadReadPtr, 2) {
-  return Readable(Arg(c, 0), Arg(c, 1)) ? 0 : 1;
+  return Accessible(Arg(c, 0), Arg(c, 1), false) ? 0 : 1;
 }
 HLE("kernel32.dll", IsBadWritePtr, 2) {
-  return Readable(Arg(c, 0), Arg(c, 1)) ? 0 : 1;
+  return Accessible(Arg(c, 0), Arg(c, 1), true) ? 0 : 1;
+}
+
+// ReadProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead):
+// only this process (the GetCurrentProcess pseudo handle). A range that
+// crosses an inaccessible page copies what precedes it and reports a
+// partial copy, as Windows does.
+HLE64("kernel32.dll", ReadProcessMemory, 5) {
+  const gaddr process = Arg(c, 0), src = Arg(c, 1), dst = Arg(c, 2);
+  const uint64_t n = Arg(c, 3), out = Arg(c, 4);
+  auto write_count = [&](uint64_t v) {
+    if (!out) return;
+    if (g_proc->x64) Wr64(out, v); else Wr32(out, uint32_t(v));
+  };
+  write_count(0);
+  if (process != 0xFFFFFFFF) {  // only GetCurrentProcess's pseudo handle
+    SetLastError(kErrorInvalidHandle);
+    return 0;
+  }
+  if (n && (src + n < src || dst + n < dst)) {
+    SetLastError(kErrorInvalidAddress);
+    return 0;
+  }
+  uint64_t copied = 0;
+  while (copied < n) {
+    const gaddr s = src + copied, d = dst + copied;
+    if (!Accessible(s, 1, false) || !Accessible(d, 1, true)) break;
+    const uint64_t chunk = std::min<uint64_t>(
+        {n - copied, 0x1000 - (s & 0xFFF), 0x1000 - (d & 0xFFF)});
+    std::memmove(GPtr(d), GPtr(s), size_t(chunk));
+    copied += chunk;
+  }
+  write_count(copied);
+  if (copied == n) return 1;
+  SetLastError(kErrorPartialCopy);
+  return 0;
 }
 HLE("kernel32.dll", IsBadCodePtr, 1) {
   return ImageAt(Arg(c, 0)) ? 0 : 1;
@@ -1701,6 +1773,8 @@ HLE("kernel32.dll", GetUserDefaultLCID, 0) { return LcidOf(UserLangId()); }
 HLE("kernel32.dll", GetUserDefaultLangID, 0) { return UserLangId(); }
 HLE("kernel32.dll", GetUserDefaultUILanguage, 0) { return UserLangId(); }
 HLE("kernel32.dll", GetSystemDefaultUILanguage, 0) { return UserLangId(); }
+HLE("kernel32.dll", GetSystemDefaultLangID, 0) { return UserLangId(); }
+HLE("kernel32.dll", GetSystemDefaultLCID, 0) { return LcidOf(UserLangId()); }
 // IsValidLocale(lcid, flags): installed and supported are the same here.
 HLE("kernel32.dll", IsValidLocale, 2) {
   const std::vector<uint32_t> all = InstalledLocales(UserLangId());

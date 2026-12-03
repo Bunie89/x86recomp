@@ -80,6 +80,7 @@ inline const std::vector<ProvidedDll>& ProvidedDlls() {
       // Companion-backed DLLs that were missing from the old pseudo-handle
       // table, followed by DLLs implemented entirely in the runtime.
       {"d3d8.dll", "librecomp_d3d8.dll"},
+      {"dinput.dll", "librecomp_dinput8.dll"},
       {"dinput8.dll", "librecomp_dinput8.dll"},
       {"dsound.dll", "librecomp_dsound.dll"},
       {"xlive.dll", "librecomp_xlive.dll"},

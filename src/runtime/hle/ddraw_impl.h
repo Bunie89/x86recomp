@@ -47,6 +47,7 @@ constexpr guest::GUID kIID_IDirect3D7 = {0xf5049e77, 0x4861, 0x11d2, {0xa4, 0x07
 
 constexpr uint32_t DD_OK = 0;
 constexpr uint32_t DDERR_INVALIDPARAMS = 0x80070057;
+constexpr uint32_t DDERR_INVALIDOBJECT = 0x88760082;
 constexpr uint32_t DDERR_NOTFOUND = 0x887600FF;
 constexpr uint32_t DDERR_UNSUPPORTED = 0x80004001;
 constexpr uint32_t DDERR_OUTOFVIDEOMEMORY = 0x8876017C;
@@ -63,6 +64,8 @@ gfx::Format FormatFromPixelFormat(const guest::DDPIXELFORMAT& pf);
 void PixelFormatFromFormat(gfx::Format f, guest::DDPIXELFORMAT* pf);
 
 struct Surface;
+struct Clipper;
+struct Palette;
 
 // Process-wide DirectDraw state. The game has one real DirectDraw object
 // (others exist briefly during enumeration) and one gfx device.
@@ -94,12 +97,38 @@ struct Surface : com::Object {
   bool has_ck_src = false;
   guest::DDCOLORKEY ck_src{};
   bool locked = false;
+  uint32_t dd = 0;        // the DirectDraw object that made it (GetDDInterface)
+  uint32_t clipper = 0;   // attached IDirectDrawClipper (a reference)
+  uint32_t palette = 0;   // attached IDirectDrawPalette (a reference)
+  bool external_mem = false;  // SetSurfaceDesc: do not free `mem`
   // Back buffer and primary: `mem` mirrors the GPU image lazily. Lock
   // reads back only what the game touches, Unlock uploads only rows it
   // changed (games often lock just to wait for the GPU).
   std::unique_ptr<lazy::LazyImage> shadow;
   uint32_t priority = 0, lod = 0;
   ~Surface() override;
+};
+
+// IDirectDrawClipper: a clip list, or a window whose client area is the
+// clip. `changed` is cleared by IsClipListChanged.
+struct Clipper : com::Object {
+  uint32_t dd = 0;
+  uint32_t hwnd = 0;
+  bool initialized = false;
+  bool has_list = false;
+  bool changed = false;
+  std::vector<guest::RECT> rects;
+};
+
+// IDirectDrawPalette: the entries a surface was given. The gfx layer
+// renders palette-indexed textures as magenta (no palette pass yet), so
+// the palette is exposed faithfully but not applied to P8 pixels.
+struct Palette : com::Object {
+  uint32_t dd = 0;
+  uint32_t flags = 0;
+  uint32_t count = 0;
+  bool initialized = false;
+  std::vector<uint8_t> entries;  // count * 4 (PALETTEENTRY)
 };
 
 // Uploads a texture level's guest memory to the gfx texture.

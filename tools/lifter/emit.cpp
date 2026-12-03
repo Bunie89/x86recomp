@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <functional>
+#include <unordered_set>
 
 #include "flags.h"
 
@@ -650,8 +651,10 @@ class InsnEmitter {
   }
   void EmitTargetSwitch(const std::vector<uint64_t>& targets) {
     L("switch (t) {");
+    std::unordered_set<uint64_t> emitted;
     for (uint64_t target : targets)
-      L(Fmt("  case %s: %s", Hex(target).c_str(), GotoOrTail(target).c_str()));
+      if (emitted.insert(target).second)
+        L(Fmt("  case %s: %s", Hex(target).c_str(), GotoOrTail(target).c_str()));
     L(Fmt("  default: LIFT_SPILL; ::recomp::BadJump(c, %s, t);", Hex(in_.va).c_str()));
     L("}");
   }
@@ -2753,10 +2756,24 @@ void InsnEmitter::Emit64() {
       L("rsp = rbp; rbp = ::recomp::lift::Rd<uint64_t>(B, rsp); rsp += 8;");
       return;
     case ZYDIS_MNEMONIC_ENTER: {
-      uint64_t size = Op(0).imm.value.u;
-      if (Op(1).imm.value.u & 31) return Unimpl();
+      const uint64_t size = Op(0).imm.value.u;
+      const uint64_t level = Op(1).imm.value.u & 31;
       Push64("rbp");
-      L(Fmt("rbp = rsp; rsp -= %lluu;", U(size)));
+      if (level) {
+        L("{");
+        L("const uint64_t frame = rsp;");
+        for (uint64_t i = 1; i < level; i++) {
+          L("rbp -= 8;");
+          L("rsp -= 8; ::recomp::lift::Wr<uint64_t>(B, rsp, "
+            "::recomp::lift::Rd<uint64_t>(B, rbp));");
+        }
+        Push64("frame");
+        L("rbp = frame;");
+        L("}");
+      } else {
+        L("rbp = rsp;");
+      }
+      L(Fmt("rsp -= %lluu;", U(size)));
       return;
     }
     case ZYDIS_MNEMONIC_CLD: L("F.df = false;"); return;
@@ -2865,9 +2882,13 @@ void InsnEmitter::Emit() {
   if (d_.meta.category == ZYDIS_CATEGORY_STRINGOP) return EmitString();
 
   // Far pointers and other operand widths we don't model (only seen in
-  // data that merely decodes as code) become traps.
+  // data that merely decodes as code) become traps. LES/LDS/LSS load the
+  // 32-bit offset of a 16:32 far pointer; their 6-byte memory operand is
+  // handled below.
   for (int i = 0; i < Nvis(); i++)
-    if (IsMem(i) && m != ZYDIS_MNEMONIC_LEA && !MemType(Bytes(i)))
+    if (IsMem(i) && m != ZYDIS_MNEMONIC_LEA && m != ZYDIS_MNEMONIC_LES &&
+        m != ZYDIS_MNEMONIC_LDS && m != ZYDIS_MNEMONIC_LSS &&
+        !MemType(Bytes(i)))
       return Unimpl();
 
   // xchg with memory is atomic with or without the (redundant) prefix.
@@ -3232,13 +3253,41 @@ void InsnEmitter::Emit() {
       L("esp = ebp; ebp = ::recomp::lift::Rd<uint32_t>(B, esp); esp += 4;");
       return;
     case ZYDIS_MNEMONIC_ENTER: {
-      uint32_t size = static_cast<uint32_t>(Op(0).imm.value.u);
-      uint32_t level = static_cast<uint32_t>(Op(1).imm.value.u) & 31;
-      if (level) return Unimpl();
+      const uint32_t size = static_cast<uint32_t>(Op(0).imm.value.u);
+      const uint32_t level = static_cast<uint32_t>(Op(1).imm.value.u) & 31;
       Push32("ebp");
-      L(Fmt("ebp = esp; esp -= %uu;", size));
+      if (level) {
+        L("{");
+        L("const uint32_t frame = esp;");
+        for (uint32_t i = 1; i < level; i++) {
+          L("ebp -= 4;");
+          L("esp -= 4; ::recomp::lift::Wr<uint32_t>(B, esp, "
+            "::recomp::lift::Rd<uint32_t>(B, ebp));");
+        }
+        Push32("frame");
+        L("ebp = frame;");
+        L("}");
+      } else {
+        L("ebp = esp;");
+      }
+      L(Fmt("esp -= %uu;", size));
       return;
     }
+    case ZYDIS_MNEMONIC_AAS:
+      L("if ((uint32_t(eax) & 0xFu) > 9 || F.af) { "
+        "eax = ::recomp::lift::SetHi8(eax, uint32_t(uint8_t(uint8_t(eax >> 8) - 1u))); "
+        "eax = ::recomp::lift::SetLo8(eax, uint32_t(uint8_t(uint8_t(eax) - 6u))); "
+        "F.af = F.cf = true; } else { F.af = F.cf = false; } "
+        "eax = ::recomp::lift::SetLo8(eax, uint32_t(uint32_t(eax) & 0x0Fu));");
+      return;
+    case ZYDIS_MNEMONIC_LES:
+    case ZYDIS_MNEMONIC_LDS:
+    case ZYDIS_MNEMONIC_LSS:
+      // Far pointer load: the offset (the low dword at m1) goes to the
+      // register, the selector is ignored in the flat 32-bit model (like
+      // mov to a segment).
+      L(Write(0, "::recomp::lift::Rd<uint32_t>(B, m1)"));
+      return;
     case ZYDIS_MNEMONIC_CLD: L("c.eflags &= ~0x400u;"); return;
     case ZYDIS_MNEMONIC_STD: L("c.eflags |= 0x400u;"); return;
     case ZYDIS_MNEMONIC_CLC: L("F.cf = false;"); return;

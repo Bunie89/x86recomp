@@ -443,8 +443,10 @@ void WriteFormat(uint32_t va, uint32_t size, const Format& f) {
 
 // ---- DirectSoundCreate8 and IDirectSound8
 
-// (lpcGuidDevice, ppDS8, pUnkOuter)
-HLE_NAMED("dsound.dll", "#11", DirectSoundCreate8, 3) {
+// (lpcGuidDevice, ppDS, pUnkOuter): the same object backs DirectSound 1
+// and 8 (the 8 vtable is a method prefix superset); QueryInterface answers
+// IID_IDirectSound and IID_IDirectSound8.
+uint32_t CreateDirectSound(Ctx& c) {
   if (!Arg(c, 1)) return DSERR_INVALIDPARAM;
   Wr32(Arg(c, 1), 0);
   if (Arg(c, 2)) return DSERR_NOAGGREGATION;
@@ -464,6 +466,11 @@ HLE_NAMED("dsound.dll", "#11", DirectSoundCreate8, 3) {
   Wr32(Arg(c, 1), com::Publish(std::make_shared<DirectSound>(), DirectSoundVtable()));
   return DS_OK;
 }
+
+HLE_NAMED("dsound.dll", "#11", DirectSoundCreate8Ordinal, 3) { return CreateDirectSound(c); }
+HLE("dsound.dll", DirectSoundCreate8, 3) { return CreateDirectSound(c); }
+HLE("dsound.dll", DirectSoundCreate, 3) { return CreateDirectSound(c); }
+HLE_NAMED("dsound.dll", "#1", DirectSoundCreateOrdinal, 3) { return CreateDirectSound(c); }
 
 // The one output device: its GUID, what GetDeviceID gives for the default
 // playback device, and what the enumerations list.

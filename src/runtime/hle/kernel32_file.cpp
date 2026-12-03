@@ -1026,6 +1026,67 @@ HLE64("kernel32.dll", GetPrivateProfileStringA, 6) {
   return uint32_t(copied);
 }
 
+// GetProfileStringA/W: the global win.ini in the guest's Windows
+// directory. With no file (the usual install) the caller's default is
+// returned, with ERROR_FILE_NOT_FOUND as Windows reports.
+HLE64("kernel32.dll", GetProfileStringA, 5) {
+  const gaddr buffer = Arg(c, 3);
+  const uint32_t capacity = uint32_t(Arg(c, 4));
+  if (!Arg(c, 0) || !Arg(c, 1)) return 0;  // enumeration is not a value
+  std::string text;
+  if (std::ifstream file(HostPath("C:\\WINDOWS\\win.ini"), std::ios::binary); file)
+    text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  uint32_t last_error = kErrorFileNotFound;
+  std::string value;
+  if (const auto found = ProfileValue(text, GStr(Arg(c, 0)), GStr(Arg(c, 1))); found) {
+    value = *found;
+    last_error = value.size() >= capacity ? kErrorMoreData : kErrorSuccess;
+  } else {
+    value = Arg(c, 2) ? GStr(Arg(c, 2)) : "";
+    value.resize(value.find_last_not_of(' ') + 1);
+  }
+  SetLastError(last_error);
+  if (!capacity) return 0;
+  if (!buffer) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  const size_t copied = std::min<size_t>(value.size(), capacity - 1);
+  if (copied) std::memcpy(GPtr(buffer), value.data(), copied);
+  *GPtr(buffer + copied) = 0;
+  return uint32_t(copied);
+}
+
+HLE64("kernel32.dll", GetProfileStringW, 5) {
+  const gaddr buffer = Arg(c, 3);
+  const uint32_t capacity = uint32_t(Arg(c, 4));
+  if (!Arg(c, 0) || !Arg(c, 1)) return 0;
+  std::string text;
+  if (std::ifstream file(HostPath("C:\\WINDOWS\\win.ini"), std::ios::binary); file)
+    text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  uint32_t last_error = kErrorFileNotFound;
+  std::string value;
+  if (const auto found = ProfileValue(text, Narrow(GWStr(Arg(c, 0))),
+                                      Narrow(GWStr(Arg(c, 1))));
+      found) {
+    value = *found;
+    last_error = value.size() >= capacity ? kErrorMoreData : kErrorSuccess;
+  } else {
+    value = Arg(c, 2) ? Narrow(GWStr(Arg(c, 2))) : "";
+    value.resize(value.find_last_not_of(' ') + 1);
+  }
+  SetLastError(last_error);
+  if (!capacity) return 0;
+  if (!buffer) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  const std::u16string w = Widen(value.substr(0, capacity - 1));
+  for (size_t i = 0; i < w.size(); i++) Wr16(buffer + 2 * gaddr(i), w[i]);
+  Wr16(buffer + 2 * gaddr(w.size()), 0);
+  return uint32_t(w.size());
+}
+
 HLE64("kernel32.dll", WritePrivateProfileStringA, 4) {
   if (Arg(c, 0) || Arg(c, 1) || Arg(c, 2))
     FatalF("WritePrivateProfileStringA profile edits are unsupported");

@@ -242,7 +242,8 @@ if(WIN32)
   target_include_directories(hle_runtime_fixture PRIVATE
     "${PROJECT_SOURCE_DIR}/src")
   target_compile_features(hle_runtime_fixture PRIVATE cxx_std_20)
-  target_link_libraries(hle_runtime_fixture PRIVATE recomp_runtime Threads::Threads)
+  target_link_libraries(hle_runtime_fixture PRIVATE recomp_runtime recomp_d3d7
+                        Threads::Threads)
 
   # The staged executable uses the companions in its own directory (the
   # runtime resolves companions beside the executable, not on PATH). Copy
@@ -287,13 +288,20 @@ if(WIN32)
     COMMAND $<TARGET_FILE:hle_runtime_fixture> xinput32)
   add_test(NAME hle_runtime_xinput64
     COMMAND $<TARGET_FILE:hle_runtime_fixture> xinput64)
+  add_test(NAME hle_runtime_legacy
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> legacy)
+  add_test(NAME hle_runtime_registry
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> registry)
+  add_test(NAME hle_runtime_profile
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> profile)
   set_tests_properties(hle_runtime_xinput32 hle_runtime_xinput64 PROPERTIES
     ENVIRONMENT "HLE_XINPUT_FIXTURE_BACKGROUND=1;HLE_XINPUT_FIXTURE_TEST_PAD=1")
   set_tests_properties(hle_runtime_stage hle_runtime_fail_load
     hle_runtime_dependency hle_runtime_static_fallback hle_runtime_modules
     hle_runtime_data_failure hle_runtime_real_proc
     hle_runtime_real_d3d hle_runtime_real_audio hle_runtime_real_input
-    hle_runtime_xinput32 hle_runtime_xinput64
+    hle_runtime_xinput32 hle_runtime_xinput64 hle_runtime_legacy
+    hle_runtime_registry hle_runtime_profile
     PROPERTIES
     TIMEOUT 60
     ENVIRONMENT_MODIFICATION "${_hle_fixture_path}")
@@ -390,10 +398,17 @@ add_test(NAME guest_memory COMMAND guest_memory_test)
 # 0x401000); LDFLAGS are extra linker options for fixtures with a custom
 # section layout.
 function(recomp_add_runtime_fixture test_name guest_name source)
-  cmake_parse_arguments(FIX "" "MANIFEST;LAUNCHER" "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
+  cmake_parse_arguments(FIX "" "MANIFEST;LAUNCHER;FUNCTIONS3" "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
   set(_fix "${CMAKE_CURRENT_BINARY_DIR}/fixture-${guest_name}")
   file(MAKE_DIRECTORY "${_fix}/symbols" "${_fix}/generated")
-  file(WRITE "${_fix}/symbols/functions.tsv" "header\n")
+  # FUNCTIONS3 exercises the plain va/end_va/name function list (no Ghidra
+  # columns); the entry's name comes from the third column.
+  if(FIX_FUNCTIONS3)
+    file(WRITE "${_fix}/symbols/functions.tsv"
+      "va\tend_va\tname\n00401000\t00401080\tentry\n")
+  else()
+    file(WRITE "${_fix}/symbols/functions.tsv" "header\n")
+  endif()
   file(WRITE "${_fix}/symbols/exports.tsv" "header\n")
   file(WRITE "${_fix}/symbols/jumptables.tsv" "header\n")
   if(FIX_MANIFEST)
@@ -464,9 +479,10 @@ if(WIN32)
     recomp_add_runtime_fixture(runtime_thread_fixture thread thread.c)
     recomp_add_runtime_fixture(runtime_filetext_fixture filetext filetext.c)
     recomp_add_runtime_fixture(runtime_wide_window_fixture wide_window wide_window.c
-      ONLY 00401000 00406000 IMPORT_LIBS -luser32
+      ONLY 00401000 00406000 00406800 IMPORT_LIBS -luser32
       LDFLAGS "-Wl,--section-start,.wndproc=0x406000"
-              "-Wl,--section-start,.reloc=0x407000")
+              "-Wl,--section-start,.enumproc=0x406800"
+              "-Wl,--section-start,.reloc=0x408000")
     set_tests_properties(runtime_wide_window_fixture PROPERTIES TIMEOUT 15)
     recomp_add_runtime_fixture(runtime_sections_fixture sections sections.s
       ONLY 00401000 00402000
@@ -475,6 +491,13 @@ if(WIN32)
     recomp_add_runtime_fixture(runtime_single_step_fixture single_step single_step.s
       ONLY 00401000 00401080)
     set_tests_properties(runtime_single_step_fixture PROPERTIES TIMEOUT 15)
+    # A byte-indexed two-level switch with a repeated target, recovered
+    # from the image (no jumptables.tsv entry), from a plain three-column
+    # function list.
+    recomp_add_runtime_fixture(runtime_switch2_fixture switch2 switch2.s FUNCTIONS3)
+    set_tests_properties(runtime_switch2_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_legacy_insn_fixture legacy_insn legacy_insn.s)
+    set_tests_properties(runtime_legacy_insn_fixture PROPERTIES TIMEOUT 15)
     recomp_add_runtime_fixture(runtime_scoped_fixture scoped scoped.s
       MANIFEST scoped.manifest LAUNCHER scoped_launcher.cpp
       LDFLAGS "-Wl,--section-start,.extcode=0x406000")

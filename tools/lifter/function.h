@@ -71,7 +71,9 @@ void BuildFunction(const Program& p, const Decoder& dec, uint64_t entry,
 // (other instructions may be scheduled in between):
 //   cmp r, N; ja default; jmp [r*4+table]
 //   cmp r, N; ja default; movzx r2, byte [r+index]; jmp [r2*4+table]
+//   xor r2, r2; mov r2l, byte [r+index]; jmp [r2*4+table]
 // False if `jmp` is not one of them or a target leaves its module's .text.
+// Duplicate table targets are reported once.
 bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
                       std::vector<uint64_t>* targets);
 

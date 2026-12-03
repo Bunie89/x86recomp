@@ -44,10 +44,34 @@ bool g_reg_loaded = false;
 
 std::string RegFile() { return DataDir() + "/registry.txt"; }
 
+constexpr uint32_t kRegBinary = 3, kRegDword = 4, kRegExpandSz = 2;
+
 RegValue Str(const std::string& s) {
   RegValue v{kRegSz, {}};
   v.data.assign(s.begin(), s.end());
   v.data.push_back(0);
+  return v;
+}
+
+RegValue Seeded(const GameConfig::RegistryString& r) {
+  RegValue v{r.type, {}};
+  switch (r.type) {
+    case kRegSz:
+    case kRegExpandSz:
+      v.data.assign(r.value.begin(), r.value.end());
+      v.data.push_back(0);
+      break;
+    case kRegDword:
+      for (int i = 0; i < 4; i++) v.data.push_back(uint8_t(r.dword >> (8 * i)));
+      break;
+    case kRegBinary:
+      v.data = r.data;
+      break;
+    default:
+      FatalF("GameConfig::registry %s\\%s: type %u is not REG_SZ, REG_EXPAND_SZ, "
+             "REG_BINARY or REG_DWORD",
+             r.key.c_str(), r.name.c_str(), unsigned(r.type));
+  }
   return v;
 }
 
@@ -58,7 +82,7 @@ void Seed() {
     for (size_t i = k.find('\\', k.find('\\') + 1); i != std::string::npos;
          i = k.find('\\', i + 1))
       g_reg[k.substr(0, i)];
-    g_reg[k][Lower(r.name)] = Str(r.value);
+    g_reg[k][Lower(r.name)] = Seeded(r);
   }
 }
 
@@ -158,9 +182,77 @@ HLE("advapi32.dll", RegCreateKeyExA, 9) {
   return kErrorSuccess;
 }
 
+// RegCreateKeyA(hKey, lpSubKey, phkResult): the Ex form's defaults.
+HLE("advapi32.dll", RegCreateKeyA, 3) {
+  std::lock_guard<std::mutex> l(g_reg_mu);
+  LoadOnce();
+  if (!Arg(c, 1) || !Arg(c, 2)) return kErrorInvalidParameter;
+  std::string base = RootName(Arg(c, 0));
+  if (base.empty()) return kErrorInvalidHandle;
+  std::string path = Join(base, GStr(Arg(c, 1)));
+  bool existed = g_reg.count(path);
+  for (size_t i = 0; i <= path.size(); i++)
+    if (i == path.size() || path[i] == '\\') g_reg[path.substr(0, i)];
+  uint32_t h = g_next_hkey += 4;
+  g_open[h] = path;
+  Wr32(Arg(c, 2), h);
+  if (!existed) Save();
+  return kErrorSuccess;
+}
+
 HLE("advapi32.dll", RegCloseKey, 1) {
   std::lock_guard<std::mutex> l(g_reg_mu);
   g_open.erase(Arg(c, 0));
+  return kErrorSuccess;
+}
+
+// RegFlushKey: the in-memory tree is written on every change already.
+HLE("advapi32.dll", RegFlushKey, 1) { return kErrorSuccess; }
+
+// RegDeleteKeyA(hKey, lpSubKey): values go with the key, but a key with
+// subkeys is refused (the NT behaviour; deletion is bottom-up).
+HLE("advapi32.dll", RegDeleteKeyA, 2) {
+  std::lock_guard<std::mutex> l(g_reg_mu);
+  LoadOnce();
+  if (!Arg(c, 1)) return kErrorInvalidParameter;
+  std::string base = RootName(Arg(c, 0));
+  if (base.empty()) return kErrorInvalidHandle;
+  std::string path = Join(base, GStr(Arg(c, 1)));
+  if (path == base) return kErrorAccessDenied;  // a root is not a subkey
+  auto it = g_reg.find(path);
+  if (it == g_reg.end()) return kErrorFileNotFound;
+  for (const auto& [key, values] : g_reg)
+    if (key.size() > path.size() && key.compare(0, path.size(), path) == 0 &&
+        key[path.size()] == '\\')
+      return kErrorAccessDenied;
+  g_reg.erase(it);
+  Save();
+  return kErrorSuccess;
+}
+
+// RegEnumKeyA(hKey, dwIndex, lpName, cchName): immediate subkeys in name
+// order. The store keeps full paths, so a child is a key whose remainder
+// after the parent has no further backslash.
+HLE("advapi32.dll", RegEnumKeyA, 4) {
+  std::lock_guard<std::mutex> l(g_reg_mu);
+  LoadOnce();
+  if (!Arg(c, 2) || !Arg(c, 3)) return kErrorInvalidParameter;
+  std::string base = RootName(Arg(c, 0));
+  if (base.empty()) return kErrorInvalidHandle;
+  std::vector<std::string> children;
+  const std::string prefix = base + "\\";
+  for (const auto& [key, values] : g_reg) {
+    if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0)
+      continue;
+    const std::string rest = key.substr(prefix.size());
+    if (rest.find('\\') == std::string::npos) children.push_back(rest);
+  }
+  const uint32_t index = Arg(c, 1);
+  if (index >= children.size()) return kErrorNoMoreItems;
+  const std::string& name = children[index];
+  const uint32_t capacity = Arg(c, 3);
+  if (capacity <= name.size()) return kErrorMoreData;
+  PutStr(Arg(c, 2), name);
   return kErrorSuccess;
 }
 
