@@ -130,10 +130,15 @@ class ImportReader {
 std::map<Import, std::string> ReadManifest(const char* path) {
   std::ifstream file(path, std::ios::binary);
   std::string line;
-  if (!std::getline(file, line) || line != "recomp-hle-manifest\t1")
+  auto next_line = [&] {
+    if (!std::getline(file, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+  };
+  if (!next_line() || line != "recomp-hle-manifest\t1")
     throw std::runtime_error("invalid HLE manifest header");
   std::map<Import, std::string> manifest;
-  while (std::getline(file, line)) {
+  while (next_line()) {
     std::istringstream row(line);
     std::string dll, name, status;
     if (!std::getline(row, dll, '\t') || !std::getline(row, name, '\t') ||
