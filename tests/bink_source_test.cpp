@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <future>
 #include <chrono>
 #include <string>
@@ -46,7 +47,6 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include <fcntl.h>
 #include <io.h>
 
 #ifndef WIN32_LEAN_AND_MEAN

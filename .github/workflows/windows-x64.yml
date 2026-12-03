@@ -1,7 +1,7 @@
 name: Windows x64 build and headless tests
 on:
   push:
-    branches: [main, stabilization/windows-x64]
+    branches: [main, stabilization/windows-x64, 'development/**']
   pull_request:
     branches: [main, stabilization/windows-x64]
   workflow_dispatch:
