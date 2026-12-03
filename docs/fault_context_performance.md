@@ -30,6 +30,26 @@ cannot fix the contiguous loop. The dependent loop was about 7% slower
 with snapshots. The bounds check amortizes well over 4,096 elements
 because the host-owned memory remains valid for the whole call.
 
+## Stable stack fields experiment
+
+A second Windows x64 UCRT Clang `-O2` experiment used the same loops and
+compared per-access stack and frame pointer stores with publishing those
+two unchanged values at loop entry. Both variants kept the PC, flags
+and register stores and both fences at each access. Five-run medians:
+
+| Variant | Contiguous update | Dependent loads |
+| --- | ---: | ---: |
+| Publish stack fields at every access | 248.10 ms | 501.55 ms |
+| Publish unchanged stack fields at loop entry | 158.90 ms | 496.95 ms |
+
+Both variants produced the same checksums. The contiguous loop improved
+by 36%; the dependent loop changed by less than 1%. This measures running
+code in a host-side model. It does not establish a gain in a lifted
+application. A production version must account for implicit stack
+updates, control-flow joins, calls, hooks, and guest exception handlers
+that can overwrite snapshot slots before an access retries. It would
+retain the fences and would not recover vectorization by itself.
+
 ## Options
 
 - **Precise by default.** Keep both fences and exact snapshots. This is
