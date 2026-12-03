@@ -50,6 +50,17 @@ updates, control-flow joins, calls, hooks, and guest exception handlers
 that can overwrite snapshot slots before an access retries. It would
 retain the fences and would not recover vectorization by itself.
 
+## Packed head experiment
+
+Writing the PC, stack, frame and flags as one 32-byte struct assignment
+ran 114.8 ms against 137.2 ms for separate volatile fields in the same
+prototype (seven runs). Compiling the generated fixture at `-O2` showed
+why it was not kept: the values arrive in separate registers, so Clang
+still emitted one store per field, and the padding field added a fifth
+store. No aggregate or vector store appeared. The change was reverted.
+A real gain would need a snapshot shape the compiler can merge, with the
+same instruction-level exactness.
+
 ## Options
 
 - **Precise by default.** Keep both fences and exact snapshots. This is
