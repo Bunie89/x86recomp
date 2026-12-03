@@ -133,8 +133,8 @@ bool SetupGuest(bool x64 = false, bool kernel_state = false) {
   if (kernel_state) {
     // The DirectDraw handlers allocate surfaces and COM objects from the
     // process heap. Set up the allocator and PEB the way RunProcess does;
-    // the legacy scenario's scratch pages are committed first so the heap
-    // cannot take them.
+    // the fixture's stack and scratch pages sit below the VM allocator's
+    // floor so the process heap cannot overlap them.
     if (!recomp::g_proc->mem.Commit(base + 0x20000, 0x10000, Prot::RW)) {
       std::fprintf(stderr, "FAIL: cannot commit legacy scratch pages\n");
       return false;
@@ -145,7 +145,7 @@ bool SetupGuest(bool x64 = false, bool kernel_state = false) {
       if (!recomp::g_proc->mem.Commit(recomp::kPebVa64, 0x1000, Prot::RW))
         return false;
     } else {
-      recomp::g_proc->vm.Init(&recomp::g_proc->mem, 0x00010000, recomp::kThunkBase);
+      recomp::g_proc->vm.Init(&recomp::g_proc->mem, 0x00030000, recomp::kThunkBase);
       if (!recomp::g_proc->mem.Commit(recomp::kPebVa, 0x1000, Prot::RW))
         return false;
     }
@@ -1694,12 +1694,17 @@ void TestLegacy() {
   Check(LegacyMethod(palette, 2, {}) == 0, "the palette releases");
   Check(LegacyMethod(dd, 2, {}) == 0, "the DirectDraw object releases");
 
+  // Reuse a lower guest slot for the facade so shutdown visits the owner
+  // first, even though the facade is newer.
+  const auto spare_slot = recomp::HeapAllocProcess(16, false);
   Check(LegacyCall("ddraw.dll", "DirectDrawCreate", {0, kOut, 0}) == 0,
         "create a canonical object for facade lifetime checks");
   const uint32_t owner = Rd32(kOut);
+  recomp::HeapFreeProcess(spare_slot);
   WriteGuid(kGuid, iid_dd4);
   Check(LegacyMethod(owner, 0, {kGuid, kOut2}) == 0, "obtain a facade");
   const uint32_t facade = Rd32(kOut2);
+  Check(facade < owner, "the shutdown test arranges canonical-first order");
   Check(LegacyMethod(owner, 2, {}) == 1, "the facade keeps the canonical object alive");
   WriteGuid(kGuid, iid_unknown);
   Check(LegacyMethod(facade, 0, {kGuid, kOut}) == 0 && Rd32(kOut) == owner,
