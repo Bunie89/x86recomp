@@ -427,10 +427,24 @@ void UnbindAll(Device& d) {
   Bind(d.ps, 0);
 }
 
+// LightEnable on an index with no light yet creates this: a white
+// directional light pointing down +Z.
+gfx::Light DefaultLight() {
+  gfx::Light light{};
+  light.type = 3;
+  light.diffuse = {1, 1, 1, 0};
+  light.direction[2] = 1;
+  return light;
+}
+
 }  // namespace
 
-// Defined outside the anonymous namespace: Device holds a recording
-// snapshot of it (d3d9_impl.h).
+// Defined outside the anonymous namespace: Device holds a recording block
+// of it (d3d9_impl.h). A custom block (CreateStateBlock) captures the state
+// its type names. A recorded block (BeginStateBlock/EndStateBlock) stores
+// only the successful state-setting calls made while recording; recording
+// does not change the device. Capture on either kind updates values for the
+// states already in the block and never adds states.
 struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   uint32_t device = 0;
   uint32_t type = 1;  // D3DSBT_ALL
@@ -451,22 +465,25 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   float vs_f[256][4]{}, ps_f[224][4]{};
   int32_t vs_i[16][4]{}, ps_i[16][4]{};
   guest::BOOL vs_b[16]{}, ps_b[16]{};
-  // A block from BeginStateBlock/EndStateBlock: only what changed while
-  // recording is applied. Textures, streams, indices, declarations,
-  // shaders, transforms, lights, clip planes and constants carry a bit or
-  // an entry each; the members above hold the values recorded.
+
+  // A recorded block: only the masks below are applied. The values live in
+  // the members above; lights additionally say which of their two fields
+  // (light value, enabled) were recorded.
   bool recorded = false;
+  bool counted = false;  // in Device::state_blocks
   uint64_t rs_mask[4]{};
   uint64_t ss_mask[20]{};
   uint64_t tss_mask[8]{};
   uint32_t texture_mask = 0;
-  uint16_t stream_mask = 0;
+  uint16_t stream_mask = 0;       // SetStreamSource
+  uint16_t stream_freq_mask = 0;  // SetStreamSourceFreq
   bool has_indices = false, has_decl = false, has_vs = false, has_ps = false;
   bool has_fvf = false, has_viewport = false, has_scissor = false;
   bool has_material = false;
   uint16_t clip_mask = 0;
   uint64_t vs_f_mask[4]{}, ps_f_mask[4]{};
   uint16_t vs_i_mask = 0, ps_i_mask = 0, vs_b_mask = 0, ps_b_mask = 0;
+  std::map<uint32_t, uint8_t> light_fields;  // bit 0 value, bit 1 enabled
 
   bool All() const { return type == 1; }
   bool Pixel() const { return type != 3; }
@@ -474,13 +491,15 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
 
   // Each side acquires its own binding references before dropping old ones.
   // Render targets and depth/stencil bindings are outside D3DSBT_ALL.
-  void CopyBindings(auto& to, const auto& from) {
+  // Native D3D9's Capture updates the stream buffer and stride but not the
+  // byte offset; Apply uses the offset the block already holds.
+  void CopyBindings(auto& to, const auto& from, bool capture = false) {
     if (All()) {
       for (size_t i = 0; i < std::size(to.textures); ++i)
         Bind(to.textures[i], from.textures[i].guest);
       for (size_t i = 0; i < std::size(to.streams); ++i) {
         Bind(to.streams[i].buffer, from.streams[i].buffer.guest);
-        to.streams[i].offset = from.streams[i].offset;
+        if (!capture) to.streams[i].offset = from.streams[i].offset;
         to.streams[i].stride = from.streams[i].stride;
       }
       Bind(to.indices, from.indices.guest);
@@ -500,21 +519,28 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
       to.scissor = from.scissor;
       to.transforms = from.transforms;
       to.material = from.material;
-      std::memcpy(to.ss, from.ss, sizeof ss);
-      std::memcpy(to.tss, from.tss, sizeof tss);
       std::memcpy(to.clip_planes, from.clip_planes, sizeof clip_planes);
+    }
+    // Only the texture-stage and sampler states native D3D9 includes in a
+    // state block; the others are not captured by any type.
+    constexpr uint32_t pixel_stages[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                                         22, 23, 24, 26, 27, 28};
+    constexpr uint32_t vertex_stages[] = {11, 24};
+    const std::span<const uint32_t> stages =
+        Pixel() ? std::span<const uint32_t>(pixel_stages) : vertex_stages;
+    for (size_t i = 0; i < std::size(to.tss); ++i)
+      for (uint32_t state : stages) to.tss[i][state] = from.tss[i][state];
+    // Pixel blocks own the pixel samplers; a vertex block owns the four
+    // vertex samplers. Native D3D9 returns the same sampler values for both
+    // in a pixel block, so all 20 slots are captured there.
+    if (Pixel()) {
+      for (size_t i = 0; i < std::size(to.ss); ++i)
+        for (uint32_t state = 1; state < 14; ++state)
+          to.ss[i][state] = from.ss[i][state];
     } else {
-      // Texture-stage state is independent of whether textures are bound.
-      constexpr uint32_t pixel_stages[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-                                            22, 23, 24, 26, 27, 28, 32};
-      constexpr uint32_t vertex_stages[] = {11, 24};
-      const std::span<const uint32_t> stages =
-          Pixel() ? std::span<const uint32_t>(pixel_stages) : vertex_stages;
-      for (size_t i = 0; i < std::size(to.tss); ++i)
-        for (uint32_t state : stages) to.tss[i][state] = from.tss[i][state];
-      if (Pixel())
-        for (size_t i = 0; i < 16; ++i)
-          std::copy_n(from.ss[i] + 1, 12, to.ss[i] + 1);
+      for (size_t i = 16; i < std::size(to.ss); ++i)
+        for (uint32_t state = 1; state < 14; ++state)
+          to.ss[i][state] = from.ss[i][state];
     }
     if (Vertex()) {
       to.fvf = from.fvf;
@@ -529,146 +555,201 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     }
   }
 
-  void Capture(const Device& d) {
-    recorded = false;
+  // ---- recording (BeginStateBlock .. EndStateBlock) -----------------------
+
+  void RecordRenderState(uint32_t s, uint32_t v) {
+    rs.v[s] = v;
+    rs_mask[s >> 6] |= 1ull << (s & 63);
+  }
+  void RecordSamplerState(uint32_t s, uint32_t t, uint32_t v) {
+    ss[s][t] = v;
+    ss_mask[s] |= 1ull << t;
+  }
+  void RecordTextureStageState(uint32_t s, uint32_t t, uint32_t v) {
+    tss[s][t] = v;
+    tss_mask[s] |= 1ull << t;
+  }
+  void RecordTexture(uint32_t i, uint32_t texture) {
+    Bind(textures[i], texture);
+    texture_mask |= 1u << i;
+  }
+  void RecordStreamSource(uint32_t i, uint32_t buffer, uint32_t offset, uint32_t stride) {
+    Bind(streams[i].buffer, buffer);
+    streams[i].offset = offset;
+    streams[i].stride = stride;
+    stream_mask |= uint16_t(1u << i);
+  }
+  void RecordStreamSourceFreq(uint32_t i, uint32_t freq) {
+    streams[i].freq = freq;
+    stream_freq_mask |= uint16_t(1u << i);
+  }
+  void RecordIndices(uint32_t value) {
+    Bind(indices, value);
+    has_indices = true;
+  }
+  // SetVertexDeclaration and SetFVF each clear the other; a recorded block
+  // keeps only the last call, so Apply reproduces its effect without
+  // capturing an implicit state during Capture.
+  void RecordVertexDeclaration(uint32_t value) {
+    Bind(decl, value);
+    has_decl = true;
+    has_fvf = false;
+    fvf = 0;
+  }
+  void RecordFVF(uint32_t value) {
+    Bind(decl, 0);
+    has_decl = false;
+    has_fvf = true;
+    fvf = value;
+  }
+  void RecordVertexShader(uint32_t value) {
+    Bind(vs, value);
+    has_vs = true;
+  }
+  void RecordPixelShader(uint32_t value) {
+    Bind(ps, value);
+    has_ps = true;
+  }
+  void RecordViewport(const guest::D3DVIEWPORT9& value) {
+    viewport = value;
+    has_viewport = true;
+  }
+  void RecordScissor(const guest::D3DRECT& value) {
+    scissor = value;
+    has_scissor = true;
+  }
+  void RecordTransform(uint32_t state, const std::array<float, 16>& matrix) {
+    transforms[state] = matrix;
+  }
+  void RecordMaterial(const gfx::Material& value) {
+    material = value;
+    has_material = true;
+  }
+  void RecordClipPlane(uint32_t i, const float* plane) {
+    std::memcpy(clip_planes[i], plane, sizeof clip_planes[i]);
+    clip_mask |= uint16_t(1u << i);
+  }
+  void RecordLight(uint32_t index, const gfx::Light& light) {
+    lights[index].light = light;
+    light_fields[index] |= 1;
+  }
+  void RecordLightEnable(uint32_t index, bool enabled) {
+    lights[index].enabled = enabled;
+    light_fields[index] |= 2;
+  }
+  static void RecordFloatConstants(float (*regs)[4], uint64_t* mask,
+                                   uint32_t start, uint32_t count, const void* src) {
+    std::memcpy(regs[start], src, size_t(count) * sizeof(float) * 4);
+    uint32_t* u = reinterpret_cast<uint32_t*>(regs[start]);
+    for (size_t i = 0; i < size_t(count) * 4; ++i)
+      if ((u[i] & 0x7FFFFFFFu) > 0x7F800000u) u[i] = 0;
+    for (uint32_t i = 0; i < count; ++i) mask[(start + i) >> 6] |= 1ull << ((start + i) & 63);
+  }
+  static void RecordIntConstants(int32_t (*regs)[4], uint16_t& mask,
+                                 uint32_t start, uint32_t count, const void* src) {
+    std::memcpy(regs[start], src, size_t(count) * sizeof(int32_t) * 4);
+    for (uint32_t i = 0; i < count; ++i) mask |= uint16_t(1u << (start + i));
+  }
+  static void RecordBoolConstants(guest::BOOL* regs, uint16_t& mask,
+                                  uint32_t start, uint32_t count, const void* src) {
+    std::memcpy(&regs[start], src, size_t(count) * sizeof(guest::BOOL));
+    for (uint32_t i = 0; i < count; ++i) mask |= uint16_t(1u << (start + i));
+  }
+  void RecordVertexFloatConstants(uint32_t start, uint32_t count, const void* src) {
+    RecordFloatConstants(vs_f, vs_f_mask, start, count, src);
+  }
+  void RecordPixelFloatConstants(uint32_t start, uint32_t count, const void* src) {
+    RecordFloatConstants(ps_f, ps_f_mask, start, count, src);
+  }
+  void RecordVertexIntConstants(uint32_t start, uint32_t count, const void* src) {
+    RecordIntConstants(vs_i, vs_i_mask, start, count, src);
+  }
+  void RecordPixelIntConstants(uint32_t start, uint32_t count, const void* src) {
+    RecordIntConstants(ps_i, ps_i_mask, start, count, src);
+  }
+  void RecordVertexBoolConstants(uint32_t start, uint32_t count, const void* src) {
+    RecordBoolConstants(vs_b, vs_b_mask, start, count, src);
+  }
+  void RecordPixelBoolConstants(uint32_t start, uint32_t count, const void* src) {
+    RecordBoolConstants(ps_b, ps_b_mask, start, count, src);
+  }
+
+  // ---- capture ------------------------------------------------------------
+
+  void Capture(const Device& d, bool recapture = false) {
+    if (recorded) {
+      CaptureRecorded(d);
+      return;
+    }
     CopyValues(*this, d);
-    CopyBindings(*this, d);
-    if (All()) {
-      lights = d.lights;
-    } else {
-      // A predefined vertex block keeps the lights it was created with.
-      for (auto& [index, state] : lights) {
-        const auto found = d.lights.find(index);
-        if (found != d.lights.end()) state = found->second;
-      }
+    CopyBindings(*this, d, recapture);
+    // A predefined block keeps the lights it was created with; Capture only
+    // refreshes their values (native D3D9 does not add lights created later).
+    for (auto& [index, state] : lights) {
+      const auto found = d.lights.find(index);
+      if (found != d.lights.end()) state = found->second;
     }
     rs = d.rs;
   }
 
-  // Records what changed between the snapshot `before` and the device now.
-  // A state set and set back during recording is absent: replaying that
-  // sequence leaves the same value.
-  void CaptureDiff(const Device& d, const StateBlock& before) {
-    StateBlock after;
-    after.type = 1;
-    after.Capture(d);
-    recorded = true;
-    type = 1;
+  void CaptureRecorded(const Device& d) {
     for (uint32_t i = 0; i < 256; ++i)
-      if (after.rs[i] != before.rs[i]) {
-        rs.v[i] = after.rs[i];
-        rs_mask[i >> 6] |= 1ull << (i & 63);
-      }
+      if (rs_mask[i >> 6] & (1ull << (i & 63))) rs.v[i] = d.rs[i];
     for (uint32_t s = 0; s < std::size(ss); ++s)
       for (uint32_t t = 0; t < std::size(ss[s]); ++t)
-        if (after.ss[s][t] != before.ss[s][t]) {
-          ss[s][t] = after.ss[s][t];
-          ss_mask[s] |= 1ull << t;
-        }
+        if (ss_mask[s] & (1ull << t)) ss[s][t] = d.ss[s][t];
     for (uint32_t s = 0; s < std::size(tss); ++s)
       for (uint32_t t = 0; t < std::size(tss[s]); ++t)
-        if (after.tss[s][t] != before.tss[s][t]) {
-          tss[s][t] = after.tss[s][t];
-          tss_mask[s] |= 1ull << t;
-        }
+        if (tss_mask[s] & (1ull << t)) tss[s][t] = d.tss[s][t];
     for (uint32_t i = 0; i < std::size(textures); ++i)
-      if (after.textures[i].guest != before.textures[i].guest) {
-        texture_mask |= 1u << i;
-        Bind(textures[i], after.textures[i].guest);
-      }
+      if (texture_mask & (1u << i)) Bind(textures[i], d.textures[i].guest);
     for (uint32_t i = 0; i < std::size(streams); ++i) {
-      auto& to = streams[i];
-      const auto& from = after.streams[i];
-      const auto& old = before.streams[i];
-      if (from.buffer.guest == old.buffer.guest && from.offset == old.offset &&
-          from.stride == old.stride && from.freq == old.freq)
-        continue;
-      stream_mask |= uint16_t(1u << i);
-      Bind(to.buffer, from.buffer.guest);
-      to.offset = from.offset;
-      to.stride = from.stride;
-      to.freq = from.freq;
+      if (stream_mask & (1u << i)) {
+        Bind(streams[i].buffer, d.streams[i].buffer.guest);
+        // Native Capture leaves the block's stream offset unchanged.
+        streams[i].stride = d.streams[i].stride;
+      }
+      if (stream_freq_mask & (1u << i)) streams[i].freq = d.streams[i].freq;
     }
-    if (after.indices.guest != before.indices.guest) {
-      has_indices = true;
-      Bind(indices, after.indices.guest);
+    if (has_indices) Bind(indices, d.indices.guest);
+    if (has_decl) Bind(decl, d.decl.guest);
+    if (has_vs) Bind(vs, d.vs.guest);
+    if (has_ps) Bind(ps, d.ps.guest);
+    if (has_fvf) fvf = d.fvf;
+    if (has_viewport) viewport = d.viewport;
+    if (has_scissor) scissor = d.scissor;
+    for (auto& [index, matrix] : transforms) {
+      const auto found = d.transforms.find(index);
+      if (found != d.transforms.end()) matrix = found->second;
     }
-    if (after.decl.guest != before.decl.guest) {
-      has_decl = true;
-      Bind(decl, after.decl.guest);
-    }
-    if (after.vs.guest != before.vs.guest) {
-      has_vs = true;
-      Bind(vs, after.vs.guest);
-    }
-    if (after.ps.guest != before.ps.guest) {
-      has_ps = true;
-      Bind(ps, after.ps.guest);
-    }
-    if (after.fvf != before.fvf) {
-      has_fvf = true;
-      fvf = after.fvf;
-    }
-    if (std::memcmp(&after.viewport, &before.viewport, sizeof viewport) != 0) {
-      has_viewport = true;
-      viewport = after.viewport;
-    }
-    if (std::memcmp(&after.scissor, &before.scissor, sizeof scissor) != 0) {
-      has_scissor = true;
-      scissor = after.scissor;
-    }
-    for (const auto& [index, matrix] : after.transforms) {
-      const auto old = before.transforms.find(index);
-      if (old == before.transforms.end() || old->second != matrix)
-        transforms[index] = matrix;
-    }
-    if (std::memcmp(&after.material, &before.material, sizeof material) != 0) {
-      has_material = true;
-      material = after.material;
-    }
-    for (const auto& [index, state] : after.lights) {
-      const auto old = before.lights.find(index);
-      if (old == before.lights.end() || old->second.enabled != state.enabled ||
-          std::memcmp(&old->second.light, &state.light, sizeof state.light) != 0)
-        lights[index] = state;
+    if (has_material) material = d.material;
+    for (auto& [index, state] : lights) {
+      const auto found = d.lights.find(index);
+      if (found == d.lights.end()) continue;
+      const uint8_t fields = light_fields[index];
+      if (fields & 1) state.light = found->second.light;
+      if (fields & 2) state.enabled = found->second.enabled;
     }
     for (uint32_t i = 0; i < std::size(clip_planes); ++i)
-      if (std::memcmp(after.clip_planes[i], before.clip_planes[i], sizeof clip_planes[i]) != 0) {
-        clip_mask |= uint16_t(1u << i);
-        std::memcpy(clip_planes[i], after.clip_planes[i], sizeof clip_planes[i]);
-      }
+      if (clip_mask & (1u << i))
+        std::memcpy(clip_planes[i], d.clip_planes[i], sizeof clip_planes[i]);
     for (uint32_t i = 0; i < std::size(vs_f); ++i)
-      if (std::memcmp(after.vs_f[i], before.vs_f[i], sizeof vs_f[i]) != 0) {
-        vs_f_mask[i >> 6] |= 1ull << (i & 63);
-        std::memcpy(vs_f[i], after.vs_f[i], sizeof vs_f[i]);
-      }
+      if (vs_f_mask[i >> 6] & (1ull << (i & 63)))
+        std::memcpy(vs_f[i], d.vs_f[i], sizeof vs_f[i]);
     for (uint32_t i = 0; i < std::size(ps_f); ++i)
-      if (std::memcmp(after.ps_f[i], before.ps_f[i], sizeof ps_f[i]) != 0) {
-        ps_f_mask[i >> 6] |= 1ull << (i & 63);
-        std::memcpy(ps_f[i], after.ps_f[i], sizeof ps_f[i]);
-      }
+      if (ps_f_mask[i >> 6] & (1ull << (i & 63)))
+        std::memcpy(ps_f[i], d.ps_f[i], sizeof ps_f[i]);
     for (uint32_t i = 0; i < std::size(vs_i); ++i)
-      if (std::memcmp(after.vs_i[i], before.vs_i[i], sizeof vs_i[i]) != 0) {
-        vs_i_mask |= uint16_t(1u << i);
-        std::memcpy(vs_i[i], after.vs_i[i], sizeof vs_i[i]);
-      }
+      if (vs_i_mask & (1u << i)) std::memcpy(vs_i[i], d.vs_i[i], sizeof vs_i[i]);
     for (uint32_t i = 0; i < std::size(ps_i); ++i)
-      if (std::memcmp(after.ps_i[i], before.ps_i[i], sizeof ps_i[i]) != 0) {
-        ps_i_mask |= uint16_t(1u << i);
-        std::memcpy(ps_i[i], after.ps_i[i], sizeof ps_i[i]);
-      }
+      if (ps_i_mask & (1u << i)) std::memcpy(ps_i[i], d.ps_i[i], sizeof ps_i[i]);
     for (uint32_t i = 0; i < std::size(vs_b); ++i)
-      if (after.vs_b[i] != before.vs_b[i]) {
-        vs_b_mask |= uint16_t(1u << i);
-        vs_b[i] = after.vs_b[i];
-      }
+      if (vs_b_mask & (1u << i)) vs_b[i] = d.vs_b[i];
     for (uint32_t i = 0; i < std::size(ps_b); ++i)
-      if (after.ps_b[i] != before.ps_b[i]) {
-        ps_b_mask |= uint16_t(1u << i);
-        ps_b[i] = after.ps_b[i];
-      }
-    after.Unbind();  // the snapshot's references; this block has its own
+      if (ps_b_mask & (1u << i)) ps_b[i] = d.ps_b[i];
   }
+
+  // ---- apply --------------------------------------------------------------
 
   void ApplyRecorded(Device& d) {
     for (uint32_t i = 0; i < 256; ++i)
@@ -685,17 +766,24 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     for (uint32_t i = 0; i < std::size(textures); ++i)
       if (texture_mask & (1u << i)) Bind(d.textures[i], textures[i].guest);
     for (uint32_t i = 0; i < std::size(streams); ++i) {
-      if (!(stream_mask & (1u << i))) continue;
-      Bind(d.streams[i].buffer, streams[i].buffer.guest);
-      d.streams[i].offset = streams[i].offset;
-      d.streams[i].stride = streams[i].stride;
-      d.streams[i].freq = streams[i].freq;
+      if (stream_mask & (1u << i)) {
+        Bind(d.streams[i].buffer, streams[i].buffer.guest);
+        d.streams[i].offset = streams[i].offset;
+        d.streams[i].stride = streams[i].stride;
+      }
+      if (stream_freq_mask & (1u << i)) d.streams[i].freq = streams[i].freq;
     }
     if (has_indices) Bind(d.indices, indices.guest);
-    if (has_decl) Bind(d.decl, decl.guest);
+    if (has_decl) {
+      Bind(d.decl, decl.guest);
+      d.fvf = 0;
+    }
     if (has_vs) Bind(d.vs, vs.guest);
     if (has_ps) Bind(d.ps, ps.guest);
-    if (has_fvf) d.fvf = fvf;
+    if (has_fvf) {
+      Bind(d.decl, 0);
+      d.fvf = fvf;
+    }
     if (has_viewport) d.viewport = viewport;
     if (has_scissor) d.scissor = scissor;
     for (const auto& [index, matrix] : transforms) d.transforms[index] = matrix;
@@ -704,9 +792,20 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
       d.gfx->SetMaterial(material);
     }
     for (const auto& [index, state] : lights) {
-      d.lights[index] = state;
-      d.gfx->SetLight(index, state.light);
-      d.gfx->LightEnable(index, state.enabled);
+      const uint8_t fields = light_fields[index];
+      if (fields & 2) {
+        auto [it, inserted] = d.lights.try_emplace(index);
+        if (inserted) {
+          it->second.light = DefaultLight();
+          d.gfx->SetLight(index, it->second.light);
+        }
+        it->second.enabled = state.enabled;
+        d.gfx->LightEnable(index, state.enabled);
+      }
+      if (fields & 1) {
+        d.lights[index].light = state.light;
+        d.gfx->SetLight(index, state.light);
+      }
     }
     for (uint32_t i = 0; i < std::size(clip_planes); ++i)
       if (clip_mask & (1u << i)) {
@@ -765,8 +864,8 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
           Pixel() ? std::span<const uint8_t>(pixel_states) : vertex_states;
       for (uint32_t state : states) d.rs.Set(state, rs[state]);
     }
+    if (Pixel() || Vertex()) d.SamplerStatesChanged();
     if (Pixel()) {
-      d.SamplerStatesChanged();
       ++d.ps_f_version;
       ++d.ps_ib_version;
     }
@@ -791,7 +890,56 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     if (!recorded || has_vs) Bind(vs, 0);
     if (!recorded || has_ps) Bind(ps, 0);
   }
+
+  ~StateBlock() override {
+    Unbind();
+    if (counted) {
+      if (Device* d = com::As<Device>(device))
+        if (d->state_blocks) --d->state_blocks;
+    }
+  }
 };
+
+void RecordTexture(Device& d, uint32_t sampler, uint32_t texture) {
+  if (d.recording) d.recording->RecordTexture(sampler, texture);
+}
+void RecordStreamSource(Device& d, uint32_t stream, uint32_t buffer,
+                        uint32_t offset, uint32_t stride) {
+  if (d.recording) d.recording->RecordStreamSource(stream, buffer, offset, stride);
+}
+void RecordStreamSourceFreq(Device& d, uint32_t stream, uint32_t freq) {
+  if (d.recording) d.recording->RecordStreamSourceFreq(stream, freq);
+}
+void RecordIndices(Device& d, uint32_t indices) {
+  if (d.recording) d.recording->RecordIndices(indices);
+}
+void RecordVertexDeclaration(Device& d, uint32_t decl) {
+  if (d.recording) d.recording->RecordVertexDeclaration(decl);
+}
+void RecordVertexShader(Device& d, uint32_t shader) {
+  if (d.recording) d.recording->RecordVertexShader(shader);
+}
+void RecordPixelShader(Device& d, uint32_t shader) {
+  if (d.recording) d.recording->RecordPixelShader(shader);
+}
+void RecordVertexFloatConstants(Device& d, uint32_t start, uint32_t count, const void* src) {
+  if (d.recording) d.recording->RecordVertexFloatConstants(start, count, src);
+}
+void RecordVertexIntConstants(Device& d, uint32_t start, uint32_t count, const void* src) {
+  if (d.recording) d.recording->RecordVertexIntConstants(start, count, src);
+}
+void RecordVertexBoolConstants(Device& d, uint32_t start, uint32_t count, const void* src) {
+  if (d.recording) d.recording->RecordVertexBoolConstants(start, count, src);
+}
+void RecordPixelFloatConstants(Device& d, uint32_t start, uint32_t count, const void* src) {
+  if (d.recording) d.recording->RecordPixelFloatConstants(start, count, src);
+}
+void RecordPixelIntConstants(Device& d, uint32_t start, uint32_t count, const void* src) {
+  if (d.recording) d.recording->RecordPixelIntConstants(start, count, src);
+}
+void RecordPixelBoolConstants(Device& d, uint32_t start, uint32_t count, const void* src) {
+  if (d.recording) d.recording->RecordPixelBoolConstants(start, count, src);
+}
 
 namespace {
 
@@ -1103,13 +1251,15 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::CreateStateBlock", D3DDev9_CreateStateB
   Device* d = Dev(c);
   const uint32_t type = Arg(c, 1);
   const uint32_t out = Arg(c, 2);
-  if (type < 1 || type > 3 || !out) return D3DERR_INVALIDCALL;
+  if (d->recording || type < 1 || type > 3 || !out) return D3DERR_INVALIDCALL;
   auto block = std::make_shared<StateBlock>();
   block->type = type;
   if (block->Vertex()) block->lights = d->lights;
   block->Capture(*d);
   block->device = Arg(c, 0);
   com::AddRef(block->device);
+  block->counted = true;
+  ++d->state_blocks;
   Wr32(out, com::Publish(block, StateBlockVtable()));
   return D3D_OK;
 }
@@ -1118,23 +1268,23 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::BeginStateBlock", D3DDev9_BeginStateBlo
   Device* d = Dev(c);
   if (d->recording) return D3DERR_INVALIDCALL;
   d->recording = std::make_shared<StateBlock>();
+  d->recording->recorded = true;
   d->recording->type = 1;
-  d->recording->Capture(*d);
   return D3D_OK;
 }
 
-// (ppStateBlock): the calls made since BeginStateBlock, as their net
-// change to the device.
+// (ppStateBlock): the calls made since BeginStateBlock. They did not change
+// the device; applying the block later does.
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::EndStateBlock", D3DDev9_EndStateBlock, 2) {
   Device* d = Dev(c);
   const uint32_t out = Arg(c, 1);
   if (!d->recording || !out) return D3DERR_INVALIDCALL;
-  auto block = std::make_shared<StateBlock>();
-  block->CaptureDiff(*d, *d->recording);
-  d->recording->Unbind();
+  std::shared_ptr<StateBlock> block = std::move(d->recording);
   d->recording.reset();
   block->device = Arg(c, 0);
   com::AddRef(block->device);
+  block->counted = true;
+  ++d->state_blocks;
   Wr32(out, com::Publish(block, StateBlockVtable()));
   return D3D_OK;
 }
@@ -1152,8 +1302,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::Release", D3DState9_Release, 1) {
   StateBlock* block = com::As<StateBlock>(self);
   if (block->refs > 1) return com::Release(self);
   const uint32_t device = block->device;
-  block->Unbind();
-  const uint32_t left = com::Release(self);
+  const uint32_t left = com::Release(self);  // ~StateBlock unbinds and uncounts
   ReleaseDevice(device, com::As<Device>(device));
   return left;
 }
@@ -1169,13 +1318,17 @@ HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::GetDevice", D3DState9_GetDevice, 2)
 
 HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::Capture", D3DState9_Capture, 1) {
   StateBlock* block = com::As<StateBlock>(Arg(c, 0));
-  block->Capture(*com::As<Device>(block->device));
+  Device* d = com::As<Device>(block->device);
+  if (d->recording) return D3DERR_INVALIDCALL;
+  block->Capture(*d, true);
   return D3D_OK;
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DStateBlock9::Apply", D3DState9_Apply, 1) {
   StateBlock* block = com::As<StateBlock>(Arg(c, 0));
-  block->Apply(*com::As<Device>(block->device));
+  Device* d = com::As<Device>(block->device);
+  if (d->recording) return D3DERR_INVALIDCALL;
+  block->Apply(*d);
   return D3D_OK;
 }
 
@@ -1257,6 +1410,9 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetNumberOfSwapChains", D3DDev9_GetNumb
 // (pPresentationParameters)
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Reset", D3DDev9_Reset, 2) {
   Device* d = Dev(c);
+  // Native D3D9 refuses Reset while a user state block exists (and while a
+  // block is being recorded); the application must release them first.
+  if (d->recording || d->state_blocks) return D3DERR_INVALIDCALL;
   const auto pp = *G<D3DPRESENT_PARAMETERS>(Arg(c, 1));
   if (pp.EnableAutoDepthStencil && pp.AutoDepthStencilFormat == D3DFMT_D32)
     return D3DERR_NOTAVAILABLE;
@@ -1269,6 +1425,26 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Reset", D3DDev9_Reset, 2) {
   std::memset(d->ss, 0, sizeof d->ss);
   std::memset(d->tss, 0, sizeof d->tss);
   InitDefaults(*d);
+  // Reset loses all state, not just the render states: matrices, clip
+  // planes, shader constants and the vertex format go back to defaults.
+  d->transforms.clear();
+  const float zero_plane[4] = {0, 0, 0, 0};
+  for (uint32_t i = 0; i < std::size(d->clip_planes); ++i) {
+    std::memcpy(d->clip_planes[i], zero_plane, sizeof zero_plane);
+    d->gfx->SetClipPlane(i, d->clip_planes[i]);
+  }
+  std::memset(d->vs_f, 0, sizeof d->vs_f);
+  std::memset(d->ps_f, 0, sizeof d->ps_f);
+  std::memset(d->vs_i, 0, sizeof d->vs_i);
+  std::memset(d->ps_i, 0, sizeof d->ps_i);
+  std::memset(d->vs_b, 0, sizeof d->vs_b);
+  std::memset(d->ps_b, 0, sizeof d->ps_b);
+  ++d->vs_f_version;
+  ++d->ps_f_version;
+  ++d->vs_ib_version;
+  ++d->ps_ib_version;
+  d->fvf = 0;
+  d->software_vp = 0;
   BindTargets(*d);
   std::fprintf(stderr, "d3d9: Reset %ux%u %s\n", d->pp.BackBufferWidth,
                d->pp.BackBufferHeight, d->pp.Windowed ? "windowed" : "fullscreen");
@@ -1463,9 +1639,15 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::Clear", D3DDev9_Clear, 7) {
 
 // (State, Matrix*)
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetTransform", D3DDev9_SetTransform, 3) {
+  Device* d = Dev(c);
+  if (!Arg(c, 2)) return D3DERR_INVALIDCALL;
   std::array<float, 16> m;
   std::memcpy(m.data(), GPtr(Arg(c, 2)), sizeof m);
-  Dev(c)->transforms[Arg(c, 1)] = m;
+  if (d->recording) {
+    d->recording->RecordTransform(Arg(c, 1), m);
+    return D3D_OK;
+  }
+  d->transforms[Arg(c, 1)] = m;
   return D3D_OK;
 }
 
@@ -1475,6 +1657,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetClipPlane", D3DDev9_SetClipPlane, 3)
   Device* d = Dev(c);
   const uint32_t i = Arg(c, 1);
   if (i >= 6 || !Arg(c, 2)) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    d->recording->RecordClipPlane(i, G<float>(Arg(c, 2)));
+    return D3D_OK;
+  }
   std::memcpy(d->clip_planes[i], GPtr(Arg(c, 2)), sizeof d->clip_planes[i]);
   d->gfx->SetClipPlane(i, d->clip_planes[i]);
   return D3D_OK;
@@ -1501,7 +1687,14 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetTransform", D3DDev9_GetTransform, 3)
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetViewport", D3DDev9_SetViewport, 2) {
-  Dev(c)->viewport = *G<D3DVIEWPORT9>(Arg(c, 1));
+  Device* d = Dev(c);
+  if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
+  const guest::D3DVIEWPORT9 viewport = *G<guest::D3DVIEWPORT9>(Arg(c, 1));
+  if (d->recording) {
+    d->recording->RecordViewport(viewport);
+    return D3D_OK;
+  }
+  d->viewport = viewport;
   return D3D_OK;
 }
 
@@ -1514,7 +1707,13 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetMaterial", D3DDev9_SetMaterial, 2) {
   static_assert(sizeof(gfx::Material) == 68);
   Device* d = Dev(c);
   if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
-  std::memcpy(&d->material, GPtr(Arg(c, 1)), sizeof d->material);
+  gfx::Material material;
+  std::memcpy(&material, GPtr(Arg(c, 1)), sizeof material);
+  if (d->recording) {
+    d->recording->RecordMaterial(material);
+    return D3D_OK;
+  }
+  d->material = material;
   d->gfx->SetMaterial(d->material);
   return D3D_OK;
 }
@@ -1534,6 +1733,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetLight", D3DDev9_SetLight, 3) {
   std::memcpy(&light, GPtr(Arg(c, 2)), sizeof light);
   if (light.type < 1 || light.type > 3) return D3DERR_INVALIDCALL;
   const uint32_t index = Arg(c, 1);
+  if (d->recording) {
+    d->recording->RecordLight(index, light);
+    return D3D_OK;
+  }
   d->lights[index].light = light;
   d->gfx->SetLight(index, light);
   return D3D_OK;
@@ -1551,14 +1754,15 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::LightEnable", D3DDev9_LightEnable, 3) {
   Device* d = Dev(c);
   const uint32_t index = Arg(c, 1);
   const bool enabled = Arg(c, 2) != 0;
+  if (d->recording) {
+    d->recording->RecordLightEnable(index, enabled);
+    return D3D_OK;
+  }
   auto [it, inserted] = d->lights.try_emplace(index);
   if (inserted) {
     // D3D9 initializes an undefined index to a white directional light.
-    gfx::Light& light = it->second.light;
-    light.type = 3;
-    light.diffuse = {1, 1, 1, 0};
-    light.direction[2] = 1;
-    d->gfx->SetLight(index, light);
+    it->second.light = DefaultLight();
+    d->gfx->SetLight(index, it->second.light);
   }
   it->second.enabled = enabled;
   d->gfx->LightEnable(index, enabled);
@@ -1576,7 +1780,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetLightEnable", D3DDev9_GetLightEnable
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetRenderState", D3DDev9_SetRenderState, 3) {
   uint32_t s = Arg(c, 1);
   if (s >= 256) return D3DERR_INVALIDCALL;
-  Dev(c)->rs.Set(s, Arg(c, 2));
+  Device* d = Dev(c);
+  if (d->recording) {
+    d->recording->RecordRenderState(s, Arg(c, 2));
+    return D3D_OK;
+  }
+  d->rs.Set(s, Arg(c, 2));
   return D3D_OK;
 }
 
@@ -1591,7 +1800,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetSamplerState", D3DDev9_SetSamplerSta
   int s = SamplerIndex(Arg(c, 1));
   uint32_t t = Arg(c, 2);
   if (s < 0 || t >= 14) return D3DERR_INVALIDCALL;
-  Dev(c)->SetSamplerState(uint32_t(s), t, Arg(c, 3));
+  Device* d = Dev(c);
+  if (d->recording) {
+    d->recording->RecordSamplerState(uint32_t(s), t, Arg(c, 3));
+    return D3D_OK;
+  }
+  d->SetSamplerState(uint32_t(s), t, Arg(c, 3));
   return D3D_OK;
 }
 
@@ -1606,7 +1820,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetSamplerState", D3DDev9_GetSamplerSta
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetTextureStageState", D3DDev9_SetTextureStageState, 4) {
   uint32_t s = Arg(c, 1), t = Arg(c, 2);
   if (s >= 8 || t >= 33) return D3DERR_INVALIDCALL;
-  Dev(c)->tss[s][t] = Arg(c, 3);
+  Device* d = Dev(c);
+  if (d->recording) {
+    d->recording->RecordTextureStageState(s, t, Arg(c, 3));
+    return D3D_OK;
+  }
+  d->tss[s][t] = Arg(c, 3);
   return D3D_OK;
 }
 
@@ -1618,7 +1837,14 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetTextureStageState", D3DDev9_GetTextu
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetScissorRect", D3DDev9_SetScissorRect, 2) {
-  Dev(c)->scissor = *G<D3DRECT>(Arg(c, 1));
+  Device* d = Dev(c);
+  if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
+  const guest::D3DRECT scissor = *G<guest::D3DRECT>(Arg(c, 1));
+  if (d->recording) {
+    d->recording->RecordScissor(scissor);
+    return D3D_OK;
+  }
+  d->scissor = scissor;
   return D3D_OK;
 }
 
@@ -1637,8 +1863,13 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetSoftwareVertexProcessing", D3DDev9_G
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetFVF", D3DDev9_SetFVF, 2) {
-  Bind(Dev(c)->decl, 0);
-  Dev(c)->fvf = Arg(c, 1);
+  Device* d = Dev(c);
+  if (d->recording) {
+    d->recording->RecordFVF(Arg(c, 1));
+    return D3D_OK;
+  }
+  Bind(d->decl, 0);
+  d->fvf = Arg(c, 1);
   return D3D_OK;
 }
 

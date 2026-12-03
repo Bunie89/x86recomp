@@ -21,6 +21,8 @@ static int CompileVertexShader(const char* source, unsigned int length,
                                IDirect3DDevice9* device, IDirect3DVertexShader9** out);
 static int CompilePixelShader(const char* source, unsigned int length,
                               IDirect3DDevice9* device, IDirect3DPixelShader9** out);
+static void TestResetClearsState(IDirect3DDevice9* device, HWND window);
+static void TestStreamStateBlocks(IDirect3DDevice9* device);
 
 static void TestMaterialAndLights(IDirect3DDevice9* device) {
   D3DMATERIAL9 material = {0}, actual;
@@ -148,6 +150,481 @@ static void TestRecordedStateBlock(IDirect3DDevice9* device) {
   IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0);
   IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0);
   IDirect3DStateBlock9_Release(block);
+}
+
+// Recording tracks the successful state-setting calls; it never changes the
+// live device, records equal-value assignments, and keeps the last value of
+// a state set more than once.
+static void TestRecordingSemantics(IDirect3DDevice9* device) {
+  IDirect3DStateBlock9 *block = 0, *other = 0;
+  IDirect3DTexture9* texture = 0;
+  IDirect3DBaseTexture9* bound = 0;
+  DWORD value = 0;
+  if (FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, 0)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 11)))
+    ExitProcess(120);
+  if (FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound))) ExitProcess(130);
+  if (!bound) ExitProcess(131);
+  if ((IDirect3DTexture9*)bound != texture) ExitProcess(132);
+  IDirect3DBaseTexture9_Release(bound);
+  bound = 0;
+  // A record call must leave the live device unchanged, even when it assigns
+  // the value already there.
+  if (FAILED(IDirect3DDevice9_BeginStateBlock(device))) ExitProcess(123);
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 11)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)))
+    ExitProcess(124);
+  if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 11)
+    ExitProcess(125);
+  if (FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound))) ExitProcess(133);
+  if (!bound) ExitProcess(134);
+  if ((IDirect3DTexture9*)bound != texture) ExitProcess(135);
+  if (bound) IDirect3DBaseTexture9_Release(bound);
+  bound = 0;
+  if (FAILED(IDirect3DDevice9_EndStateBlock(device, &block))) ExitProcess(127);
+  if (FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 11)
+    ExitProcess(128);
+  if (FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) ||
+      (IDirect3DTexture9*)bound != texture)
+    ExitProcess(129);
+  if (bound) IDirect3DBaseTexture9_Release(bound);
+  bound = 0;
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 12)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 11 ||
+      FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) ||
+      (IDirect3DTexture9*)bound != texture)
+    ExitProcess(97);
+  if (bound) IDirect3DBaseTexture9_Release(bound);
+  bound = 0;
+  IDirect3DStateBlock9_Release(block);
+
+  // Set-and-undo still records the state: native D3D9 keeps the last value
+  // assigned during recording, not a before/after difference.
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 20)) ||
+      FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 21)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 20)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 22)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 20)
+    ExitProcess(98);
+  IDirect3DStateBlock9_Release(block);
+
+  // An empty recorded block applies nothing.
+  if (FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 23)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 23)
+    ExitProcess(99);
+  IDirect3DStateBlock9_Release(block);
+
+  // Capture refreshes a recorded block's own states and keeps its mask.
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x30)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CW)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x1111)) ||
+      FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x31)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x40)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CCW)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x2222)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x41)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x3333)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 0x40 ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_CULLMODE, &value)) ||
+      value != D3DCULL_NONE ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_AMBIENT, &value)) ||
+      value != 0x3333)
+    ExitProcess(111);
+  IDirect3DStateBlock9_Release(block);
+
+  // Methods outside the recordable set run normally during recording; the
+  // state-block lifecycle calls that would interfere are rejected.
+  if (FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &other)))
+    ExitProcess(99);
+  if (FAILED(IDirect3DDevice9_BeginStateBlock(device)))
+    ExitProcess(99);
+  if (IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &block) !=
+          D3DERR_INVALIDCALL ||
+      IDirect3DStateBlock9_Apply(other) != D3DERR_INVALIDCALL ||
+      IDirect3DStateBlock9_Capture(other) != D3DERR_INVALIDCALL)
+    ExitProcess(99);
+  if (FAILED(IDirect3DDevice9_EndStateBlock(device, &block)))
+    ExitProcess(99);
+  IDirect3DStateBlock9_Release(block);
+  IDirect3DStateBlock9_Release(other);
+
+  IDirect3DDevice9_SetTexture(device, 0, 0);
+  IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0);
+  IDirect3DTexture9_Release(texture);
+}
+
+// Capture refreshes only the states already in a block. A predefined block
+// keeps its type and light inventory, and lights created after it do not
+// join it.
+static void TestCaptureMasksAndLights(IDirect3DDevice9* device) {
+  IDirect3DStateBlock9* block = 0;
+  IDirect3DTexture9 *first = 0, *second = 0;
+  IDirect3DBaseTexture9* bound = 0;
+  DWORD value = 0, fvf = 0;
+  D3DLIGHT9 light = {0}, actual;
+  BOOL enabled = FALSE;
+
+  if (FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &first, 0)) ||
+      FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &second, 0)))
+    ExitProcess(100);
+
+  // ALL: Capture updates both pixel and vertex values, and the block stays
+  // an all-state block.
+  if (FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)first)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x51)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &block)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)second)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x52)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0x53)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZB1)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) ||
+      (IDirect3DTexture9*)bound != second ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 0x52 ||
+      FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || fvf != D3DFVF_XYZRHW)
+    ExitProcess(100);
+  IDirect3DBaseTexture9_Release(bound);
+  bound = 0;
+  IDirect3DStateBlock9_Release(block);
+
+  // PIXEL: Capture updates pixel values only; vertex state and the light
+  // inventory are not part of the block.
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 5)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CW)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_PIXELSTATE, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 6)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CCW)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 7)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZB1)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 6 ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_CULLMODE, &value)) ||
+      value != D3DCULL_NONE ||
+      FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || fvf != D3DFVF_XYZB1)
+    ExitProcess(101);
+  IDirect3DStateBlock9_Release(block);
+
+  // VERTEX: Capture updates vertex values only.
+  if (FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CW)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 9)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_VERTEXSTATE, &block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CCW)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 10)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZB1)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 11)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_CULLMODE, &value)) ||
+      value != D3DCULL_CCW ||
+      FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || fvf != D3DFVF_XYZRHW ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 11)
+    ExitProcess(102);
+  IDirect3DStateBlock9_Release(block);
+
+  // A vertex block keeps the lights it was created with. A light created
+  // after the block is not captured, and Capture still updates the original
+  // ones.
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.r = 0.25f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 0, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 0, TRUE)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_VERTEXSTATE, &block)))
+    ExitProcess(103);
+  light.Type = D3DLIGHT_SPOT;
+  light.Diffuse.b = 0.75f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 2, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 2, TRUE)))
+    ExitProcess(103);
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.r = 0.35f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 0, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 0, FALSE)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)))
+    ExitProcess(103);
+  light.Type = D3DLIGHT_DIRECTIONAL;
+  light.Diffuse.r = 0.9f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 0, &light)) ||
+      FAILED(IDirect3DDevice9_SetLight(device, 2, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 0, TRUE)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 2, FALSE)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetLight(device, 0, &actual)) ||
+      actual.Type != D3DLIGHT_POINT || actual.Diffuse.r != 0.35f ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 0, &enabled)) || enabled ||
+      FAILED(IDirect3DDevice9_GetLight(device, 2, &actual)) ||
+      actual.Type != D3DLIGHT_DIRECTIONAL || actual.Diffuse.r != 0.9f ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 2, &enabled)) || enabled)
+    ExitProcess(103);
+  IDirect3DStateBlock9_Release(block);
+
+  // A light index the block never had is not added by Capture.
+  if (FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_VERTEXSTATE, &block)))
+    ExitProcess(104);
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.r = 0.6f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 7, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 7, TRUE)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)))
+    ExitProcess(104);
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.r = 0.7f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 7, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 7, FALSE)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetLight(device, 7, &actual)) ||
+      actual.Diffuse.r != 0.7f ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 7, &enabled)) || enabled)
+    ExitProcess(104);
+  IDirect3DStateBlock9_Release(block);
+
+  // SetLight and LightEnable are recorded as separate fields: applying one
+  // does not overwrite the other.
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.r = 0.4f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 3, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 3, TRUE)) ||
+      FAILED(IDirect3DDevice9_BeginStateBlock(device)))
+    ExitProcess(112);
+  light.Diffuse.r = 0.5f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 3, &light)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)))
+    ExitProcess(112);
+  light.Type = D3DLIGHT_DIRECTIONAL;
+  light.Diffuse.r = 0.9f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 3, &light)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetLight(device, 3, &actual)) ||
+      actual.Type != D3DLIGHT_POINT || actual.Diffuse.r != 0.5f ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 3, &enabled)) || !enabled)
+    ExitProcess(112);
+  IDirect3DStateBlock9_Release(block);
+
+  if (FAILED(IDirect3DDevice9_BeginStateBlock(device)))
+    ExitProcess(112);
+  if (FAILED(IDirect3DDevice9_LightEnable(device, 3, FALSE)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)))
+    ExitProcess(112);
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.r = 0.9f;
+  if (FAILED(IDirect3DDevice9_SetLight(device, 3, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 3, TRUE)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 3, &enabled)) || enabled ||
+      FAILED(IDirect3DDevice9_GetLight(device, 3, &actual)) ||
+      actual.Type != D3DLIGHT_POINT || actual.Diffuse.r != 0.9f)
+    ExitProcess(112);
+  IDirect3DStateBlock9_Release(block);
+  IDirect3DDevice9_LightEnable(device, 3, FALSE);
+
+  IDirect3DDevice9_LightEnable(device, 0, FALSE);
+  IDirect3DDevice9_LightEnable(device, 2, FALSE);
+  IDirect3DDevice9_LightEnable(device, 7, FALSE);
+  IDirect3DDevice9_SetTexture(device, 0, 0);
+  IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0);
+  IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
+  IDirect3DDevice9_SetFVF(device, 0);
+  IDirect3DTexture9_Release(first);
+  IDirect3DTexture9_Release(second);
+}
+
+// A live state block (or an active recording) makes Reset fail, as native
+// D3D9 requires all user state blocks to be released first. A block holds
+// references to its captured resources and to its device until released.
+static void TestStateBlockLifetime(IDirect3DDevice9* device) {
+  IDirect3DStateBlock9 *block = 0, *recorded = 0;
+  IDirect3DTexture9* texture = 0;
+  D3DPRESENT_PARAMETERS pp = {0};
+  ULONG base_refs, texture_refs, device_refs, device_base;
+
+  if (FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &block)))
+    ExitProcess(105);
+  if (IDirect3DDevice9_Reset(device, &pp) != D3DERR_INVALIDCALL)
+    ExitProcess(105);
+  IDirect3DStateBlock9_Release(block);
+  if (FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      IDirect3DDevice9_Reset(device, &pp) != D3DERR_INVALIDCALL)
+    ExitProcess(105);
+  if (FAILED(IDirect3DDevice9_EndStateBlock(device, &recorded)))
+    ExitProcess(105);
+  IDirect3DStateBlock9_Release(recorded);
+
+  if (FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, 0)))
+    ExitProcess(106);
+  base_refs = IDirect3DTexture9_AddRef(texture);
+  IDirect3DTexture9_Release(texture);
+  device_base = IDirect3DDevice9_AddRef(device);
+  IDirect3DDevice9_Release(device);
+  if (FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)))
+    ExitProcess(106);
+  if (FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &block)))
+    ExitProcess(106);
+  texture_refs = IDirect3DTexture9_AddRef(texture);
+  IDirect3DTexture9_Release(texture);
+  if (texture_refs != base_refs + 2) ExitProcess(106);  // device, block
+  device_refs = IDirect3DDevice9_AddRef(device);
+  IDirect3DDevice9_Release(device);
+  if (device_refs != device_base + 1) ExitProcess(106);
+  if (FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)))
+    ExitProcess(106);
+  texture_refs = IDirect3DTexture9_AddRef(texture);
+  IDirect3DTexture9_Release(texture);
+  if (texture_refs != base_refs + 1) ExitProcess(106);  // block
+  IDirect3DStateBlock9_Release(block);
+  texture_refs = IDirect3DTexture9_AddRef(texture);
+  IDirect3DTexture9_Release(texture);
+  if (texture_refs != base_refs) ExitProcess(106);
+  device_refs = IDirect3DDevice9_AddRef(device);
+  IDirect3DDevice9_Release(device);
+  if (device_refs != device_base) ExitProcess(106);
+  IDirect3DTexture9_Release(texture);
+}
+
+// Custom blocks restore shader, sampler and constant state; recorded blocks
+// restore the objects and state values their calls named.
+static void TestShaderAndSamplerStateBlocks(IDirect3DDevice9* device) {
+  IDirect3DStateBlock9* block = 0;
+  IDirect3DVertexShader9* vs = 0;
+  IDirect3DPixelShader9* ps = 0;
+  IDirect3DTexture9* texture = 0;
+  IDirect3DBaseTexture9* bound = 0;
+  static const char kVs[] =
+      "float4 main(float4 p : POSITION) : POSITION { return p; }";
+  static const char kPs[] =
+      "float4 main() : COLOR { return 1; }";
+  float constants[4] = {1, 2, 3, 4}, value[4] = {0};
+  DWORD state = 0, fvf = 0;
+
+  if (CompileVertexShader(kVs, sizeof kVs - 1, device, &vs) ||
+      CompilePixelShader(kPs, sizeof kPs - 1, device, &ps) ||
+      FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, 0)))
+    ExitProcess(107);
+
+  // PIXEL captures the pixel shader, every sampler (including the vertex
+  // samplers) and pixel constants, but not texture bindings.
+  if (FAILED(IDirect3DDevice9_SetPixelShader(device, ps)) ||
+      FAILED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT)) ||
+      FAILED(IDirect3DDevice9_SetSamplerState(device, 257, D3DSAMP_MINFILTER, D3DTEXF_POINT)) ||
+      FAILED(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_ADD)) ||
+      FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, 2, constants, 1)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_PIXELSTATE, &block)) ||
+      FAILED(IDirect3DDevice9_SetPixelShader(device, 0)) ||
+      FAILED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR)) ||
+      FAILED(IDirect3DDevice9_SetSamplerState(device, 257, D3DSAMP_MINFILTER, D3DTEXF_LINEAR)) ||
+      FAILED(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE)) ||
+      (constants[0] = 9, FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, 2, constants, 1))) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetPixelShader(device, &ps)) || !ps ||
+      FAILED(IDirect3DDevice9_GetSamplerState(device, 0, D3DSAMP_MINFILTER, &state)) ||
+      state != D3DTEXF_POINT ||
+      FAILED(IDirect3DDevice9_GetSamplerState(device, 257, D3DSAMP_MINFILTER, &state)) ||
+      state != D3DTEXF_POINT ||
+      FAILED(IDirect3DDevice9_GetTextureStageState(device, 0, D3DTSS_COLOROP, &state)) ||
+      state != D3DTOP_ADD ||
+      FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, 2, value, 1)) ||
+      value[0] != 1.0f ||
+      FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) || bound)
+    ExitProcess(108);
+  IDirect3DPixelShader9_Release(ps);  // GetPixelShader's reference
+  IDirect3DStateBlock9_Release(block);
+
+  // VERTEX captures the vertex shader, FVF and vertex constants.
+  if (FAILED(IDirect3DDevice9_SetVertexShader(device, vs)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ)) ||
+      (constants[0] = 1, FAILED(IDirect3DDevice9_SetVertexShaderConstantF(device, 2, constants, 1))) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_VERTEXSTATE, &block)) ||
+      FAILED(IDirect3DDevice9_SetVertexShader(device, 0)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW)) ||
+      (constants[0] = 9, FAILED(IDirect3DDevice9_SetVertexShaderConstantF(device, 2, constants, 1))) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetVertexShader(device, &vs)) || !vs ||
+      FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || fvf != D3DFVF_XYZ ||
+      FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, 2, value, 1)) ||
+      value[0] != 1.0f)
+    ExitProcess(109);
+  IDirect3DVertexShader9_Release(vs);  // GetVertexShader's reference
+  IDirect3DStateBlock9_Release(block);
+
+  // A recorded block stores the successful Set* calls: objects, sampler and
+  // texture-stage state, and constants.
+  if (FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_SetPixelShader(device, ps)) ||
+      FAILED(IDirect3DDevice9_SetVertexShader(device, vs)) ||
+      FAILED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT)) ||
+      FAILED(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_ADD)) ||
+      (constants[0] = 1, FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, 2, constants, 1))) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)) ||
+      FAILED(IDirect3DDevice9_SetPixelShader(device, 0)) ||
+      FAILED(IDirect3DDevice9_SetVertexShader(device, 0)) ||
+      FAILED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR)) ||
+      FAILED(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE)) ||
+      (constants[0] = 9, FAILED(IDirect3DDevice9_SetPixelShaderConstantF(device, 2, constants, 1))) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetPixelShader(device, &ps)) || !ps ||
+      FAILED(IDirect3DDevice9_GetVertexShader(device, &vs)) || !vs ||
+      FAILED(IDirect3DDevice9_GetSamplerState(device, 0, D3DSAMP_MINFILTER, &state)) ||
+      state != D3DTEXF_POINT ||
+      FAILED(IDirect3DDevice9_GetTextureStageState(device, 0, D3DTSS_COLOROP, &state)) ||
+      state != D3DTOP_ADD ||
+      FAILED(IDirect3DDevice9_GetPixelShaderConstantF(device, 2, value, 1)) ||
+      value[0] != 1.0f ||
+      FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) ||
+      (IDirect3DTexture9*)bound != texture)
+    ExitProcess(110);
+  if (bound) IDirect3DBaseTexture9_Release(bound);
+  IDirect3DPixelShader9_Release(ps);   // GetPixelShader's reference
+  IDirect3DVertexShader9_Release(vs);  // GetVertexShader's reference
+  IDirect3DStateBlock9_Release(block);
+
+  IDirect3DDevice9_SetTexture(device, 0, 0);
+  IDirect3DDevice9_SetPixelShader(device, 0);
+  IDirect3DDevice9_SetVertexShader(device, 0);
+  IDirect3DDevice9_SetFVF(device, 0);
+  IDirect3DTexture9_Release(texture);
+  IDirect3DVertexShader9_Release(vs);
+  IDirect3DPixelShader9_Release(ps);
 }
 
 static void TestStateBlock(IDirect3DDevice9* device) {
@@ -605,6 +1082,11 @@ void entry(void) {
   TestLitDraw(device);
   TestStateBlock(device);
   TestRecordedStateBlock(device);
+  TestRecordingSemantics(device);
+  TestCaptureMasksAndLights(device);
+  TestStateBlockLifetime(device);
+  TestShaderAndSamplerStateBlocks(device);
+  TestStreamStateBlocks(device);
   TestMalformedDds(device);
   TestReadback(device);
   TestUpdateTexture(device);
@@ -778,7 +1260,128 @@ void entry(void) {
   device->lpVtbl->EndScene(device);
   device->lpVtbl->Present(device, 0, 0, 0, 0);
 
+  TestResetClearsState(device, window);
+
   ExitThread(42);
+}
+
+// State blocks keep the stream offset they captured; Capture refreshes the
+// buffer, stride and frequency only, as native D3D9 does.
+static void TestStreamStateBlocks(IDirect3DDevice9* device) {
+  IDirect3DVertexBuffer9 *first = 0, *second = 0, *got = 0;
+  IDirect3DStateBlock9* block = 0;
+  UINT offset = 0, stride = 0, freq = 0;
+  if (FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 64, 0, D3DFVF_XYZ,
+          D3DPOOL_MANAGED, &first, 0)) ||
+      FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 64, 0, D3DFVF_XYZ,
+          D3DPOOL_MANAGED, &second, 0)))
+    ExitProcess(114);
+
+  if (FAILED(IDirect3DDevice9_SetStreamSource(device, 0, first, 4, 20)) ||
+      FAILED(IDirect3DDevice9_SetStreamSourceFreq(device, 0, 2)) ||
+      FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &block)) ||
+      FAILED(IDirect3DDevice9_SetStreamSource(device, 0, second, 8, 24)) ||
+      FAILED(IDirect3DDevice9_SetStreamSourceFreq(device, 0, 3)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetStreamSource(device, 0, second, 12, 28)) ||
+      FAILED(IDirect3DDevice9_SetStreamSourceFreq(device, 0, 4)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetStreamSource(device, 0, &got, &offset, &stride)) ||
+      got != second || offset != 4 || stride != 24 ||
+      FAILED(IDirect3DDevice9_GetStreamSourceFreq(device, 0, &freq)) || freq != 3)
+    ExitProcess(114);
+  if (got) IDirect3DVertexBuffer9_Release(got);
+  got = 0;
+  IDirect3DStateBlock9_Release(block);
+
+  if (FAILED(IDirect3DDevice9_SetStreamSource(device, 0, first, 4, 20)) ||
+      FAILED(IDirect3DDevice9_SetStreamSourceFreq(device, 0, 2)) ||
+      FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_SetStreamSource(device, 0, second, 8, 24)) ||
+      FAILED(IDirect3DDevice9_SetStreamSourceFreq(device, 0, 3)) ||
+      FAILED(IDirect3DDevice9_EndStateBlock(device, &block)) ||
+      FAILED(IDirect3DStateBlock9_Capture(block)) ||
+      FAILED(IDirect3DDevice9_SetStreamSource(device, 0, second, 12, 28)) ||
+      FAILED(IDirect3DDevice9_SetStreamSourceFreq(device, 0, 4)) ||
+      FAILED(IDirect3DStateBlock9_Apply(block)) ||
+      FAILED(IDirect3DDevice9_GetStreamSource(device, 0, &got, &offset, &stride)) ||
+      got != first || offset != 8 || stride != 20 ||
+      FAILED(IDirect3DDevice9_GetStreamSourceFreq(device, 0, &freq)) || freq != 2)
+    ExitProcess(114);
+  if (got) IDirect3DVertexBuffer9_Release(got);
+  IDirect3DStateBlock9_Release(block);
+  IDirect3DDevice9_SetStreamSource(device, 0, 0, 0, 0);
+  IDirect3DDevice9_SetStreamSourceFreq(device, 0, 1);
+  IDirect3DVertexBuffer9_Release(first);
+  IDirect3DVertexBuffer9_Release(second);
+}
+
+// A successful Reset needs every user state block released first. It then
+// clears all device state, not just the render states.
+static void TestResetClearsState(IDirect3DDevice9* device, HWND window) {
+  D3DPRESENT_PARAMETERS pp = {0};
+  IDirect3DTexture9* texture = 0;
+  IDirect3DBaseTexture9* bound = 0;
+  D3DMATRIX transform;
+  D3DMATERIAL9 material;
+  D3DLIGHT9 light;
+  D3DVIEWPORT9 viewport;
+  float plane[4] = {1, 2, 3, 4};
+  float constants[4] = {5, 6, 7, 8}, values[4] = {0};
+  DWORD value = 0, fvf = 0;
+  BOOL enabled = FALSE;
+
+  pp.Windowed = TRUE;
+  pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+  pp.BackBufferWidth = 64;
+  pp.BackBufferHeight = 64;
+  pp.BackBufferCount = 1;
+  pp.hDeviceWindow = window;
+  pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+  memset(&transform, 0, sizeof transform);
+  transform.m[0][0] = 5.0f;
+  transform.m[1][1] = 6.0f;
+  transform.m[2][2] = 7.0f;
+  transform.m[3][3] = 8.0f;
+  memset(&material, 0, sizeof material);
+  material.Diffuse.r = 0.5f;
+  memset(&light, 0, sizeof light);
+  light.Type = D3DLIGHT_POINT;
+  light.Diffuse.g = 0.5f;
+  if (FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
+          D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, 0)) ||
+      FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)) ||
+      FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 77)) ||
+      FAILED(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ)) ||
+      FAILED(IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &transform)) ||
+      FAILED(IDirect3DDevice9_SetMaterial(device, &material)) ||
+      FAILED(IDirect3DDevice9_SetLight(device, 0, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 0, TRUE)) ||
+      FAILED(IDirect3DDevice9_SetClipPlane(device, 0, plane)) ||
+      FAILED(IDirect3DDevice9_SetVertexShaderConstantF(device, 0, constants, 1)) ||
+      FAILED(IDirect3DDevice9_Reset(device, &pp)))
+    ExitProcess(113);
+  if (FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) || bound ||
+      FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) ||
+      value != 0 ||
+      FAILED(IDirect3DDevice9_GetFVF(device, &fvf)) || fvf != 0 ||
+      FAILED(IDirect3DDevice9_GetTransform(device, D3DTS_WORLD, &transform)) ||
+      transform.m[0][0] != 1.0f || transform.m[1][1] != 1.0f ||
+      transform.m[2][2] != 1.0f || transform.m[3][3] != 1.0f ||
+      FAILED(IDirect3DDevice9_GetMaterial(device, &material)) ||
+      material.Diffuse.r != 0.0f ||
+      IDirect3DDevice9_GetLight(device, 0, &light) != D3DERR_INVALIDCALL ||
+      IDirect3DDevice9_GetLightEnable(device, 0, &enabled) != D3DERR_INVALIDCALL ||
+      FAILED(IDirect3DDevice9_GetClipPlane(device, 0, plane)) ||
+      plane[0] != 0.0f || plane[1] != 0.0f || plane[2] != 0.0f || plane[3] != 0.0f ||
+      FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, 0, values, 1)) ||
+      values[0] != 0.0f ||
+      FAILED(IDirect3DDevice9_GetViewport(device, &viewport)) ||
+      viewport.X != 0 || viewport.Y != 0 || viewport.Width != 64 ||
+      viewport.Height != 64)
+    ExitProcess(113);
+  IDirect3DTexture9_Release(texture);
 }
 
 static int CompileVertexShader(const char* source, unsigned int length,

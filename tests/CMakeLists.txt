@@ -1,6 +1,17 @@
 # Dev-only tests; nothing here ships. The EXE-derived oracle tests are
 # added by the game project (recomp_add_lift_tests).
 
+# Native D3D9 oracle: compares the state-block semantics against the system
+# d3d9.dll. It needs a display and a GPU, so it is opt-in rather than part of
+# the headless CI run.
+option(RECOMP_NATIVE_D3D9_TESTS "Build and run the native D3D9 oracle" OFF)
+if(WIN32 AND RECOMP_NATIVE_D3D9_TESTS)
+  add_executable(native_d3d9_stateblock_oracle native/d3d9_stateblock_oracle.c)
+  target_link_libraries(native_d3d9_stateblock_oracle PRIVATE d3d9 d3dx9 user32 gdi32)
+  add_test(NAME native_d3d9_stateblock_oracle COMMAND native_d3d9_stateblock_oracle)
+  set_tests_properties(native_d3d9_stateblock_oracle PROPERTIES TIMEOUT 30)
+endif()
+
 # x87_test runs the host CPU's own x87 (inline asm) next to the model from
 # the same state and compares the results, so it can only exist on x86-64.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")

@@ -1219,7 +1219,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetTexture", D3DDev9_SetTexture, 3) {
   if (s < 0) return D3DERR_INVALIDCALL;
   const Texture* t = com::As<Texture>(Arg(c, 2));
   if (t && t->format == D3DFMT_NULL) return D3DERR_INVALIDCALL;
-  Bind(Dev(c)->textures[s], Arg(c, 2));
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordTexture(*d, uint32_t(s), Arg(c, 2));
+    return D3D_OK;
+  }
+  Bind(d->textures[s], Arg(c, 2));
   return D3D_OK;
 }
 
@@ -1236,7 +1241,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetTexture", D3DDev9_GetTexture, 3) {
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetStreamSource", D3DDev9_SetStreamSource, 5) {
   uint32_t n = Arg(c, 1);
   if (n >= 16) return D3DERR_INVALIDCALL;
-  Device::Stream& s = Dev(c)->streams[n];
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordStreamSource(*d, n, Arg(c, 2), Arg(c, 3), Arg(c, 4));
+    return D3D_OK;
+  }
+  Device::Stream& s = d->streams[n];
   Bind(s.buffer, Arg(c, 2));
   s.offset = Arg(c, 3);
   s.stride = Arg(c, 4);
@@ -1257,7 +1267,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetStreamSource", D3DDev9_GetStreamSour
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetStreamSourceFreq", D3DDev9_SetStreamSourceFreq, 3) {
   uint32_t n = Arg(c, 1);
   if (n >= 16) return D3DERR_INVALIDCALL;
-  Dev(c)->streams[n].freq = Arg(c, 2);
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordStreamSourceFreq(*d, n, Arg(c, 2));
+    return D3D_OK;
+  }
+  d->streams[n].freq = Arg(c, 2);
   return D3D_OK;
 }
 
@@ -1269,7 +1284,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetStreamSourceFreq", D3DDev9_GetStream
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetIndices", D3DDev9_SetIndices, 2) {
-  Bind(Dev(c)->indices, Arg(c, 1));
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordIndices(*d, Arg(c, 1));
+    return D3D_OK;
+  }
+  Bind(d->indices, Arg(c, 1));
   return D3D_OK;
 }
 
@@ -1282,8 +1302,13 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetIndices", D3DDev9_GetIndices, 2) {
 
 // A declaration replaces the FVF and the other way round (SetFVF).
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexDeclaration", D3DDev9_SetVertexDeclaration, 2) {
-  Bind(Dev(c)->decl, Arg(c, 1));
-  Dev(c)->fvf = 0;
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordVertexDeclaration(*d, Arg(c, 1));
+    return D3D_OK;
+  }
+  Bind(d->decl, Arg(c, 1));
+  d->fvf = 0;
   return D3D_OK;
 }
 
@@ -1295,7 +1320,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexDeclaration", D3DDev9_GetVerte
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShader", D3DDev9_SetVertexShader, 2) {
-  Bind(Dev(c)->vs, Arg(c, 1));
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordVertexShader(*d, Arg(c, 1));
+    return D3D_OK;
+  }
+  Bind(d->vs, Arg(c, 1));
   return D3D_OK;
 }
 
@@ -1307,7 +1337,12 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShader", D3DDev9_GetVertexShad
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShader", D3DDev9_SetPixelShader, 2) {
-  Bind(Dev(c)->ps, Arg(c, 1));
+  Device* d = Dev(c);
+  if (d->recording) {
+    RecordPixelShader(*d, Arg(c, 1));
+    return D3D_OK;
+  }
+  Bind(d->ps, Arg(c, 1));
   return D3D_OK;
 }
 
@@ -1356,34 +1391,75 @@ uint32_t GetBools(Ctx& c, BOOL (&regs)[N]) {
   return D3D_OK;
 }
 
+bool ValidConstantRange(Ctx& c, size_t count) {
+  const uint32_t start = Arg(c, 1), n = Arg(c, 3);
+  return start <= count && n <= count - start;
+}
+
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantF", D3DDev9_SetVertexShaderConstantF, 4) {
-  Dev(c)->vs_f_version++;
-  return SetConstants(c, Dev(c)->vs_f);
+  Device* d = Dev(c);
+  if (!ValidConstantRange(c, std::size(d->vs_f))) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    RecordVertexFloatConstants(*d, Arg(c, 1), Arg(c, 3), GPtr(Arg(c, 2)));
+    return D3D_OK;
+  }
+  ++d->vs_f_version;
+  return SetConstants(c, d->vs_f);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantF", D3DDev9_GetVertexShaderConstantF, 4) { return GetConstants(c, Dev(c)->vs_f); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantI", D3DDev9_SetVertexShaderConstantI, 4) {
-  Dev(c)->vs_ib_version++;
-  return SetConstants(c, Dev(c)->vs_i);
+  Device* d = Dev(c);
+  if (!ValidConstantRange(c, std::size(d->vs_i))) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    RecordVertexIntConstants(*d, Arg(c, 1), Arg(c, 3), GPtr(Arg(c, 2)));
+    return D3D_OK;
+  }
+  ++d->vs_ib_version;
+  return SetConstants(c, d->vs_i);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantI", D3DDev9_GetVertexShaderConstantI, 4) { return GetConstants(c, Dev(c)->vs_i); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantB", D3DDev9_SetVertexShaderConstantB, 4) {
-  Dev(c)->vs_ib_version++;
-  return SetBools(c, Dev(c)->vs_b);
+  Device* d = Dev(c);
+  if (!ValidConstantRange(c, std::size(d->vs_b))) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    RecordVertexBoolConstants(*d, Arg(c, 1), Arg(c, 3), GPtr(Arg(c, 2)));
+    return D3D_OK;
+  }
+  ++d->vs_ib_version;
+  return SetBools(c, d->vs_b);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantB", D3DDev9_GetVertexShaderConstantB, 4) { return GetBools(c, Dev(c)->vs_b); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantF", D3DDev9_SetPixelShaderConstantF, 4) {
-  Dev(c)->ps_f_version++;
-  return SetConstants(c, Dev(c)->ps_f);
+  Device* d = Dev(c);
+  if (!ValidConstantRange(c, std::size(d->ps_f))) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    RecordPixelFloatConstants(*d, Arg(c, 1), Arg(c, 3), GPtr(Arg(c, 2)));
+    return D3D_OK;
+  }
+  ++d->ps_f_version;
+  return SetConstants(c, d->ps_f);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantF", D3DDev9_GetPixelShaderConstantF, 4) { return GetConstants(c, Dev(c)->ps_f); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantI", D3DDev9_SetPixelShaderConstantI, 4) {
-  Dev(c)->ps_ib_version++;
-  return SetConstants(c, Dev(c)->ps_i);
+  Device* d = Dev(c);
+  if (!ValidConstantRange(c, std::size(d->ps_i))) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    RecordPixelIntConstants(*d, Arg(c, 1), Arg(c, 3), GPtr(Arg(c, 2)));
+    return D3D_OK;
+  }
+  ++d->ps_ib_version;
+  return SetConstants(c, d->ps_i);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantI", D3DDev9_GetPixelShaderConstantI, 4) { return GetConstants(c, Dev(c)->ps_i); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantB", D3DDev9_SetPixelShaderConstantB, 4) {
-  Dev(c)->ps_ib_version++;
-  return SetBools(c, Dev(c)->ps_b);
+  Device* d = Dev(c);
+  if (!ValidConstantRange(c, std::size(d->ps_b))) return D3DERR_INVALIDCALL;
+  if (d->recording) {
+    RecordPixelBoolConstants(*d, Arg(c, 1), Arg(c, 3), GPtr(Arg(c, 2)));
+    return D3D_OK;
+  }
+  ++d->ps_ib_version;
+  return SetBools(c, d->ps_b);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantB", D3DDev9_GetPixelShaderConstantB, 4) { return GetBools(c, Dev(c)->ps_b); }
 

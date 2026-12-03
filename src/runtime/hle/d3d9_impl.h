@@ -249,9 +249,12 @@ struct StateBlock;
 
 struct Device final : com::Tagged<com::TagOf("d3d9.Device")> {
   uint32_t d3d = 0;  // IDirect3D9 guest pointer
-  // The snapshot BeginStateBlock took, until EndStateBlock: state calls in
-  // between are recorded by comparing the device with it.
+  // BeginStateBlock's block until EndStateBlock: the state calls in between
+  // are recorded in it (and do not change the device until Apply).
   std::shared_ptr<StateBlock> recording;
+  // User-created state blocks that are still alive: Reset fails while any
+  // exists, as native D3D9 requires them to be released first.
+  uint32_t state_blocks = 0;
   guest::D3DDEVICE_CREATION_PARAMETERS creation{};
   guest::D3DPRESENT_PARAMETERS pp{};
   uint32_t hwnd = 0;
@@ -359,6 +362,23 @@ Device* DeviceOf(uint32_t self);
 // Sampler index: 0-15, or D3DVERTEXTEXTURESAMPLER0..3 (256..259) -> 16..19;
 // -1 if neither.
 int SamplerIndex(uint32_t s);
+
+// Recording hooks (d3d9.cpp): store a successful state-setting call in the
+// active BeginStateBlock block. The caller has validated its arguments.
+void RecordTexture(Device& d, uint32_t sampler, uint32_t texture);
+void RecordStreamSource(Device& d, uint32_t stream, uint32_t buffer,
+                        uint32_t offset, uint32_t stride);
+void RecordStreamSourceFreq(Device& d, uint32_t stream, uint32_t freq);
+void RecordIndices(Device& d, uint32_t indices);
+void RecordVertexDeclaration(Device& d, uint32_t decl);
+void RecordVertexShader(Device& d, uint32_t shader);
+void RecordPixelShader(Device& d, uint32_t shader);
+void RecordVertexFloatConstants(Device& d, uint32_t start, uint32_t count, const void* src);
+void RecordVertexIntConstants(Device& d, uint32_t start, uint32_t count, const void* src);
+void RecordVertexBoolConstants(Device& d, uint32_t start, uint32_t count, const void* src);
+void RecordPixelFloatConstants(Device& d, uint32_t start, uint32_t count, const void* src);
+void RecordPixelIntConstants(Device& d, uint32_t start, uint32_t count, const void* src);
+void RecordPixelBoolConstants(Device& d, uint32_t start, uint32_t count, const void* src);
 
 // What a reference to a bound object counts on: a texture level's count
 // is its texture's (SurfaceRefTarget).
