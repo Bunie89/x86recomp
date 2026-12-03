@@ -10,6 +10,7 @@
 // x87 to single precision with all exceptions masked (as D3D7 does; see
 // d3d7.cpp). We do the same to the guest FPU and log it.
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -106,6 +107,22 @@ constexpr uint32_t D3DPRESENT_INTERVAL_IMMEDIATE = 0x80000000;
 // Display (adapter) formats: what a full-screen mode can be.
 bool IsDisplayFormat(uint32_t f) {
   return f == D3DFMT_X8R8G8B8 || f == D3DFMT_R5G6B5;
+}
+
+// A synthetic 60 Hz raster: a short vertical blank at the end of each
+// 16.67 ms period. The backend does not expose the display's scanline, but
+// a game that trusts READ_SCANLINE must still see InVBlank change instead
+// of spinning on a constant zero.
+guest::D3DRASTER_STATUS RasterStatus(uint32_t height) {
+  constexpr uint64_t kPeriodNs = 16666667;
+  constexpr uint64_t kVBlankNs = 800000;  // about 0.8 ms
+  const uint64_t phase = platform::MonotonicNs() % kPeriodNs;
+  if (phase >= kPeriodNs - kVBlankNs) return {1, 0};
+  const uint32_t lines = std::max(1u, height);
+  const uint32_t active = uint32_t(phase);
+  const uint32_t line = uint32_t(uint64_t(active) * lines /
+                                 (kPeriodNs - kVBlankNs));
+  return {0, std::min(line, lines - 1)};
 }
 
 D3DCAPS9 Caps() {
@@ -880,7 +897,9 @@ HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetBackBuffer", D3DSwap9_GetBackBuff
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetRasterStatus", D3DSwap9_GetRasterStatus, 2) {
-  *G<D3DRASTER_STATUS>(Arg(c, 1)) = {0, 0};
+  if (!Arg(c, 1)) return D3DERR_INVALIDCALL;
+  Device* d = SwapDev(c);
+  *G<D3DRASTER_STATUS>(Arg(c, 1)) = RasterStatus(d->pp.BackBufferHeight);
   return D3D_OK;
 }
 
@@ -905,7 +924,9 @@ HLE_NAMED("d3d9.dll", "IDirect3DSwapChain9::GetPresentParameters", D3DSwap9_GetP
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetRasterStatus", D3DDev9_GetRasterStatus, 3) {
-  *G<D3DRASTER_STATUS>(Arg(c, 2)) = {0, 0};
+  if (!Arg(c, 2)) return D3DERR_INVALIDCALL;
+  Device* d = Dev(c);
+  *G<D3DRASTER_STATUS>(Arg(c, 2)) = RasterStatus(d->pp.BackBufferHeight);
   return D3D_OK;
 }
 

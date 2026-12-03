@@ -91,6 +91,19 @@ static void TestReadback(IDirect3DDevice9* device) {
   back->lpVtbl->Release(back);
 }
 
+// D3D9 advertises READ_SCANLINE. The status must change over time: a
+// constant {0, 0} makes a vblank wait spin forever.
+static void TestRasterStatus(IDirect3DDevice9* device) {
+  bool moved = false;
+  for (int i = 0; i < 20; i++) {
+    D3DRASTER_STATUS status = {0, 0};
+    if (FAILED(device->lpVtbl->GetRasterStatus(device, 0, &status))) ExitProcess(71);
+    if (status.ScanLine != 0 || status.InVBlank) moved = true;
+    Sleep(1);
+  }
+  if (!moved) ExitProcess(72);
+}
+
 // A corrupt DDS header must be a data error, not an out-of-bounds walk:
 // 0xFFFFFFFF mip levels would shift past the word width and wrap the
 // level-size sum.
@@ -391,6 +404,7 @@ void entry(void) {
   device->lpVtbl->SetRenderState(device, D3DRS_LIGHTING, FALSE);
   device->lpVtbl->SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
   device->lpVtbl->SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+  TestRasterStatus(device);
   TestMalformedDds(device);
   TestReadback(device);
   TestUpdateTexture(device);

@@ -298,6 +298,7 @@ otherwise vectorise. No exactness was traded for this measurement.
 - `runtime_d3d9_frame_fixture` exit 70 feeds a DDS with 0xFFFFFFFF mip
   levels and checks `D3DXCreateTextureFromFileInMemory` returns
   `D3DXERR_INVALIDDATA` instead of shifting past the word width or
-  wrapping the level-size sum.
+  wrapping the level-size sum; exits 71/72 check that the advertised
+  `READ_SCANLINE` status changes instead of staying `{0, 0}`.
 - `runtime_wide_window_fixture` checks `GetClassNameA/W` and
   `EnumWindows` from a real window.
