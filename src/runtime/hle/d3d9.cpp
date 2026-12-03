@@ -533,9 +533,14 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     recorded = false;
     CopyValues(*this, d);
     CopyBindings(*this, d);
-    for (auto& [index, state] : lights) {
-      const auto found = d.lights.find(index);
-      if (found != d.lights.end()) state = found->second;
+    if (All()) {
+      lights = d.lights;
+    } else {
+      // A predefined vertex block keeps the lights it was created with.
+      for (auto& [index, state] : lights) {
+        const auto found = d.lights.find(index);
+        if (found != d.lights.end()) state = found->second;
+      }
     }
     rs = d.rs;
   }

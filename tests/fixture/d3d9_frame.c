@@ -104,9 +104,13 @@ static void TestRecordedStateBlock(IDirect3DDevice9* device) {
   IDirect3DStateBlock9* block = 0;
   IDirect3DTexture9* texture = 0;
   D3DMATERIAL9 material = {0}, actual;
+  D3DLIGHT9 light = {0}, back;
+  BOOL enabled = FALSE;
   IDirect3DBaseTexture9* bound = 0;
   DWORD value = 0;
   material.Diffuse.g = 0.75f;
+  light.Type = D3DLIGHT_DIRECTIONAL;
+  light.Diffuse.r = 0.5f;
   if (FAILED(IDirect3DDevice9_CreateTexture(device, 4, 4, 1, 0,
           D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, 0)) ||
       FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x111111u)) ||
@@ -115,6 +119,8 @@ static void TestRecordedStateBlock(IDirect3DDevice9* device) {
       FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 42)) ||
       FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9*)texture)) ||
       FAILED(IDirect3DDevice9_SetMaterial(device, &material)) ||
+      FAILED(IDirect3DDevice9_SetLight(device, 5, &light)) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 5, TRUE)) ||
       FAILED(IDirect3DDevice9_EndStateBlock(device, &block)) ||
       IDirect3DDevice9_EndStateBlock(device, &block) != D3DERR_INVALIDCALL)
     ExitProcess(94);
@@ -123,15 +129,20 @@ static void TestRecordedStateBlock(IDirect3DDevice9* device) {
       FAILED(IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0x222222u)) ||
       FAILED(IDirect3DDevice9_SetTexture(device, 0, 0)) ||
       FAILED(IDirect3DDevice9_SetMaterial(device, &(D3DMATERIAL9){0})) ||
+      FAILED(IDirect3DDevice9_LightEnable(device, 5, FALSE)) ||
       FAILED(IDirect3DStateBlock9_Apply(block)) ||
       FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_ALPHAREF, &value)) || value != 42 ||
       FAILED(IDirect3DDevice9_GetRenderState(device, D3DRS_AMBIENT, &value)) ||
       value != 0x222222u ||
       FAILED(IDirect3DDevice9_GetTexture(device, 0, &bound)) ||
       (IDirect3DTexture9*)bound != texture ||
-      FAILED(IDirect3DDevice9_GetMaterial(device, &actual)) || actual.Diffuse.g != 0.75f)
+      FAILED(IDirect3DDevice9_GetMaterial(device, &actual)) || actual.Diffuse.g != 0.75f ||
+      FAILED(IDirect3DDevice9_GetLight(device, 5, &back)) ||
+      back.Type != D3DLIGHT_DIRECTIONAL || back.Diffuse.r != 0.5f ||
+      FAILED(IDirect3DDevice9_GetLightEnable(device, 5, &enabled)) || !enabled)
     ExitProcess(95);
   IDirect3DBaseTexture9_Release(bound);
+  IDirect3DDevice9_LightEnable(device, 5, FALSE);
   IDirect3DDevice9_SetTexture(device, 0, 0);
   IDirect3DDevice9_SetMaterial(device, &(D3DMATERIAL9){0});
   IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 0);
