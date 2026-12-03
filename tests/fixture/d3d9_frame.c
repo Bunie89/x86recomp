@@ -389,6 +389,16 @@ void entry(void) {
 
   IDirect3D9* d3d = create_d3d9(D3D_SDK_VERSION);
   if (!d3d) ExitProcess(2);
+  D3DCAPS9 caps;
+  if (FAILED(d3d->lpVtbl->GetDeviceCaps(d3d, 0, D3DDEVTYPE_HAL, &caps)) ||
+      (caps.Caps2 & (D3DCAPS2_CANAUTOGENMIPMAP | D3DCAPS2_FULLSCREENGAMMA)) ||
+      (caps.TextureCaps & (D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP)) ||
+      caps.MaxVolumeExtent || caps.VolumeTextureFilterCaps || caps.VolumeTextureAddressCaps)
+    ExitProcess(73);
+  if (d3d->lpVtbl->CheckDeviceFormat(d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                    D3DUSAGE_AUTOGENMIPMAP, D3DRTYPE_TEXTURE,
+                                    D3DFMT_A8R8G8B8) != D3DOK_NOAUTOGEN)
+    ExitProcess(74);
 
   D3DPRESENT_PARAMETERS pp = {0};
   pp.Windowed = TRUE;

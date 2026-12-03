@@ -139,8 +139,8 @@ D3DCAPS9 Caps() {
   D3DCAPS9 d{};
   d.DeviceType = 1;  // HAL
   d.Caps = 0x20000;  // READ_SCANLINE
-  // CANMANAGERESOURCE, DYNAMICTEXTURES, CANAUTOGENMIPMAP, FULLSCREENGAMMA
-  d.Caps2 = 0x10000000 | 0x20000000 | 0x40000000 | 0x20000;
+  // CANMANAGERESOURCE, DYNAMICTEXTURES
+  d.Caps2 = 0x10000000 | 0x20000000;
   // ALPHA_FULLSCREEN_FLIP_OR_DISCARD, LINEAR_TO_SRGB_PRESENTATION,
   // COPY_TO_VIDMEM, COPY_TO_SYSTEMMEM
   d.Caps3 = 0x20 | 0x80 | 0x100 | 0x200;
@@ -170,20 +170,16 @@ D3DCAPS9 Caps() {
   // COLORGOURAUDRGB, SPECULARGOURAUDRGB, ALPHAGOURAUDBLEND, FOGGOURAUD
   d.ShadeCaps = 0x8 | 0x200 | 0x4000 | 0x80000;
   // PERSPECTIVE, ALPHA, TEXREPEATNOTSCALEDBYSIZE, PROJECTED, CUBEMAP,
-  // VOLUMEMAP, MIPMAP, MIPVOLUMEMAP, MIPCUBEMAP (no POW2: any size)
-  d.TextureCaps = 0x1 | 0x4 | 0x8 | 0x400 | 0x800 | 0x2000 | 0x4000 |
-                  0x8000 | 0x10000;
+  // MIPMAP, MIPCUBEMAP (no POW2: any size)
+  d.TextureCaps = 0x1 | 0x4 | 0x8 | 0x400 | 0x800 | 0x4000 | 0x10000;
   // MIN/MAG point, linear, anisotropic; MIP point, linear
   d.TextureFilterCaps = d.CubeTextureFilterCaps =
       0x100 | 0x200 | 0x400 | 0x10000 | 0x20000 | 0x1000000 | 0x2000000 |
       0x4000000;
-  d.VolumeTextureFilterCaps =
-      0x100 | 0x200 | 0x10000 | 0x20000 | 0x1000000 | 0x2000000;
   // WRAP, MIRROR, CLAMP, BORDER, INDEPENDENTUV, MIRRORONCE
-  d.TextureAddressCaps = d.VolumeTextureAddressCaps = 0x3F;
+  d.TextureAddressCaps = 0x3F;
   d.LineCaps = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;  // TEXTURE ZTEST BLEND ALPHACMP FOG
   d.MaxTextureWidth = d.MaxTextureHeight = 8192;
-  d.MaxVolumeExtent = 2048;
   d.MaxTextureRepeat = 8192;
   d.MaxTextureAspectRatio = 8192;
   d.MaxAnisotropy = 16;
@@ -612,7 +608,10 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceFormat", D3D9_CheckDeviceFormat, 7
     ok = false;
   RECOMP_TRACE("  CheckDeviceFormat(usage %X, rtype %u, fmt %X) -> %s\n", usage,
                rtype, fmt, ok ? "ok" : "not available");
-  return ok ? D3D_OK : D3DERR_NOTAVAILABLE;
+  if (!ok) return D3DERR_NOTAVAILABLE;
+  // The base format remains usable, but the runtime does not generate mips.
+  constexpr uint32_t kNoAutoGen = 0x0876086f;  // D3DOK_NOAUTOGEN
+  return (usage & D3DUSAGE_AUTOGENMIPMAP) ? kNoAutoGen : D3D_OK;
 }
 
 // (Adapter, DeviceType, SurfaceFormat, Windowed, MultiSampleType,
