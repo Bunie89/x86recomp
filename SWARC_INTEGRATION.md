@@ -887,5 +887,8 @@ enhancements disabled (AA, anisotropic filtering and render-target effects off).
   also present. This completes the 300 s run that the previous pass stopped at
   240 s, though it was terminated by the smoke timer rather than exiting on its own.
 
-**Hosted CI.** Pending for this pass; the result will be recorded in the follow-up
-docs commit.
+**Hosted CI.** Run `46999357041` passed on `82df248` (Windows x64 UCRT64,
+7m19s), including the full suite with `hle_runtime_modules` and the corrected
+loader-concurrency scenarios. The external-`DllMain`/external-`LoadLibrary` cases,
+allocation failure during publication and the lazy data-export binding described
+above remain outside this pass's guarantees.
