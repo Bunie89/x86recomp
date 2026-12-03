@@ -55,8 +55,9 @@ void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
   // too) is used as it is.
   std::string file = path;
   if (!file.empty() && !std::filesystem::path(file).is_absolute()) {
-    char cwd[1024];
-    if (getcwd(cwd, sizeof cwd)) file = std::string(cwd) + "/" + file;
+    std::error_code error;
+    const std::filesystem::path cwd = std::filesystem::current_path(error);
+    if (!error) file = (cwd / file).string();
   }
   if (SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_XRGB8888, px.data(), w * 4)) {
     SDL_SaveBMP(surf, file.c_str());
