@@ -102,11 +102,23 @@ uint32_t AddRef(uint32_t guest) {
   return ++it->second->refs;
 }
 
-uint32_t Release(uint32_t guest) {
+bool TryAddRef(const Object& object) {
+  std::lock_guard l(g_mu);
+  auto it = g_objects.find(object.guest);
+  if (it == g_objects.end() || it->second.get() != &object) return false;
+  ++it->second->refs;
+  return true;
+}
+
+static uint32_t ReleaseImpl(uint32_t guest, const Object* expected) {
   std::shared_ptr<Object> dead;
   uint32_t left;
   {
     std::lock_guard<std::recursive_mutex> l(g_mu);
+    if (expected) {
+      auto it = g_objects.find(guest);
+      if (it == g_objects.end() || it->second.get() != expected) return 0;
+    }
     // Not the last: no table change. Counted down only from above 1, as
     // ReleaseHeld may count at the same time.
     if (Object* o = Find(guest)) {
@@ -133,6 +145,12 @@ uint32_t Release(uint32_t guest) {
     }
   }
   return left;  // `dead` destroys the host object outside the lock
+}
+
+uint32_t Release(uint32_t guest) { return ReleaseImpl(guest, nullptr); }
+
+void ReleaseIfPublished(const Object& object) {
+  ReleaseImpl(object.guest, &object);
 }
 
 void ReleaseHeld(Object* o) {

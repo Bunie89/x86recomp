@@ -13,15 +13,14 @@
 //     level; Lock hands out the guest memory, Unlock uploads it.
 //   - Offscreen plain / system memory: guest memory only; Blt to the back
 //     buffer goes through gfx::Device::Blit.
-// The adapter is reported as a GeForce3 with 64 MB, the best-supported
-// profile in the game's system_detail.gas (trilinear filtering,
-// render-target shadows).
+// The synthetic adapter represents a DirectX 7-era hardware profile.
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "runtime/hle/ddraw_impl.h"
@@ -654,16 +653,13 @@ struct DirectDraw : com::Object {
   // A DirectDraw 4 facade is a separate guest interface because
   // IDirectDraw4::GetDeviceIdentifier fills the 1064-byte
   // DDDEVICEIDENTIFIER, while IDirectDraw7 fills the 1072-byte
-  // DDDEVICEIDENTIFIER2. `canonical` is the 7 object it came from (zero
-  // on the 7 object itself); the facade holds a reference to it.
-  // The canonical object remembers its one facade so repeated
-  // QueryInterface calls return the same pointer, as COM requires.
-  uint32_t canonical = 0;
-  uint32_t alias4 = 0;
-  DirectDraw* canonical_obj = nullptr;
+  // DDDEVICEIDENTIFIER2. Only the facade owns references to the canonical
+  // object. Keep a weak cache so the canonical object cannot form a cycle.
+  std::shared_ptr<com::Object> canonical;
+  std::weak_ptr<com::Object> alias4;
+  std::mutex alias_mu;
   ~DirectDraw() override {
-    if (canonical_obj) canonical_obj->alias4 = 0;
-    if (canonical) com::Release(canonical);
+    if (canonical) com::ReleaseIfPublished(*canonical);
   }
 };
 
@@ -680,14 +676,15 @@ uint32_t DirectDraw4Vtable() {
                           kMethods - 1, "IDirectDraw4::GetDeviceIdentifier");
 }
 
-uint32_t NewDirectDraw4(uint32_t canonical) {
+uint32_t DirectDraw4For(DirectDraw& owner) {
+  std::lock_guard lock(owner.alias_mu);
+  if (auto existing = owner.alias4.lock(); existing && com::TryAddRef(*existing))
+    return existing->guest;
   auto dd = std::make_shared<DirectDraw>();
-  dd->canonical = canonical;
-  dd->canonical_obj = com::As<DirectDraw>(canonical);
-  com::AddRef(canonical);
-  const uint32_t guest = com::Publish(std::move(dd), DirectDraw4Vtable());
-  if (auto* owner = com::As<DirectDraw>(canonical)) owner->alias4 = guest;
-  return guest;
+  dd->canonical = com::Lookup(owner.guest);
+  com::AddRef(owner.guest);
+  owner.alias4 = dd;
+  return com::Publish(std::move(dd), DirectDraw4Vtable());
 }
 
 // DirectDrawEnumerateExA(callback, context, flags): one adapter, the
@@ -752,7 +749,7 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::QueryInterface", DD7_QueryInterface, 3) {
   uint32_t self = Arg(c, 0), iid = Arg(c, 1), out = Arg(c, 2);
   DirectDraw* dd = com::As<DirectDraw>(self);
   if (!dd) FatalF("IDirectDraw7::QueryInterface on unknown object %08X", self);
-  const uint32_t canonical = dd->canonical ? dd->canonical : self;
+  const uint32_t canonical = dd->canonical ? dd->canonical->guest : self;
   // Interfaces 1, 2 and 4 are method prefixes of 7. The 4 interface has
   // its own GetDeviceIdentifier signature, so it gets a facade with a
   // distinct vtable; 1 and 2 cannot reach that method and share this one.
@@ -760,11 +757,8 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::QueryInterface", DD7_QueryInterface, 3) {
     if (dd->canonical) {
       com::AddRef(self);
       Wr32(out, self);
-    } else if (dd->alias4) {
-      com::AddRef(dd->alias4);
-      Wr32(out, dd->alias4);
     } else {
-      Wr32(out, NewDirectDraw4(canonical));
+      Wr32(out, DirectDraw4For(*dd));
     }
     return DD_OK;
   }
@@ -953,9 +947,13 @@ guest::DDDEVICEIDENTIFIER DeviceIdentifier() {
   return id;
 }
 
+// DDGDI_GETHOSTIDENTIFIER selects the host adapter. With only a primary
+// adapter exposed, both flag values identify the same device.
+constexpr uint32_t kGetHostIdentifier = 1;
+
 HLE_NAMED("ddraw.dll", "IDirectDraw4::GetDeviceIdentifier", DD4_GetDeviceIdentifier, 3) {
   const uint32_t out = Arg(c, 1);
-  if (!out || Arg(c, 2)) return DDERR_INVALIDPARAMS;
+  if (!out || (Arg(c, 2) & ~kGetHostIdentifier)) return DDERR_INVALIDPARAMS;
   const guest::DDDEVICEIDENTIFIER id = DeviceIdentifier();
   std::memcpy(GPtr(out), &id, sizeof id);
   return DD_OK;
@@ -963,7 +961,7 @@ HLE_NAMED("ddraw.dll", "IDirectDraw4::GetDeviceIdentifier", DD4_GetDeviceIdentif
 
 HLE_NAMED("ddraw.dll", "IDirectDraw7::GetDeviceIdentifier", DD7_GetDeviceIdentifier, 3) {
   const uint32_t out = Arg(c, 1);
-  if (!out || Arg(c, 2)) return DDERR_INVALIDPARAMS;
+  if (!out || (Arg(c, 2) & ~kGetHostIdentifier)) return DDERR_INVALIDPARAMS;
   guest::DDDEVICEIDENTIFIER2 id{};
   const guest::DDDEVICEIDENTIFIER common = DeviceIdentifier();
   std::memcpy(&id, &common, sizeof common);

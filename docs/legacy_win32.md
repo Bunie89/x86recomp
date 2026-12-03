@@ -48,9 +48,11 @@ is 1064 bytes, while `DDDEVICEIDENTIFIER2` (DirectX 7) adds
 `dwWHQLLevel` and is 1072. QueryInterface for `IID_IDirectDraw4`
 therefore returns a facade with a vtable whose `GetDeviceIdentifier`
 fills only the old structure. `IID_IDirectDraw7` fills the 7 form, and
-both forms reject a null output or nonzero flags with
-`DDERR_INVALIDPARAMS`. The facade shares the canonical object's IUnknown
-identity and state.
+both forms accept zero or `DDGDI_GETHOSTIDENTIFIER` (the same adapter on
+this single-adapter implementation). Null output and unknown flag bits
+return `DDERR_INVALIDPARAMS`. The facade keeps the canonical object
+alive and shares its `IUnknown` identity. Concurrent queries acquire the
+same published facade while it remains live.
 
 ### Clipper
 
@@ -277,7 +279,7 @@ otherwise vectorise. No exactness was traded for this measurement.
   `QueryInterface`, the 1064/1072-byte `GetDeviceIdentifier` forms,
   clipper/palette objects, the 108/124-byte descriptor copies,
   `SetSurfaceDesc`, `GetDDInterface`, clipped colour fills, reference
-  counts, a small DirectInput `GetObjectInfo` size (no wrapped copy),
+  counts, exact DirectInput `GetObjectInfo` sizes and bounded copies,
   global memory, `ReadProcessMemory`, `GetSystemDefaultLangID`, MCI, OEM
   conversion and accelerators.
 - `hle_runtime_registry` covers typed seeding, value types, enumeration

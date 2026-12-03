@@ -98,6 +98,10 @@ T* As(uint32_t guest) {
 }
 
 uint32_t AddRef(uint32_t guest);
+// Acquires a reference only if this exact object is still published.
+bool TryAddRef(const Object& object);
+// Drops an owned reference unless shutdown already retired this object.
+void ReleaseIfPublished(const Object& object);
 // Drops a reference; destroys the object at zero. Returns the new count.
 uint32_t Release(uint32_t guest);
 // Destroys every object still published when the emulated process ends,

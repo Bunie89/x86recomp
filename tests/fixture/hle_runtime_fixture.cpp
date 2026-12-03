@@ -1355,6 +1355,9 @@ void TestLegacy() {
   Check(recomp::Rd8(kDeviceId + 1064) == 0xA5 &&
             recomp::Rd8(kDeviceId + 1079) == 0xA5,
         "IDirectDraw4 GetDeviceIdentifier leaves bytes past 1064 alone");
+  Check(LegacyMethod(dd4, 27, {kDeviceId, 1}) == 0 &&
+            recomp::Rd8(kDeviceId + 1064) == 0xA5,
+        "IDirectDraw4 supports DDGDI_GETHOSTIDENTIFIER without widening the result");
   WriteGuid(kGuid, iid_dd4);
   Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0 && Rd32(kOut2) == dd4,
         "repeated IDirectDraw4 QueryInterface returns the same facade");
@@ -1365,6 +1368,24 @@ void TestLegacy() {
   (void)LegacyMethod(dd, 2, {});   // the IUnknown reference
   (void)LegacyMethod(dd4, 2, {});  // the facade reference
 
+  WriteGuid(kGuid, iid_dd4);
+  const uint32_t query = Rd32(Rd32(dd));
+  constexpr int kQueryThreads = 8;
+  std::barrier query_barrier(kQueryThreads);
+  uint32_t aliases[kQueryThreads]{};
+  uint32_t results[kQueryThreads]{};
+  RunThreads(kQueryThreads, [&](int slot) {
+    const uint32_t out = uint32_t(kBuf) + 4 * slot;
+    query_barrier.arrive_and_wait();
+    results[slot] = CallHandler(query, {dd, uint32_t(kGuid), out}, slot);
+    aliases[slot] = Rd32(out);
+  });
+  for (int i = 0; i < kQueryThreads; ++i) {
+    Check(results[i] == 0 && aliases[i] && aliases[i] == aliases[0],
+          "concurrent QueryInterface calls share a single facade");
+    if (aliases[i]) (void)LegacyMethod(aliases[i], 2, {});
+  }
+
   std::memset(GPtr(kDeviceId), 0xA5, 1080);
   Check(LegacyMethod(dd, 27, {kDeviceId, 0}) == 0 &&
             Rd32(kDeviceId + 1064) == 1,
@@ -1372,8 +1393,11 @@ void TestLegacy() {
   Check(recomp::Rd8(kDeviceId + 1072) == 0xA5,
         "IDirectDraw7 GetDeviceIdentifier leaves bytes past 1072 alone");
   Check(LegacyMethod(dd, 27, {0, 0}) == 0x80070057 &&
-            LegacyMethod(dd, 27, {kDeviceId, 1}) == 0x80070057,
-        "GetDeviceIdentifier rejects a null output or nonzero flags");
+            LegacyMethod(dd, 27, {kDeviceId, 2}) == 0x80070057,
+        "GetDeviceIdentifier rejects a null output or unknown flag bits");
+  Check(LegacyMethod(dd, 27, {kDeviceId, 1}) == 0 &&
+            Rd32(kDeviceId + 1064) == 1,
+        "IDirectDraw7 supports DDGDI_GETHOSTIDENTIFIER");
 
   WriteGuid(kGuid, iid_dds7);
   Check(LegacyMethod(dd, 0, {kGuid, kOut2}) == 0x80004002 &&
@@ -1548,9 +1572,18 @@ void TestLegacy() {
             Rd32(kDiDeviceOut) != 0,
         "DirectInput creates a virtual pad");
   const uint32_t di_device = Rd32(kDiDeviceOut);
-  Wr32(kDiObjectInfo, 0);
-  Check(LegacyMethod(di_device, 14, {kDiObjectInfo, 0, 1}) == 0x80070057,
-        "GetObjectInfo rejects a zero dwSize without wrapping the copy");
+  for (uint32_t size : {0u, 4u, 291u, 293u, 315u, 317u}) {
+    Wr32(kDiObjectInfo, size);
+    Check(LegacyMethod(di_device, 14, {kDiObjectInfo, 0, 1}) == 0x80070057,
+          "GetObjectInfo rejects sizes other than the DX3 and full layouts");
+  }
+  for (uint32_t size : {292u, 316u}) {
+    std::memset(GPtr(kDiObjectInfo), 0xA5, 317);
+    Wr32(kDiObjectInfo, size);
+    Check(LegacyMethod(di_device, 14, {kDiObjectInfo, 0, 1}) == 0 &&
+              Rd32(kDiObjectInfo) == size && recomp::Rd8(kDiObjectInfo + size) == 0xA5,
+          "GetObjectInfo fills the requested layout and preserves its guard byte");
+  }
   (void)LegacyMethod(di_device, 2, {});
   (void)LegacyMethod(dinput, 2, {});
 
@@ -1642,6 +1675,21 @@ void TestLegacy() {
   Check(LegacyMethod(clipper, 2, {}) == 0, "the clipper releases");
   Check(LegacyMethod(palette, 2, {}) == 0, "the palette releases");
   Check(LegacyMethod(dd, 2, {}) == 0, "the DirectDraw object releases");
+
+  Check(LegacyCall("ddraw.dll", "DirectDrawCreate", {0, kOut, 0}) == 0,
+        "create a canonical object for facade lifetime checks");
+  const uint32_t owner = Rd32(kOut);
+  WriteGuid(kGuid, iid_dd4);
+  Check(LegacyMethod(owner, 0, {kGuid, kOut2}) == 0, "obtain a facade");
+  const uint32_t facade = Rd32(kOut2);
+  Check(LegacyMethod(owner, 2, {}) == 1, "the facade keeps the canonical object alive");
+  WriteGuid(kGuid, iid_unknown);
+  Check(LegacyMethod(facade, 0, {kGuid, kOut}) == 0 && Rd32(kOut) == owner,
+        "the facade can recover IUnknown after the caller released it");
+  // Leave both references live and exercise process shutdown.
+  recomp::com::Shutdown();
+  Check(!recomp::com::Lookup(owner) && !recomp::com::Lookup(facade),
+        "shutdown retires a live canonical object and its facade");
 }
 
 int main(int argc, char** argv) {
