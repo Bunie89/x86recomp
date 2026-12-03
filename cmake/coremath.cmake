@@ -7,10 +7,10 @@
 # intrinsic-based fast paths for bit operations and flag handling; arm64
 # takes their portable branches, with the same results.
 
-FetchContent_Declare(coremath
-  GIT_REPOSITORY https://gitlab.inria.fr/core-math/core-math.git
-  GIT_TAG 74fcd1094a316164c94481f40f5c9658439bee63)  # 2026-10-08
-FetchContent_MakeAvailable(coremath)  # no CMakeLists upstream: fetch only
+# Unmodified source subset and license from CORE-MATH commit
+# 74fcd1094a316164c94481f40f5c9658439bee63 (2026-10-08).
+# Keep these local so clean builds do not depend on the upstream GitLab.
+set(coremath_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party/coremath")
 
 set(COREMATH_FUNCTIONS
   binary32/acos/acosf binary32/asin/asinf binary32/atan/atanf
