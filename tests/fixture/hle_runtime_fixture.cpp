@@ -52,6 +52,7 @@
 
 #include "runtime/hle/com.h"
 #include "runtime/hle/hle.h"
+#include "runtime/hle/user32_window.h"
 #include "runtime/log.h"
 #include "runtime/runtime.h"
 
@@ -86,33 +87,35 @@ void Check(bool ok, const char* what) {
   }
 }
 
-bool SetupGuest() {
+bool SetupGuest(bool x64 = false) {
   // A fatal error in this test is an expected outcome (data-fail), not a
   // game crash: do not leave a crash report in the user's data directory.
   recomp::g_fatal_report = nullptr;
   recomp::g_proc = new recomp::Process;
-  recomp::g_proc->x64 = false;
-  if (!recomp::g_proc->mem.Reserve(32)) {
+  recomp::g_proc->x64 = x64;
+  const gaddr base = x64 ? recomp::kUserLo64 : 0;
+  const gaddr thunks = x64 ? recomp::kThunkBase64 : recomp::kThunkBase;
+  if (!recomp::g_proc->mem.Reserve(x64 ? recomp::kArenaBits64 : 32)) {
     std::fprintf(stderr, "FAIL: cannot reserve the guest arena\n");
     return false;
   }
-  if (!recomp::g_proc->mem.Commit(0x1000, 0x3000, Prot::RW) ||
-      !recomp::g_proc->mem.Commit(kStackBase, 0x10000, Prot::RW)) {
+  if (!recomp::g_proc->mem.Commit(base + 0x1000, 0x3000, Prot::RW) ||
+      !recomp::g_proc->mem.Commit(base + kStackBase, 0x10000, Prot::RW)) {
     std::fprintf(stderr, "FAIL: cannot commit fixture guest pages\n");
     return false;
   }
   // The runtime commits this region before binding imports: thunk slots
   // read-only, the data-export half writable.
-  if (!recomp::g_proc->mem.Commit(recomp::kThunkBase, recomp::kThunkRegionSize,
+  if (!recomp::g_proc->mem.Commit(thunks, recomp::kThunkRegionSize,
                           Prot::R) ||
-      !recomp::g_proc->mem.Protect(recomp::kThunkBase + recomp::hle::kDataExportOffset,
+      !recomp::g_proc->mem.Protect(thunks + recomp::hle::kDataExportOffset,
                            recomp::kThunkRegionSize -
                                recomp::hle::kDataExportOffset,
                            Prot::RW)) {
     std::fprintf(stderr, "FAIL: cannot set up the thunk region\n");
     return false;
   }
-  std::memset(recomp::GPtr(kInvalidIidVa), 0, 16);
+  std::memset(recomp::GPtr(base + kInvalidIidVa), 0, 16);
   return true;
 }
 
@@ -818,6 +821,122 @@ void TestRealAudio() {
         "resolved Bink calls never enter companion loading");
 }
 
+// Invoke a thunk with the real guest argument layout and check stack cleanup.
+uint64_t CallInput(gaddr thunk, std::initializer_list<gaddr> args) {
+  recomp::Ctx c{};
+  const bool x64 = recomp::g_proc->x64;
+  const gaddr sp = (x64 ? recomp::kUserLo64 : 0) + kStackBase;
+  if (x64) {
+    recomp::Wr64(sp, 0xC0DEC0DE);
+    c.rsp = sp;
+    size_t i = 0;
+    for (gaddr arg : args) {
+      switch (i++) {
+        case 0: c.rcx = arg; break;
+        case 1: c.rdx = arg; break;
+        case 2: c.r8 = arg; break;
+        case 3: c.r9 = arg; break;
+      }
+    }
+  } else {
+    recomp::Wr32(sp, 0xC0DEC0DE);
+    c.esp = uint32_t(sp);
+    for (size_t i = 0; i < 4; ++i) recomp::Wr32(sp + 4 + i * 4, 0);
+    size_t i = 0;
+    for (gaddr arg : args) recomp::Wr32(sp + 4 + i++ * 4, uint32_t(arg));
+  }
+  CallThunk(c, thunk);
+  Check(x64 ? c.rsp == sp + 8 : c.esp == sp + 4 + args.size() * 4,
+        "XInput call preserves the guest calling convention");
+  return x64 ? c.rax : c.eax;
+}
+
+void TestXInput() {
+  recomp::g_proc->game.id = "hle_xinput_fixture";
+  recomp::hle::SetMainThread();
+  // CTest enables the existing virtual pad in background mode.
+  const gaddr base = recomp::g_proc->x64 ? recomp::kUserLo64 : 0;
+  const gaddr out = base + kOutVa + 16, capture = out + 64;
+  const gaddr name_va = base + kStrVa;
+  const gaddr get_proc = ImportThunk("kernel32.dll", "GetProcAddress");
+  struct Entry {
+    const char* dll;
+    unsigned ordinal;
+    const char* name;
+    enum Kind { State, Vibration, Caps, Audio } kind;
+  };
+  const Entry entries[] = {
+      {"xinput1_3.dll", 2, "XInputGetState", Entry::State},
+      {"xinput1_3.dll", 3, "XInputSetState", Entry::Vibration},
+      {"xinput1_3.dll", 4, "XInputGetCapabilities", Entry::Caps},
+      {"xinput1_4.dll", 2, "XInputGetState", Entry::State},
+      {"xinput1_4.dll", 3, "XInputSetState", Entry::Vibration},
+      {"xinput1_4.dll", 4, "XInputGetCapabilities", Entry::Caps},
+      {"xinput9_1_0.dll", 2, "XInputGetCapabilities", Entry::Caps},
+      {"xinput9_1_0.dll", 3, "XInputGetDSoundAudioDeviceGuids", Entry::Audio},
+      {"xinput9_1_0.dll", 4, "XInputGetState", Entry::State},
+      {"xinput9_1_0.dll", 5, "XInputSetState", Entry::Vibration},
+  };
+  for (const auto& e : entries) {
+    const gaddr module = ModuleHandle(e.dll);
+    const std::string ordinal = "#" + std::to_string(e.ordinal);
+    const gaddr ord = ProcAddress(module, ordinal);
+    const gaddr named = ProcAddress(module, e.name);
+    Check(ord && named, "XInput named and ordinal exports resolve");
+    if (!ord || !named) continue;
+    std::memcpy(recomp::GPtr(name_va), e.name, std::strlen(e.name) + 1);
+    Check(CallInput(get_proc, {module, e.ordinal}) == ord,
+          "guest GetProcAddress resolves the numeric ordinal");
+    Check(CallInput(get_proc, {module, name_va}) == named,
+          "guest GetProcAddress resolves the name");
+    Check(ImportThunk(e.dll, ordinal) == ord, "static ordinal import resolves");
+
+    auto call = [&](gaddr thunk, uint32_t index) {
+      switch (e.kind) {
+        case Entry::State: return CallInput(thunk, {index, out});
+        case Entry::Vibration: return CallInput(thunk, {index, out});
+        case Entry::Caps: return CallInput(thunk, {index, 0, out});
+        case Entry::Audio: return CallInput(thunk, {index, out, capture});
+      }
+      return uint64_t(-1);
+    };
+    uint8_t first[96]{};
+    for (gaddr thunk : {ord, named}) {
+      std::memset(recomp::GPtr(out - 8), 0xA5, sizeof first);
+      Check(call(thunk, 4) == 1167, "disconnected XInput index returns 1167");
+      for (size_t i = 0; i < sizeof first; ++i)
+        Check(recomp::GPtr(out - 8)[i] == 0xA5, "disconnected call leaves output untouched");
+
+      if (e.kind == Entry::Vibration) recomp::Wr32(out, 0);
+      Check(call(thunk, 0) == 0, "connected virtual XInput pad call succeeds");
+      const size_t bytes = e.kind == Entry::Caps ? 20 :
+                           e.kind == Entry::Vibration ? 4 : 16;
+      const uint8_t* buffer = recomp::GPtr(out - 8);
+      for (size_t i = 0; i < sizeof first; ++i) {
+        const bool written = (i >= 8 && i < 8 + bytes) ||
+                             (e.kind == Entry::Audio && i >= 72 && i < 88);
+        if (!written) Check(buffer[i] == 0xA5, "XInput output guards remain intact");
+      }
+      if (e.kind == Entry::Caps)
+        Check(buffer[8] == 1 && buffer[9] == 1, "capabilities report gamepad type");
+      if (e.kind == Entry::Audio) {
+        for (size_t i = 0; i < 16; ++i)
+          Check(recomp::GPtr(out)[i] == 0 && recomp::GPtr(capture)[i] == 0,
+                "no emulated headset returns GUID_NULL");
+      }
+      if (e.kind == Entry::Vibration)
+        Check(recomp::Rd32(out) == 0, "vibration input is unchanged");
+      if (thunk == ord) std::memcpy(first, buffer, sizeof first);
+      else Check(std::memcmp(first, buffer, sizeof first) == 0,
+                 "named and ordinal calls produce identical output");
+    }
+  }
+  Check(ProcAddress(ModuleHandle("xinput1_4.dll"), "XInputGetDSoundAudioDeviceGuids") == 0,
+        "legacy DirectSound audio query is not exported by XInput 1.4");
+  Check(ProcAddress(ModuleHandle("xinput9_1_0.dll"), "#6") == 0,
+        "unimplemented XInput 9.1.0 ordinal stays unresolved");
+}
+
 void TestRealInput() {
   const gaddr thunk = ImportThunk("dinput8.dll", "DirectInput8Create");
   Check(thunk != 0, "DirectInput's handler has a thunk");
@@ -878,11 +997,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: hle_runtime_fixture "
                  "<stage|fail-load|data-fail|dep|static-fallback|modules|"
-                 "real-proc|real-d3d|real-audio|real-input>\n");
+                 "real-proc|real-d3d|real-audio|real-input|xinput32|xinput64>\n");
     return 2;
   }
-  if (!SetupGuest()) return 2;
   const std::string scenario = argv[1];
+  if (!SetupGuest(scenario == "xinput64")) return 2;
   if (scenario == "stage")
     TestStage();
   else if (scenario == "fail-load")
@@ -903,6 +1022,8 @@ int main(int argc, char** argv) {
     TestRealAudio();
   else if (scenario == "real-input")
     TestRealInput();
+  else if (scenario == "xinput32" || scenario == "xinput64")
+    TestXInput();
   else {
     std::fprintf(stderr, "unknown scenario: %s\n", scenario.c_str());
     return 2;

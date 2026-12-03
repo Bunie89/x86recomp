@@ -1,4 +1,4 @@
-// XInput 1.3 (xinput1_3.dll, by ordinal) on SDL gamepads. Up to four pads
+// XInput 1.3, 1.4 and 9.1.0 on SDL gamepads. Up to four pads
 // take the user indices in the order they connect and keep them until
 // they disconnect. SDL's gamepad layout is the Xbox controller's (south =
 // A, east = B, west = X, north = Y); stick Y is up in XInput and down in
@@ -178,9 +178,9 @@ void ReadGamepad(SDL_Gamepad* gp, uint8_t out[12]) {
 
 // XInputGetState(dwUserIndex, pState): XINPUT_STATE {dwPacketNumber,
 // XINPUT_GAMEPAD}; the packet number changes when the state does.
-HLE_NAMED("xinput1_3.dll", "#2", XInputGetState, 2) {
+HLE_NAMED_X("xinput1_3.dll", "#2", XInputGetState, 2, true) {
   std::lock_guard<std::mutex> l(g_mu);
-  Pad* p = PadAt(Arg(c, 0));
+  Pad* p = PadAt(uint32_t(Arg(c, 0)));
   if (!p) return ERROR_DEVICE_NOT_CONNECTED;
   if (!Arg(c, 1)) return ERROR_BAD_ARGUMENTS;
   uint8_t g[12];
@@ -202,9 +202,9 @@ void Rumble(Pad& p, uint16_t low, uint16_t high, uint32_t ms) {
 
 // XInputSetState(dwUserIndex, pVibration): XINPUT_VIBRATION
 // {wLeftMotorSpeed, wRightMotorSpeed}; held until changed.
-HLE_NAMED("xinput1_3.dll", "#3", XInputSetState, 2) {
+HLE_NAMED_X("xinput1_3.dll", "#3", XInputSetState, 2, true) {
   std::lock_guard<std::mutex> l(g_mu);
-  Pad* p = PadAt(Arg(c, 0));
+  Pad* p = PadAt(uint32_t(Arg(c, 0)));
   if (!p) return ERROR_DEVICE_NOT_CONNECTED;
   if (!Arg(c, 1)) return ERROR_BAD_ARGUMENTS;
   uint32_t v = Rd32(Arg(c, 1));
@@ -215,12 +215,12 @@ HLE_NAMED("xinput1_3.dll", "#3", XInputSetState, 2) {
 // XInputGetCapabilities(dwUserIndex, dwFlags, pCapabilities):
 // XINPUT_CAPABILITIES {Type, SubType, Flags, Gamepad, Vibration}: a
 // gamepad with every control and both motors.
-HLE_NAMED("xinput1_3.dll", "#4", XInputGetCapabilities, 3) {
+HLE_NAMED_X("xinput1_3.dll", "#4", XInputGetCapabilities, 3, true) {
   std::lock_guard<std::mutex> l(g_mu);
-  Pad* p = PadAt(Arg(c, 0));
+  Pad* p = PadAt(uint32_t(Arg(c, 0)));
   if (!p) return ERROR_DEVICE_NOT_CONNECTED;
-  uint32_t out = Arg(c, 2);
-  if (!out || Arg(c, 1) > 1) return ERROR_BAD_ARGUMENTS;
+  const gaddr out = Arg(c, 2);
+  if (!out || uint32_t(Arg(c, 1)) > 1) return ERROR_BAD_ARGUMENTS;
   uint8_t caps[20] = {};
   caps[0] = 1;  // XINPUT_DEVTYPE_GAMEPAD
   caps[1] = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD
@@ -230,6 +230,18 @@ HLE_NAMED("xinput1_3.dll", "#4", XInputGetCapabilities, 3) {
   std::memset(caps + 8, 0xFF, 8);    // stick ranges
   std::memset(caps + 16, 0xFF, 4);   // motors
   std::memcpy(GPtr(out), caps, sizeof caps);
+  return ERROR_SUCCESS;
+}
+
+// No controller-associated DirectSound headset endpoints are exposed by
+// the SDL-backed runtime. Windows returns GUID_NULL in this case.
+HLE_NAMED_X("xinput9_1_0.dll", "#3", XInputGetDSoundAudioDeviceGuids, 3, true) {
+  std::lock_guard<std::mutex> l(g_mu);
+  if (!PadAt(uint32_t(Arg(c, 0)))) return ERROR_DEVICE_NOT_CONNECTED;
+  const gaddr render = Arg(c, 1), capture = Arg(c, 2);
+  if (!render || !capture) return ERROR_BAD_ARGUMENTS;
+  std::memset(GPtr(render), 0, 16);
+  std::memset(GPtr(capture), 0, 16);
   return ERROR_SUCCESS;
 }
 
@@ -364,24 +376,26 @@ std::vector<XInputPad> XInputPads() {
 }
 
 // The same handlers by name, for GetProcAddress(xinput1_3.dll, "XInputGetState").
-static Registrar name_XInputGetState{"xinput1_3.dll", "XInputGetState", 2, &hle_XInputGetState};
-static Registrar name_XInputSetState{"xinput1_3.dll", "XInputSetState", 2, &hle_XInputSetState};
-static Registrar name_XInputGetCapabilities{"xinput1_3.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities};
+static Registrar name_XInputGetState{"xinput1_3.dll", "XInputGetState", 2, &hle_XInputGetState, true};
+static Registrar name_XInputSetState{"xinput1_3.dll", "XInputSetState", 2, &hle_XInputSetState, true};
+static Registrar name_XInputGetCapabilities{"xinput1_3.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities, true};
 
-// XInput 1.4 and 9.1.0 export the same implemented entry points. Their
-// module handles are provided, so a dynamically resolved import must find
-// the handlers too; export both the ordinals and the names.
-static Registrar xinput14_ord_state{"xinput1_4.dll", "#2", 2, &hle_XInputGetState};
-static Registrar xinput14_ord_vibration{"xinput1_4.dll", "#3", 2, &hle_XInputSetState};
-static Registrar xinput14_ord_caps{"xinput1_4.dll", "#4", 3, &hle_XInputGetCapabilities};
-static Registrar xinput14_state{"xinput1_4.dll", "XInputGetState", 2, &hle_XInputGetState};
-static Registrar xinput14_vibration{"xinput1_4.dll", "XInputSetState", 2, &hle_XInputSetState};
-static Registrar xinput14_caps{"xinput1_4.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities};
-static Registrar xinput910_ord_state{"xinput9_1_0.dll", "#2", 2, &hle_XInputGetState};
-static Registrar xinput910_ord_vibration{"xinput9_1_0.dll", "#3", 2, &hle_XInputSetState};
-static Registrar xinput910_ord_caps{"xinput9_1_0.dll", "#4", 3, &hle_XInputGetCapabilities};
-static Registrar xinput910_state{"xinput9_1_0.dll", "XInputGetState", 2, &hle_XInputGetState};
-static Registrar xinput910_vibration{"xinput9_1_0.dll", "XInputSetState", 2, &hle_XInputSetState};
-static Registrar xinput910_caps{"xinput9_1_0.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities};
+// XInput 1.4 shares the 1.3 ordinals for these functions. XInput
+// 9.1.0 uses #2 capabilities, #3 audio GUIDs, #4 state, #5 vibration.
+
+static Registrar xinput14_ord_state{"xinput1_4.dll", "#2", 2, &hle_XInputGetState, true};
+static Registrar xinput14_ord_vibration{"xinput1_4.dll", "#3", 2, &hle_XInputSetState, true};
+static Registrar xinput14_ord_caps{"xinput1_4.dll", "#4", 3, &hle_XInputGetCapabilities, true};
+static Registrar xinput14_state{"xinput1_4.dll", "XInputGetState", 2, &hle_XInputGetState, true};
+static Registrar xinput14_vibration{"xinput1_4.dll", "XInputSetState", 2, &hle_XInputSetState, true};
+static Registrar xinput14_caps{"xinput1_4.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities, true};
+static Registrar xinput910_ord_state{"xinput9_1_0.dll", "#4", 2, &hle_XInputGetState, true};
+static Registrar xinput910_ord_vibration{"xinput9_1_0.dll", "#5", 2, &hle_XInputSetState, true};
+static Registrar xinput910_ord_caps{"xinput9_1_0.dll", "#2", 3, &hle_XInputGetCapabilities, true};
+static Registrar xinput910_audio{"xinput9_1_0.dll", "XInputGetDSoundAudioDeviceGuids", 3,
+                                 &hle_XInputGetDSoundAudioDeviceGuids, true};
+static Registrar xinput910_state{"xinput9_1_0.dll", "XInputGetState", 2, &hle_XInputGetState, true};
+static Registrar xinput910_vibration{"xinput9_1_0.dll", "XInputSetState", 2, &hle_XInputSetState, true};
+static Registrar xinput910_caps{"xinput9_1_0.dll", "XInputGetCapabilities", 3, &hle_XInputGetCapabilities, true};
 
 }  // namespace recomp::hle

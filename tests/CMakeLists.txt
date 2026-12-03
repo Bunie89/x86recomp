@@ -283,10 +283,17 @@ if(WIN32)
     COMMAND $<TARGET_FILE:hle_runtime_fixture> real-audio)
   add_test(NAME hle_runtime_real_input
     COMMAND $<TARGET_FILE:hle_runtime_fixture> real-input)
+  add_test(NAME hle_runtime_xinput32
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> xinput32)
+  add_test(NAME hle_runtime_xinput64
+    COMMAND $<TARGET_FILE:hle_runtime_fixture> xinput64)
+  set_tests_properties(hle_runtime_xinput32 hle_runtime_xinput64 PROPERTIES
+    ENVIRONMENT "HLE_XINPUT_FIXTURE_BACKGROUND=1;HLE_XINPUT_FIXTURE_TEST_PAD=1")
   set_tests_properties(hle_runtime_stage hle_runtime_fail_load
     hle_runtime_dependency hle_runtime_static_fallback hle_runtime_modules
     hle_runtime_data_failure hle_runtime_real_proc
     hle_runtime_real_d3d hle_runtime_real_audio hle_runtime_real_input
+    hle_runtime_xinput32 hle_runtime_xinput64
     PROPERTIES
     TIMEOUT 60
     ENVIRONMENT_MODIFICATION "${_hle_fixture_path}")

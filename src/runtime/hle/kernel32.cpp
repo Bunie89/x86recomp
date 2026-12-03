@@ -395,11 +395,9 @@ HLE64("kernel32.dll", GetProcAddress, 2) {
       return 0;
     }
   }
-  if (name < 0x10000) {
-    WarnF("GetProcAddress by ordinal %u: not supported\n", uint32_t(name));
-    return 0;
-  }
-  std::string n = GStr(name);
+  // PE imports and HLE registrations use "#<ordinal>" as the key.
+  // Numeric Win32 GetProcAddress arguments resolve the same key.
+  std::string n = name < 0x10000 ? "#" + std::to_string(uint32_t(name)) : GStr(name);
   gaddr a = ProcAddress(mod, n);
   if (!a) SetLastError(kErrorProcNotFound);
   return a;
