@@ -1217,8 +1217,7 @@ uint32_t* CsField(gaddr cs, uint32_t off) {
 }
 
 // DebugInfo is -1, as Windows Vista and later leave it without debug
-// information: games test it to tell an initialised section (GTA IV's RAGE
-// takes its heap and other locks only when it is non-zero).
+// information: callers may use a nonzero value to identify an initialized section.
 void InitCs(gaddr cs, uint32_t spin) {
   std::memset(GPtr(cs), 0, Cs().size);
   WrPtr(cs, g_proc->x64 ? ~gaddr(0) : 0xFFFFFFFF);  // DebugInfo
@@ -1285,8 +1284,7 @@ void LeaveCs(gaddr cs) {
   uint32_t* owner = CsField(cs, Cs().owner);
   if (__atomic_load_n(owner, __ATOMIC_RELAXED) != CurrentThread()->tid) {
     // Released as Windows does, which does not check the owner: a game
-    // may hand a held section from one thread to another (GTA IV's job
-    // workers: one enters, another leaves). Ignoring it left the section
+    // may hand a held section from one worker to another. Ignoring it left the section
     // held for good and the next Enter waiting forever.
     static std::atomic<bool> noted{false};
     if (!noted.exchange(true))

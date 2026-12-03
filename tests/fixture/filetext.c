@@ -2,7 +2,7 @@
 // stream. Write A CRLF B, then check that seek-to-end reports four bytes and
 // ReadFile returns all four bytes unchanged. Windows CRT text mode would
 // expand the LF on write and strip the CR on read, so this catches both
-// halves of the regression through the same guest HLE path Fable uses.
+// halves of the regression through the guest HLE path.
 
 typedef unsigned long DWORD;
 typedef void* HANDLE;

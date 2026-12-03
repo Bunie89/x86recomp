@@ -121,9 +121,8 @@ inline constexpr float kRtReflectionSkyDistance = 65504.0f;
 inline constexpr float kRtReflectionFillPixels = 2.0f;
 inline constexpr float kRtReflectionFillCos = 0.9f;
 // With the checkerboard, wet ground (the stencil's, wetness above 0) whose
-// own specular intensity is below kRtReflectionSparseSpec (GTA IV's
-// lighting weights a wet surface's reflection at most 0.25, a shiny one's
-// 2 spec: below a half, not a full mirror) is traced one pixel of 2 x 2 a
+// own specular intensity is below kRtReflectionSparseSpec is traced at
+// one pixel of 2 x 2 a
 // frame, and one of
 // 4 x 4 where the cosine between the view and its normal is at least this
 // (seen from above: the Fresnel term near its least); the others filled

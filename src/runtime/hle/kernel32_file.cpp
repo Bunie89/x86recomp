@@ -171,7 +171,7 @@ std::string AbsGuest(std::string p) {
   std::replace(p.begin(), p.end(), '/', '\\');
   if (p.size() >= 2 && p[1] == ':') {
     // A drive without a following slash is relative to that drive's cwd,
-    // e.g. GTA IV's benchmark opens C:.\pc\data\Benchmark.cli.
+    // e.g. C:.\data\file.bin is relative to drive C's working directory.
     if (p.size() == 2 || p[2] != '\\') {
       const char drive = char(std::toupper(uint8_t(p[0])));
       const std::string cwd = GuestCurrentDir();

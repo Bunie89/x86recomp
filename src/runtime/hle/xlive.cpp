@@ -3,7 +3,7 @@
 // LIVE), there is no LIVE matchmaking, no marketplace content and no
 // achievements. Exports are by ordinal only. The behaviour follows
 // xliveless (ThirteenAG's Ultimate-ASI-Loader, MIT), the stand-in the
-// community uses for GTA IV and other GFWL games: the same fake XUID, so
+// community uses for GFWL games: the same fake XUID, so
 // save folders keyed by it match, and the same notification sequence after
 // a listener is created.
 //

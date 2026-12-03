@@ -293,8 +293,8 @@ struct RtMeshKeyHash {
 // draws place the scene and vote for the frame's camera. Other: another
 // pass's that tests and writes depth and writes no colour, or writes it only
 // to single-channel float targets (a shadow map's casters, the map's depth
-// kept in colour as well, as GTA IV's cascades keep their light-space depth
-// in R32F; with `other_color` any such pass: reflections, environment maps
+// kept in colour as well, e.g. light-space depth in R32F; with `other_color`
+// any such pass: reflections, environment maps
 // and models drawn into textures are then taken too, which a game may leave
 // out by its filter): static meshes only, placed by their world matrix
 // alone, so that what the main camera does not see (behind or beside it)

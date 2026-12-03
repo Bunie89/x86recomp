@@ -194,7 +194,7 @@ struct GameConfig {
 
   // Physical memory a 32-bit guest is told the machine has
   // (GlobalMemoryStatus[Ex]), in MiB; available is three quarters of it.
-  // Games check a minimum (GTA IV wants 1.5 GiB) or size caches from it.
+  // Games may check a minimum or size their caches from this value.
   uint32_t total_phys_mb = 1024;
 
   // Called on ExitProcess, which ends the process at once (_Exit): what

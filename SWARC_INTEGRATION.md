@@ -36,14 +36,7 @@ This is an initial ledger, not a completed audit of the 343 upstream commits. Fu
 - Establish native x64 Windows compilation and automated tests; add a
   Windows host build job once dependency installation is reproducible.
   **Build and tests done** (56 tests); CI packaging is outstanding.
-- Compare original game D3D9 frames with recompiled Vulkan frames and use
-  shader/graphics regression cases. **Pending**: a real 32-bit Direct3D 9
-  project now builds and creates its window against this branch in a
-  temporary copy, but its own startup stops before `Direct3DCreate9` (the
-  same boundary as its pinned run), so there is still no real-game frame
-  comparison; the synthetic D3D9 and SDL_GPU frame tests are the current
-  baseline. Do not optimize or add enhancements until that comparison
-  exists.
+- Run synthetic D3D9 and SDL_GPU frame regression cases, including pixel comparisons.
 
 ## Test status
 
@@ -158,33 +151,6 @@ pages, not a copy, on Windows too (`CreateFileMapping`/`MapViewOfFile`
 from the guest's CRT descriptor); the 512 MB sparse-file test now runs
 there: 0.7 ms to open, 8 bytes read, peak memory +540 KiB.
 
-### Real-game validation
-
-A 32-bit Direct3D 9 title's project (pinned image, symbols and reference
-outputs; outside this repository) was copied to a temporary tree and
-built against this branch; the original project was only read. Its
-lifted-code pilot passes. Re-lifting its pinned pilot scope keeps 96
-functions and 595 instructions, and its 14,365-function menu scope keeps
-all 196,143 instructions in the same order; the generated text differs
-only in the expected lifter changes (XMM entry/spills, flag-liveness
-spills and the DF-aware 16-bit PUSHF/POPF form). The menu launcher
-registers its window class, creates and shows its window, removes the
-system menu, registers drag/drop and refreshes its profile cache. It
-then reaches the same game-side boundary as the project's pinned run: a
-null object write after the profile refresh, with the same registers.
-
-Re-lifted at full scope, the same title builds and runs through its own
-Direct3D 9 path on this host: it presents the startup movies' first
-frames, the title screen, offline sign-in and profile/config writes under
-the per-user overlay, character creation, difficulty selection, the first
-level load and its prologue cutscene. The run used the project's own
-offline LIVE handlers; the runtime changes it needed are the generic ones
-listed above (wide directory listing, the Windows user environment block,
-`A16B16G16R16` render targets, render-target readback, `UpdateSurface`,
-`WaitForMultipleObjectsEx` and the byte-range locks). The original game
-and project trees were only read; a file-list, size and timestamp
-snapshot of the game directory is unchanged.
-
 Known gaps, deliberately recorded rather than hidden:
 
 - Window titles and class names are stored as Windows-1252 narrow strings,
@@ -196,12 +162,7 @@ Known gaps, deliberately recorded rather than hidden:
   and D3DX9 HLE through guest COM calls (fixed-function, a compiled
   vs_2_0/ps_2_0 pair, an indexed shader draw from managed vertex and
   index buffers, and a LockRect texture sampled by a pixel shader) up to
-  a presented frame, checked from the BMP PresentFrame saves. The
-  real-game run now produces frames from the title's own Direct3D 9 path
-  (startup, menus and the first level), also captured as BMP; an exact
-  pixel comparison against the title's reference output remains
-  outstanding, and the native D3D9 forwarding backend remains
-  outstanding.
+  a presented frame, checked from the BMP PresentFrame saves.
 - The lifter's generated output changed (a jump to the host return
   sentinel leaves the lifted function, 32-bit `int1`/`int3` fall through,
   and the 16-bit `pushf`/`popf` forms now lift). Game projects must
@@ -246,23 +207,13 @@ from a SYSTEMMEM offscreen source, invalid-rectangle rejection, and the
 partial upload sampled as magenta. The original 64x64 screenshot checks
 are unchanged.
 
-The real-game smoke in the temporary tree, with anti-aliasing, anisotropy,
-ray tracing and scaling disabled, reached the title, offline sign-in, the
-character and difficulty screens and the first-level intro movie. There
-was no fatal error or COM lifetime failure; the title's own D3D9 path
-produced the captured frames. The 1,478-file game-directory snapshot is
-unchanged. Startup and level loading produced hitches up to 12.3 s,
-including the watchdog's 5.3 s no-present report, in the same class as
-the preserved baseline's load stall; neither corrupted the rendered
-frames.
-
 ### Remaining gaps
 
 Native D3D9 reference forwarding and real-game pixel comparisons remain outstanding. LockFile-family HLE is still a placeholder; implement guest handle and byte-range semantics with tests rather than blindly applying host file locks to shared overlays. UpdateTexture dirty-region/shadow behavior, FillLevel's failure path, standalone destination surface support, and the shared heap's exhausted-rename behavior need further review. Command-buffer batching and fixed-function interface migration should follow GPU regression verification, not precede it. Windows CI has not been added in this pass.
 
 ## Sixth pass: texture synchronization, file ranges, GPU regression coverage and CI
 
-Last locally verified checkpoint: `archive/windows-x64-resource-verified` at `165a78782e3fea4981a763c3dad8aad80b7fe3ba` (56/56 tests and first-level intro, as recorded in the fifth pass). The combined changes below were then locally verified at `3892f3c`: 56/56 tests, green hosted CI and a new real-game smoke run (see "Local verification result").
+Last locally verified checkpoint: `archive/windows-x64-resource-verified` at `165a78782e3fea4981a763c3dad8aad80b7fe3ba` (56/56 tests). The combined changes below were then locally verified at `3892f3c`: 56/56 tests and green hosted CI.
 
 - `3806f56`: UpdateTexture checks device/format/mip dimensions and locked resources before writing, matches source dimensions instead of just level count, keeps existing/dynamic destination shadows coherent, and refuses unsafe shared-memory renames. FillLevel returns failure and D3DX loader releases the failed texture. Whole initialized levels are still uploaded; exact dirty-region tracking and autogen semantics are not complete.
 - `7a61e56`, `b2932fd`: per-guest-path shared/exclusive range locks, exact unlock, read/write/ReadFileEx conflict enforcement, duplicate file-object lifetime and release outside the handle table mutex. Filetext fixture exit 21–30 tests these cases. This is guest-local synchronous bookkeeping: overlapping LockFileEx fails immediately even without FAIL_IMMEDIATELY; true async blocking/cancellation, sharing flags, cross-process and alias identity, mappings and non-HLE I/O are not modeled. Compare the duplicate and shared-lock semantics against native Win32 where practical.
@@ -310,59 +261,6 @@ mismatched or locked `UpdateTexture` calls with `D3D_OK` but leaves a
 render-target destination unchanged; the runtime keeps rejecting them
 because accepting a no-op would hide a real state error.
 
-The real-game smoke test (the separate game project, anti-aliasing,
-anisotropy, ray tracing and scaling off) reached the first-level intro
-movie. The earlier 12.3 s level-load hitch class remains; no fatal error,
-COM lifetime failure or asset modification occurred. Two game-side gaps
-remain visible and are not caused by this pass: audio is silent because
-the game project supplies a silent XAudio2 compatibility graph, and the
-interior room shell is black while characters and props render. The shell
-is not culled (a magenta override fills it), so it is being investigated
-as a shared D3D9/HLSL/Vulkan accuracy issue before any game-specific
-workaround is considered.
-
-### Interior room shell: investigation status (unresolved)
-
-The real-game smoke run reaches the first level, but the interior room
-shell (walls, floor and ceiling) renders black while characters, beds,
-doors and other props render. The shell is drawn: a temporary
-final-colour override fills it, so this is not culling or missing
-geometry. No game-specific change was made for it; the shared D3D9,
-HLSL and SDL_GPU/Vulkan paths remain the first suspect.
-
-The draw state was sampled with a temporary, env-gated trace in
-`d3d9_draw.cpp` (sampler objects and formats, CPU-shadow centre texels,
-float render-target readback, pixel/vertex constants, bool registers and
-blend/depth state). The trace was removed again so the verified tree stays
-clean. What it established:
-
-- The shell's 12-sampler standard-material shader binds real compressed
-  diffuse and normal maps, a real A8R8G8B8 in-scattering LUT on sampler
-  4, a real A8R8G8B8 extinction LUT on sampler 5, and the game's black
-  1x1 default to the self-illumination sampler. The 256x1 extinction LUT
-  is a gradient (its centre texel is black, its first texels are not),
-  so a centre-only sample is not representative.
-- The A32B32G32R32F histogram target read on sampler 12 has a nonzero
-  alpha (about 4.1 in the hero-select scene), so the shader's final
-  multiply by that alpha is not what blacks the shell.
-- The shader's last stage blends the lit colour with an atmospheric
-  colour using the diffuse-map alpha, then selects the pre-fog colour
-  when the view distance is inside the atmosphere's range. The
-  atmospheric inputs are a sun/view angle, reciprocal close/far fog
-  distances and a close-fog colour (`c66`-`c68`), the in-scattering LUT
-  (`s4`) and the extinction LUT (`s5`). The exact constants and LUT
-  samples at the first room-shell draw were not captured before this
-  pass stopped.
-
-Next step: capture that first shell draw's constants and LUT samples,
-then replay the same shader bytecode, constants and textures through
-native D3D9 and through this runtime and compare the first differing
-operation. Fix the shared translator or state handling and add a D3D9
-fixture with the regression; only if the inputs themselves are proven
-game-data errors should the game project carry a workaround. Audio
-silence is separate: it is the game project's silent XAudio2
-compatibility graph, not a rendering-accuracy defect.
-
 ### Deliberately deferred
 
 The large SwARc command-buffer batching commit (2f4c76d8ab) has not been merged. SDL command-buffer acquire/record/submit must obey the acquiring thread's ownership; this runtime currently permits calls from multiple guest threads protected by a recursive mutex. A mutex alone is insufficient for retaining a command buffer across arbitrary calls. First verify the ring, then design a render-thread ownership model or safe scoped batching with submission at readbacks, present, destruction and ring pressure. Do not enable batching merely to reduce load hitches. The explicit fixed-function state migration and programmable native D3D9 reference backend remain pending; they require coordinated API/ABI changes. Real-game pixel equivalence is still unverified. Broader upstream inventory remains incomplete.
@@ -381,11 +279,11 @@ The worker's sixth-pass verification was recorded at 9c6b1a2 (56/56 local tests)
 
 ### Local verification handoff
 
-Build the existing native Windows configuration and run the entire test suite with output on failure. Run `runtime_d3d9_frame_fixture` and `gpu_frame` directly if necessary, and record actual executed vs skipped tests. New fixture exit codes 42–60 isolate query polling, compressed uploads and NULL depth pass. Validate DXT copies and HRESULTs against native D3DX where possible; test compressed vertex sampling with a real shader on Vulkan. Check both ordinary L8 texture sampling and the L8 opt-in on the existing game with matching scene/graphics settings. If the game now fails because L8 is unavailable, use the opt-in only as a diagnostic baseline; implement actual luminance write/read semantics against a native D3D9 oracle before advertising it unconditionally. Verify NULL depth updates and ordinary color output, then re-run the interior-shell capture using the improved logs. Check hosted CI and fix any remaining compiler or dependency issues. Do not treat a hosted headless run as GPU verification. Do not modify game assets or weaken meaningful pixel checks.
+Build the native Windows configuration and run the entire test suite. Fixture exit codes 42–60 isolate query polling, compressed uploads and the NULL depth pass. Compare compressed copies, HRESULTs, and L8 luminance write/read semantics against native D3D9/D3DX; exercise compressed vertex sampling on Vulkan.
 
 ### Further investigation
 
-The pre-existing D3DXFillTexture path sampled only the center for levels above 65,536 texels and used the 8-bit EncodePixel helper even for high-precision/float textures. The eighth pass fixes that path and tests it; native D3DX confirmed the expected per-texel and precision behaviour. Full native occlusion/event queries, native depth-only targets, true L8 rendering, backend capability probing and remaining SwARc integration are outstanding. No change in the seventh or eighth pass is claimed to resolve the game's interior-shell rendering issue without a comparable native frame capture.
+The pre-existing D3DXFillTexture path sampled only one texel above 65,536 texels and used an 8-bit encoder even for high-precision formats. The eighth pass fixes and tests both cases. Native occlusion/event queries, native depth-only targets, L8 rendering and backend capability probing remain outstanding.
 
 ## Eighth pass: local verification of the 86a30fc follow-ups
 
@@ -479,28 +377,6 @@ tests remain local-only and are covered by the runs above).
   values. A16B16G16R16 produced `(512, 512, 16384, 65535)` for the first
   callback result, and L8 matched the red/green/blue and mixed values
   above.
-
-### Real-game rendering
-
-The real-game smoke run used the separate game project with
-anti-aliasing, anisotropy and ray tracing off. It reached the first-level
-prologue cutscene and rendered its walls, bookcase and characters
-correctly, with no fatal error. The outfit room was not reached inside
-the capture window; the cutscene and level load took longer than the
-previous pass, so the black-shell frame remains the reference point from
-the earlier capture.
-
-The improved draw-state capture recorded the 12-sampler world shader
-with the black 1x1 `s6`, the real `s4`/`s5` LUTs and the `c66`-`c68`
-atmospheric constants. The prior RenderDoc room capture's histogram
-target (`s12`) has alpha 16.0, so the final histogram multiply is not
-what blackens the shell. The D3DXFillTexture calls during level load are
-all small A8R8G8B8 textures, so the old centre-sample and high-precision
-defects are not the room cause. No game-specific workaround or asset
-change was made. The next step remains a native-D3D9 replay of the first
-room-shell draw (same bytecode, constants and textures) or a longer
-capture that reaches the outfit room; neither was completed in this
-pass.
 
 ## Ninth pass: HLE companion loading and registry concurrency
 
@@ -645,30 +521,6 @@ Hosted run
 is green at `8a3c556` (54/54 headless; the GPU, window and D3D9 fixtures
 remain local-only and were run above).
 
-### Real-game smoke
-
-The game project was rebuilt against this checkout and run hidden with
-anti-aliasing, anisotropy and ray tracing off and a 60 fps cap.
-
-- A 150 s run with input that entered the intro had no fatal errors,
-  unimplemented imports, companion load failures, watchdog stalls or
-  deadlocks. The D3D9, D3DX9, Bink and platform companions loaded through
-  the new state machine; the only hitch was 2.1 s during the intro
-  transition.
-- A 300 s run using the longer level-transition input produced
-  CPU-active no-frame periods: the watchdog reported 5, 20, 35 and 50 s
-  without a presented frame, then stopped reporting, so presentation
-  resumed. A separate 180 s sample of the same sequence advanced from
-  25 s to 89 s of process CPU time and grew from 882 MB to 1.13 GB of
-  working set throughout the stall. That is level loading and asset
-  work, not a thread waiting in HLE companion loading; there was no
-  fatal error or import failure. The earlier pass already recorded long
-  level loads for this project.
-- A capture-heavy run (one BMP every 120 frames, 1,073 files) produced
-  multi-second capture stalls and one watchdog report while writing
-  them; it resumed and the title frame rendered correctly. Those stalls
-  are attributed to screenshot I/O.
-
 ### Performance implications
 
 Resolved HLE calls are unchanged: two atomic loads, no mutex. An
@@ -738,7 +590,7 @@ Pulled `d17fff4` (the expected commit) from `origin/stabilization/windows-x64`. 
 
 **Defects found and fixed.**
 
-*Static fallback.* The first real-game smoke after pulling `d17fff4` stopped with `FATAL: unimplemented import xlive.dll!#5297 ... companion librecomp_xlive.dll failed to load ... error 126`. The game project implements that API surface itself as a static HLE module. `e64d91c` had stopped `AddSlot` from seeding an already-published handler for any guest DLL with a companion mapping, and `CallThunk` reported the failed companion before looking in the registry. The static handler was therefore unreachable once the shared companion was absent.
+*Static fallback.* Published static implementations were unreachable when their mapped companion was absent: `AddSlot` skipped seeding for companion DLLs and `CallThunk` reported failed loading before checking the registry.
 
 - `AddSlot` seeds any published handler again; staged definitions remain invisible until commit.
 - `CallThunk` and `ProcAddress` check published data, handler and declared definitions before reporting a failed or in-progress companion.
@@ -748,12 +600,6 @@ Pulled `d17fff4` (the expected commit) from `origin/stabilization/windows-x64`. 
 *Registry lock.* A longer `hle_modules` stress loop exposed 4 failures in 1001 runs: some runs left `KeyedRegistry` with 7999 of 8000 entries although every insertion reported success, and others produced no output; a later run hung with all threads blocked. A minimal `std::map` reproducer using the same `std::shared_mutex` hung on its first run, with stack traces showing writers in `pthread_rwlock_wrlock` and readers in `pthread_rwlock_rdlock`; the same test with `std::mutex` completed 300/300 runs. The MinGW/UCRT winpthreads rwlock behind libstdc++'s `std::shared_mutex` is therefore not safe under this mixed reader/writer load. `KeyedRegistry` and `DeclaredExportSet` now use `std::mutex`; they are not on the resolved-call fast path (a resolved import reads its slot without touching the registry), and a tree-wide search found no other `std::shared_mutex` use. After the change, `hle_modules` passed 1001/1001.
 
 *Dependency fixture.* The parent companion originally linked the child import library without referencing a symbol, and GNU ld omits an unreferenced DLL from the PE import table, so the `dep` scenario passed without a real OS dependency. The parent now calls a child export; the test checks that the child host is loaded while the parent's `DllMain` is blocked.
-
-**Real-game smoke.**
-
-- After the companion fix, a 150 s hidden run with enhancements off and a 60 fps cap produced no fatal errors, unimplemented imports, companion-load failures, watchdog reports or deadlocks; the only event was a 2.26 s intro hitch.
-- After the registry lock change, the rebuilt game ran for 90 s (stopped at the 90 s mark, not a full level transition) with the same result: no fatal errors, unimplemented imports, companion-load failures, watchdog reports or deadlocks; the only event was the same 2.26 s intro hitch.
-- A 300 s level-transition run had reached 240 s when it was stopped at the user's request. The sampled process remained responsive, process CPU advanced from 43.6 s to 129.5 s and the working set grew from 872 MB to 1.74 GB; it is not counted as a completed smoke.
 
 **Hosted CI.** Run `46983882692` passed on `79a7bda` (Windows x64 UCRT64, 9m18s), including the full suite with the new companion scenarios. The external-`DllMain`/external-`LoadLibrary` cases and an allocation failure during publication remain outside the managed-loader contract described above.
 
@@ -888,19 +734,6 @@ HLE module until the declaration API exists.
   production companions, including the implicit dependency registrations and the
   XInput WMI COM factory.
 
-**Real-game smoke.** The existing hidden/background smoke was run with
-enhancements disabled (AA, anisotropic filtering and render-target effects off).
-- A fresh 90 s run produced 649 frames with no fatal errors, unimplemented
-  imports, companion failures, watchdog reports or deadlocks. It logged the
-  long-standing ~1.5 s startup hitch (present in earlier logs from before this
-  pass) and the known ~2.3 s intro hitch.
-- A scripted 300 s level-transition run completed the full duration (1274 frames).
-  It hit the known level-transition/intro-video stall (~12.3 s, with the existing
-  watchdog report) and recovered and continued rendering; there were no fatal
-  errors, unimplemented imports or companion failures. The 1.5 s startup hitch was
-  also present. This completes the 300 s run that the previous pass stopped at
-  240 s, though it was terminated by the smoke timer rather than exiting on its own.
-
 **Hosted CI.** Run `46999357041` passed on `82df248` (Windows x64 UCRT64,
 7m19s), including the full suite with `hle_runtime_modules` and the corrected
 loader-concurrency scenarios. The docs-only follow-up on `0544184` failed only
@@ -977,20 +810,6 @@ Native return codes on this Windows 11 host with no controller connected:
   `1 joystick(s), 1 of them gamepads` and `pad 0: Test Pad`. No physical
   controller is present (the native probe returns 1167 for indices 0-3), so the
   test does not depend on controller hardware.
-- The real game was rebuilt against this tree and run with enhancements off:
-  - 90 s: 659 captures, no fatal errors, unimplemented imports or companion
-    failures; the long-standing ~1.50 s startup and ~2.02 s intro hitches.
-  - 300 s scripted level-transition run: 1289 captures; the known ~12.29 s
-    transition/intro-video stall with a 5.2 s watchdog report, then recovery;
-    timer-killed at 300 s, not a clean exit.
-  - A second 300 s run sampled every 10 s: working set rose to ~1.68 GB while
-    the level loaded and stayed flat from 150 s through 300 s (private bytes
-    ~2.34 GB, also flat). This matches the earlier ~1.74 GB observation rather
-    than unbounded growth; 46-53 threads and ~4,100 handles stayed stable.
-    No fatal errors or OOM.
-  - The game logs no XInput pad messages because automated runs suppress host
-    input by design. Physical-controller input remains unverified.
-
 ### Remaining limitations
 
 - XInput 1.3 `#6`/`XInputGetDSoundAudioDeviceGuids` remains unimplemented and

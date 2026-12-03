@@ -920,8 +920,8 @@ kernel void rt_convert_cs(const device float4* cap [[buffer(0)]], device packed_
   // camera's size, not the world's.)
   const float4 c = cap[i] - p.t;
   const float3 w = float3(dot(c, p.n0), dot(c, p.n1), dot(c, p.n2));
-  // A vertex a zero bone matrix put at the world's origin (a part the
-  // game hides: GTA IV's people and vehicles do so): its triangles have no
+  // A zero bone matrix can hide a part by putting its vertices at the
+  // world origin: its triangles have no
   // area there, but they stretched their BLAS's bounds from the person to
   // the origin, hundreds of metres, a box rays all over the view entered.
   // NaN: Metal leaves such a triangle out of the BLAS (in a build, and in a

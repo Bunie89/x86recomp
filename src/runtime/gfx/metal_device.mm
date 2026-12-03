@@ -3630,9 +3630,7 @@ class MetalDevice final : public Device {
   // stays near the first's. A game sets the world matrix once for each
   // whole it draws (a person, a vehicle) even where its skinned shaders
   // place the vertices by the bones alone, and each part's palette holds
-  // only that part's bones (GTA IV: the same c0-c3 over a person's three
-  // or four parts and a vehicle's, other values from one whole to the
-  // next; the bones differing between parts). Bone 0's translation (the
+  // only that part's bones. Bone 0's translation (the
   // palette's first matrix, D3D's 4x3 columns: the .w of its three
   // registers) within kActorReach of the actor's first part keeps a whole
   // left with another's matrix apart. A wrong guess either way costs only
@@ -3721,10 +3719,9 @@ class MetalDevice final : public Device {
     // The world matrix where the game keeps it, read by this shader (so set
     // for this draw), and the world-view-projection its position is made
     // with (found in its bytecode). Another view's draw is placed by its
-    // world matrix alone: one whose position is made otherwise (GTA IV's
-    // cascades: the world point times the light's matrix, its depth in
-    // colour) is taken without it, its triangles not culled and their
-    // winding the world matrix's.
+    // world matrix alone: a shader can instead project with a light matrix
+    // and store depth in colour. Take those triangles without culling
+    // and use the winding of the world matrix.
     const bool by_world = view == RtView::Other && vs.position_matrix < 0;
     if (rt_world_ < 0 || (vs.position_matrix < 0 && !by_world) || !d.vs_float)
       return rt->Skip(RtSkip::NoMatrices);
@@ -5820,9 +5817,8 @@ void main() {
   // SMAA over the finished frame, from the back buffer straight into the
   // front one (what Present shows; the back buffer's contents after
   // Present are undefined in D3D9). On the frame as a whole (its HUD too):
-  // drawing the scene into another target for the filter (the upscalers'
-  // composite redirect, every full-size target marked) cost GTA IV as much
-  // as 20 ms a frame at 3440x1440.
+  // drawing the scene into a separate full-size target adds a costly
+  // intermediate at high resolutions.
   void SmaaFrame() { SmaaEncode(backbuffer_, front_); }
 
   // The composite is done (at the internal resolution): upscaled into the

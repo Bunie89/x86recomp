@@ -598,7 +598,7 @@ HLE_NAMED("dsound.dll", "IDirectSound8::CreateSoundBuffer", DS8_CreateSoundBuffe
   b->voice->dsound = true;
   b->voice->ds3d = true;
   // Read close to the play cursor: games refill the part just played on
-  // notifications (GTA IV: 7 segments of 512 frames) or from the write
+  // notifications, or refill starting at the write
   // cursor, which is where the mixer has read up to.
   b->voice->read_chunk = 64;
   b->voice->state = audio::Voice::State::Paused;
@@ -623,7 +623,7 @@ HLE_NAMED("dsound.dll", "IDirectSound8::DuplicateSoundBuffer", DS8_DuplicateSoun
   b->voice->dsound = true;
   b->voice->ds3d = true;
   // Read close to the play cursor: games refill the part just played on
-  // notifications (GTA IV: 7 segments of 512 frames) or from the write
+  // notifications, or refill starting at the write
   // cursor, which is where the mixer has read up to.
   b->voice->read_chunk = 64;
   b->voice->state = audio::Voice::State::Paused;
