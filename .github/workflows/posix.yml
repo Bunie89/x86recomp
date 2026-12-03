@@ -1,0 +1,53 @@
+name: Linux and macOS build verification
+on:
+  push:
+    branches: [main, 'development/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18-dev ninja-build pkg-config \
+            glslang-dev glslang-tools spirv-tools libavformat-dev libavcodec-dev \
+            libavutil-dev libswscale-dev libwayland-dev libxkbcommon-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+          git clone --depth 1 --branch release-3.4.0 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl"
+          cmake -S "$RUNNER_TEMP/sdl" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
+            -DSDL_TEST_LIBRARY=OFF -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-install"
+          cmake --build "$RUNNER_TEMP/sdl-build" --target install
+          echo "CC=clang-18" >> "$GITHUB_ENV"
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
+          echo "LLVM_ROOT=/usr/lib/llvm-18" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/sdl-install" >> "$GITHUB_ENV"
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja sdl3 ffmpeg llvm@22 glslang spirv-cross
+          llvm="$(brew --prefix llvm@22)"
+          echo "LLVM_ROOT=$llvm" >> "$GITHUB_ENV"
+          echo "CC=$llvm/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          cmake -S . -B build/posix -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DRECOMP_LLVM_ROOT="$LLVM_ROOT"
+          cmake --build build/posix --parallel 3
+      - name: Run portable headless tests
+        run: |
+          ctest --test-dir build/posix --output-on-failure --no-tests=error \
+            -R '^(guest_memory|hle_modules|display_modes|hlsl_frontend|hlsl_bytecode)$'
