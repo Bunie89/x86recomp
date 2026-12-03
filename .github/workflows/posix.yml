@@ -15,6 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Hosted CI for this repository only obtained the Intel macOS runner;
+        # the arm64 labels stayed queued. This builds every macOS code path
+        # but does not verify arm64 code generation.
         os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
