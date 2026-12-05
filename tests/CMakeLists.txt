@@ -409,7 +409,7 @@ add_test(NAME guest_memory COMMAND guest_memory_test)
 # 0x401000); LDFLAGS are extra linker options for fixtures with a custom
 # section layout.
 function(recomp_add_runtime_fixture test_name guest_name source)
-  cmake_parse_arguments(FIX "FAST_FAULT_CONTEXT;X64" "MANIFEST;LAUNCHER;FUNCTIONS3;FATAL_VA"
+  cmake_parse_arguments(FIX "FAST_FAULT_CONTEXT;EXPECT_FAULT;X64" "MANIFEST;LAUNCHER;FUNCTIONS3;FATAL_VA"
     "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
   set(_fix "${CMAKE_CURRENT_BINARY_DIR}/fixture-${guest_name}")
   file(MAKE_DIRECTORY "${_fix}/symbols" "${_fix}/generated")
@@ -490,7 +490,7 @@ function(recomp_add_runtime_fixture test_name guest_name source)
   target_compile_options(${test_name}_launcher PRIVATE -O2
     -fno-strict-aliasing ${RECOMP_X87_FP_FLAGS})
   target_link_libraries(${test_name}_launcher PRIVATE recomp_runtime)
-  if(FIX_FAST_FAULT_CONTEXT OR FIX_FATAL_VA)
+  if(FIX_EXPECT_FAULT OR FIX_FATAL_VA)
     add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}"
       "-DLAUNCHER=$<TARGET_FILE:${test_name}_launcher>"
       "-DIMAGE=${_fix}/${guest_name}.exe"
@@ -561,7 +561,7 @@ if(WIN32)
     recomp_add_runtime_fixture(runtime_fault_context_fixture fault_context fault_context.c
       MANIFEST fault_context.manifest)
     recomp_add_runtime_fixture(runtime_fault_context_fast_fixture fault_context_fast fault_context.c
-      MANIFEST fault_context.manifest FAST_FAULT_CONTEXT)
+      MANIFEST fault_context.manifest FAST_FAULT_CONTEXT EXPECT_FAULT)
     add_test(NAME lift_fault_context_classification COMMAND "${CMAKE_COMMAND}"
       "-DGENERATED=${CMAKE_CURRENT_BINARY_DIR}/fixture-fault_context/generated/gen_000.cpp"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/fault_context_classification.cmake")
@@ -570,14 +570,32 @@ if(WIN32)
     recomp_add_runtime_fixture(runtime_scoped_fixture scoped scoped.s
       MANIFEST scoped.manifest LAUNCHER scoped_launcher.cpp
       LDFLAGS "-Wl,--section-start,.extcode=0x406000")
-    add_test(NAME runtime_scoped_excluded
+    recomp_add_runtime_fixture(runtime_scoped_fast_fixture scoped_fast scoped.s
+      MANIFEST scoped.manifest LAUNCHER scoped_launcher.cpp FAST_FAULT_CONTEXT
+      LDFLAGS "-Wl,--section-start,.extcode=0x406000")
+    foreach(mode IN ITEMS scoped scoped_fast)
+      add_test(NAME runtime_${mode}_excluded
+        COMMAND "${CMAKE_COMMAND}"
+          "-DLAUNCHER=$<TARGET_FILE:runtime_${mode}_fixture_launcher>"
+          "-DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/fixture-${mode}/${mode}.exe"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/scoped_excluded.cmake")
+      set_tests_properties(runtime_${mode}_excluded PROPERTIES
+        ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
+    endforeach()
+    add_test(NAME lift_scoped_return_jump_validation
       COMMAND "${CMAKE_COMMAND}"
-        "-DLAUNCHER=$<TARGET_FILE:runtime_scoped_fixture_launcher>"
+        "-DLIFTER=$<TARGET_FILE:recomp_lift>"
         "-DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/fixture-scoped/scoped.exe"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/scoped_excluded.cmake")
-    set_tests_properties(runtime_scoped_excluded PROPERTIES
+        "-DSYMBOLS=${CMAKE_CURRENT_BINARY_DIR}/fixture-scoped/symbols"
+        "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixture/scoped.manifest"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/fixture-scoped/validation"
+        "-DPRECISE=${CMAKE_CURRENT_BINARY_DIR}/fixture-scoped/generated/gen_000.cpp"
+        "-DFAST=${CMAKE_CURRENT_BINARY_DIR}/fixture-scoped_fast/generated/gen_000.cpp"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/scoped_return_jump_validation.cmake")
+    set_tests_properties(lift_scoped_return_jump_validation PROPERTIES
       ENVIRONMENT_MODIFICATION
-      "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
+      "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_image>")
     # 00401000 is FillCallback: D3DXFillTexture calls it indirectly, so the
     # entry's callees do not discover it.
     recomp_add_runtime_fixture(runtime_d3d9_frame_fixture d3d9_frame d3d9_frame.c

@@ -217,7 +217,7 @@ bool Program::LoadManifest(const std::string& path, std::string* err) {
   std::vector<std::pair<int, uint64_t>> return_sites;
   struct ContinuationSite {
     int line;
-    uint64_t target;
+    std::vector<uint64_t> targets;
     bool popped_return;
   };
   std::map<uint64_t, ContinuationSite> continuation_sites;
@@ -314,14 +314,26 @@ bool Program::LoadManifest(const std::string& path, std::string* err) {
       replaced.insert(va);
       if (!name.empty()) names[va] = name;
     } else if (kind == "call_continuation" || kind == "return_jump") {
-      std::istringstream args(name);
-      std::string target_s, extra;
-      uint64_t target = 0;
-      if (!(args >> target_s) || args >> extra || !ParseVa(target_s, &target))
-        return fail(kind + " needs one return address");
+      const bool popped_return = kind == "return_jump";
+      std::vector<uint64_t> targets;
+      if (popped_return) {
+        if (name.empty()) return fail("return_jump needs return addresses");
+        std::set<uint64_t> seen;
+        for (const std::string& token : Split(name, ',')) {
+          uint64_t target = 0;
+          if (!ParseVa(token, &target) || target > UINT32_MAX)
+            return fail("invalid return_jump return address: " + token);
+          if (!seen.insert(target).second)
+            return fail("duplicate return_jump return address: " + token);
+          targets.push_back(target + delta);
+        }
+      } else {
+        uint64_t target = 0;
+        if (!ParseVa(name, &target)) return fail(kind + " needs one return address");
+        targets.push_back(target + delta);
+      }
       if (!continuation_sites
-               .emplace(va, ContinuationSite{no, target + delta,
-                                             kind == "return_jump"})
+               .emplace(va, ContinuationSite{no, std::move(targets), popped_return})
                .second)
         return fail("duplicate " + kind + " site");
     } else if (kind == "jumptable" || kind == "ret_targets") {
@@ -405,11 +417,16 @@ bool Program::LoadManifest(const std::string& path, std::string* err) {
            operand.mem.segment != ZYDIS_REGISTER_SS) ||
           operand.mem.base != ZYDIS_REGISTER_ESP ||
           operand.mem.index != ZYDIS_REGISTER_NONE ||
-          operand.mem.disp.value != -4)
-        return fail("return_jump requires JMP dword ptr [esp-4]");
-      if (!m.RangeOf(site.target))
-        return fail("return_jump return address must be in scoped code");
-      return_jumps.emplace(va, site.target);
+          operand.mem.disp.value >= 0 || operand.mem.disp.value % 4 != 0)
+        return fail("return_jump requires JMP dword ptr [esp - n] with n a positive multiple of 4");
+      // This is a return to the lifted caller, not a computed jump table:
+      // validate the listed continuations without promoting them to roots.
+      for (uint64_t target : site.targets) {
+        Insn continuation;
+        if (!m.RangeOf(target) || !decoder.Decode(*this, target, &continuation))
+          return fail("return_jump return address must decode in scoped code");
+      }
+      return_jumps.emplace(va, site.targets);
     } else {
       if (operand.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         if (!operand.imm.is_relative || !roots.count(RelTarget(insn)))
@@ -419,9 +436,10 @@ bool Program::LoadManifest(const std::string& path, std::string* err) {
                   operand.type != ZYDIS_OPERAND_TYPE_MEMORY)) {
         return fail("call_continuation requires a near JMP");
       }
-      if (!roots.count(site.target))
+      const uint64_t target = site.targets.front();
+      if (!roots.count(target))
         return fail("call_continuation return address must be a scoped entry");
-      call_continuations.emplace(va, site.target);
+      call_continuations.emplace(va, target);
     }
   }
   entries.insert(roots.begin(), roots.end());

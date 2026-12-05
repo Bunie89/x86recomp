@@ -233,8 +233,8 @@ comparison above.
   initialization and copy paths, startup buffers, ABI behavior, and
   offline networking. It measures launch through completion of the
   checks; it has no frame metrics. Its full startup scope was rejected
-  by the current lifter because the supplied manifest contains a
-  multi-target `return_jump`, where the lifter requires a single target.
+  by the lifter used for this benchmark because its manifest contains a
+  multi-target `return_jump`, which that version did not support.
   The full application's loading and rendering timings are unavailable.
 
 Rendered workload, medians of three runs per mode (ranges in brackets

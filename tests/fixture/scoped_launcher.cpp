@@ -7,12 +7,14 @@ bool exercise_excluded;
 bool change_return_instruction;
 bool change_import_continuation;
 bool change_return_jump;
+bool change_multi_return_jump;
 }
 
 namespace recomp::gen {
 void f_00406000(Ctx& c) {
   c.eax = exercise_excluded;
-  c.ecx = uint32_t(change_import_continuation) | (uint32_t(change_return_jump) << 1);
+  c.ecx = uint32_t(change_import_continuation) | (uint32_t(change_return_jump) << 1) |
+          (uint32_t(change_multi_return_jump) << 2);
   c.edx = change_return_instruction ? 0xCC00u : 0xC300u;
   c.esp += 4;
 }
@@ -31,6 +33,7 @@ int main(int argc, char** argv) {
     change_return_instruction = mode == "changed_bytes";
     change_import_continuation = mode == "changed_continuation";
     change_return_jump = mode == "changed_return_jump";
+    change_multi_return_jump = mode == "changed_multi_return_jump";
   }
   recomp::GameConfig game;
   game.id = "scoped_fixture";

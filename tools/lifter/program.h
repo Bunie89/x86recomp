@@ -72,7 +72,7 @@ struct Program {
   std::map<uint64_t, std::vector<uint64_t>> jumptables;  // jmp va -> targets
   std::set<uint64_t> ret_table_sites;        // explicit 32-bit computed RET sites
   std::map<uint64_t, uint64_t> call_continuations;  // JMP to callee -> stacked return
-  std::map<uint64_t, uint64_t> return_jumps;  // JMP [esp-4] -> the already popped return
+  std::map<uint64_t, std::vector<uint64_t>> return_jumps;  // allowed, already popped returns
   std::map<uint64_t, std::vector<uint8_t>> code_bytes;  // captured executable bytes
   bool UsesCapturedCode(uint64_t va, size_t n) const;
   std::set<uint64_t> noreturn_iat;            // IAT slots of ExitProcess etc.

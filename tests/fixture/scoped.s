@@ -65,6 +65,7 @@ _after_import:
     dec %eax
     dec %edi
     call _direct_wrapper
+    call _multi_caller
     cmp %esi, %esp
     jne _bad
     cmp %edi, %eax
@@ -103,7 +104,30 @@ _after_direct:
 _direct_callee:
     inc %eax
     ret
-    .org 0x168, 0x90
+    .org 0x170, 0x90
+_multi_caller:
+    push $0
+    call _cleanup
+_first_return:
+    dec %eax
+    push $0
+    call _cleanup
+_second_return:
+    dec %eax
+    ret
+    .org 0x190, 0x90
+_cleanup:
+    test $4, %ecx
+    je _cleanup_stack
+    movl $_direct_callee, (%esp)
+_cleanup_stack:
+    inc %eax
+    add $8, %esp
+    .org 0x1a8, 0x90
+    jmp *-8(%esp)
+    # A truncated instruction at the end of the scope, for manifest validation.
+    .byte 0x0f
+    .org 0x1b0, 0x90
 
     .section .extcode,"xr"
 _mode:

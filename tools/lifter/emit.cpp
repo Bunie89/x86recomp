@@ -3242,9 +3242,14 @@ void InsnEmitter::Emit() {
         L("const uint32_t t = " + Read(0) + ";");
       }
       if (auto ret = p_.return_jumps.find(in_.va); ret != p_.return_jumps.end()) {
-        L(Fmt("if (t != %s) { LIFT_SPILL; ::recomp::Unimplemented(c, %s, "
+        std::string unexpected;
+        for (uint64_t target : ret->second) {
+          if (!unexpected.empty()) unexpected += " && ";
+          unexpected += "t != " + Hex(target);
+        }
+        L(Fmt("if (%s) { LIFT_SPILL; ::recomp::Unimplemented(c, %s, "
               "\"return target differs from the scoped return jump\"); }",
-              Hex(ret->second).c_str(), Hex(in_.va).c_str()));
+              unexpected.c_str(), Hex(in_.va).c_str()));
         L("LIFT_SPILL; return;");
         return;
       }

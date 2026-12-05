@@ -206,6 +206,13 @@ lifter is tractable (rexglue-style: one C++ function per guest function).
 - Function list: Ghidra functions.tsv + exports + a per-game line-based
   manifest (lifter.manifest) for overrides: extra entries, names, entry
   probes, resume sites (SEH, longjmp), setjmp functions.
+- A scoped PE32 `return_jump <site> <return-va>[,<return-va>...]` marks a
+  `jmp dword ptr [esp - n]` as a return after the callee has already removed
+  the saved address (and possibly arguments) from the stack. `n` must be
+  a positive multiple of four. List each verified caller continuation as a
+  hex VA in the same scope. The generated code reads the saved address,
+  rejects unlisted values, and returns to the lifted caller without another
+  stack adjustment. `call_continuation` still takes a single return VA.
 - Output is plain C++20: no x86 intrinsics, no inline asm, no
   `long double`, no reliance on host FPU state other than the default
   environment (x87 runs on host doubles).
