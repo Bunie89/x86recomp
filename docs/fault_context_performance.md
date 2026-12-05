@@ -61,11 +61,11 @@ store. No aggregate or vector store appeared. The change was reverted.
 A real gain would need a snapshot shape the compiler can merge, with the
 same instruction-level exactness.
 
-## Options
+## Options considered in the original experiment
 
-- **Precise by default.** Keep both fences and exact snapshots. This is
-  the only production mode. Turning the instrumentation off gives a
-  performance control, not equivalent exception semantics. If exposed
+- **Precise by default.** Keep both fences and exact snapshots. Turning
+  the instrumentation off gives a performance control, not equivalent
+  exception semantics. If exposed
   as a production mode, an imprecise build would need to make the loss
   explicit and terminate on an ambiguous fault rather than dispatching
   an exception with an invented guest context.
@@ -85,9 +85,8 @@ same instruction-level exactness.
   effects or registers. Instruction ordering and per-PC state recovery
   would need explicit compiler support and fault-injection checks.
 
-No mode or selective omission is enabled by this experiment. In
-particular, the existing exception-context fixture retains its exact
-PC, register, flag and memory checks.
+This experiment did not introduce a mode or selective omission. See the
+later PE32/PE32+ pass below.
 
 ## Lifted execution follow-up
 
@@ -118,3 +117,93 @@ code fixed and comparing a fresh build of the `f04591c` runtime with
 the audited runtime gave 287 / 514 ms and 288 / 514 ms respectively,
 in a separate five-run series. Compare results within each series;
 the absolute times varied between sessions. No emitter changes were made.
+
+## Dedicated PE32 and PE32+ pass
+
+[`tools/benchmark/lifted_fault_context.ps1`](../tools/benchmark/lifted_fault_context.ps1)
+builds real PE32 and PE32+ binaries, runs them natively, then re-lifts the
+same images with the `577028a` baseline and the new lifter. Set
+`-BaselineLifter`, `-Build` (current CMake build), `-GuestCompiler32`,
+`-GuestCompiler64` and `-Output`. Use UCRT `clang++`, `llvm-nm` and
+`llvm-objdump` on `PATH`. Every lift links the same current runtime.
+The script compares all six results to native Windows, sets aside one
+warm-up per mode, and records seven samples by default. Timers are guest
+`QueryPerformanceCounter` calls around each lifted kernel. The host
+compiler also emits assembly, disassembly and vectorization remarks.
+
+Windows x64, Core Ultra 5 245KF, MSYS2 GCC 16.2.0 guests at `-O2
+-fno-tree-vectorize`, UCRT Clang 23.1.5 host at `-O2`. Median milliseconds:
+
+| Workload | PE32 baseline | PE32 precise | PE32 fast | PE32+ baseline | PE32+ current |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Contiguous update | 9.086 | 9.080 | 0.389 | 7.847 | 0.386 |
+| Pointer chasing | 7.666 | 7.659 | 7.635 | 7.900 | 7.625 |
+| Integer arithmetic | 11.862 | 11.861 | 11.857 | 11.824 | 11.869 |
+| SSE packed arithmetic | 15.365 | 15.417 | 15.431 | 16.871 | 16.930 |
+| x87 load/add/store | 1.857 | 1.131 | 1.020 | 1.835 | 1.034 |
+| Direct calls | 6.515 | 5.464 | 2.624 | 14.044 | 2.475 |
+
+PE32 precise mode cut x87 time by 39% and direct-call time by 16%.
+The contiguous loop remained scalar and essentially unchanged. PE32
+fast mode and current PE32+ restored width-four vectorization of that
+loop, with `paddd` and unaligned vector stores visible in host assembly.
+Pointer chasing remained dependent; arithmetic and SSE timings changed
+little at this scale. PE32+ has no guest access-violation dispatch in
+either revision.
+
+Static disassembly counts are per generated function, including cold
+paths and any trailing alignment instructions, excluding helpers.
+They are distinct from hardware retired-instruction counts.
+
+| Function | PE32 baseline → precise → fast | PE32+ baseline → current |
+| --- | ---: | ---: |
+| Contiguous update | 155 → 130 → 51 | 292 → 62 |
+| Pointer chasing | 195 → 133 → 32 | 172 → 28 |
+| Integer arithmetic | 51 → 26 → 26 | 112 → 28 |
+| SSE packed arithmetic | 517 → 476 → 412 | 560 → 428 |
+| x87 load/add/store | 2,852 → 2,753 → 2,255 | 2,339 → 1,900 |
+| Caller | 285 → 282 → 186 | 241 → 205 |
+| Callee | 87 → 84 → 42 | 91 → 38 |
+
+Generated snapshot assignments across the benchmark dropped from 1,403
+to 961 for PE32 precise and from 885 to zero for PE32+. The PE32 fast
+table opts out of access-violation dispatch; it also emits zero snapshot
+assignments. Full flags are still spilled at call boundaries in both
+modes so explicit guest exceptions can read them.
+
+A downstream PE32 application subsystem pilot re-lifted 128 real
+methods. ABI, initialization, object-copy, indexed setter, startup
+buffer and offline networking checks passed in all modes. Nine process
+launches per mode, after a warm-up, gave 404.29 ms baseline, 403.82 ms
+precise and 403.47 ms fast. The ranges overlapped; image mapping and
+startup are included. This gives no measurable application speedup and
+does not measure a full application session or a PE32+ application.
+
+The PE32 fixture checks GPRs, EFLAGS, stack operations, an HLE callback
+and return, a branch join, nested guest exceptions and a retry of the
+same host instruction. A separate native Win32 vectored-handler probe
+confirmed flags and register markers across the callback, nested access
+violation and retry. The fixture's synthetic push into an inaccessible
+stack page verifies the runtime's adjusted-ESP convention; a matching
+native stack-fault comparison was unavailable.
+
+### Automatic precise optimization
+
+Start with a loop whose address bounds and access widths the lifter can
+prove, including overflow, page boundaries and aliasing. Emit two
+ahead-of-time bodies. Enter the uninstrumented body only after the
+runtime validates and pins the whole range at the required protections.
+For an initial implementation, prefer runtime-owned allocations with
+known lifetime. Exclude lazy, guard, watched and captured-code pages,
+memory-mapped I/O, unmodeled atomic ordering and calls or callbacks
+inside the pinned region.
+
+The runtime must prevent protection changes, decommit and remapping
+while a region is pinned, including from other guest threads. A failed
+check branches to the precise body before either body has touched
+memory. The exit from the fast body must establish the same registers
+and flags and invalidate cached snapshot fields before the next
+faultable instruction. Differential tests should force faults at range
+edges, protection changes in another thread, aliased inputs, and
+fallback after a failed guard. Also measure guard/lease overhead on short
+loops. This pass does not ship such a region fast path.
