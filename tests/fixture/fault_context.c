@@ -14,6 +14,9 @@ __declspec(dllimport) PVOID __stdcall VirtualAlloc(PVOID addr, DWORD size,
                                                    DWORD type, DWORD prot);
 __declspec(dllimport) DWORD __stdcall VirtualFree(PVOID addr, DWORD size, DWORD type);
 __declspec(dllimport) __attribute__((noreturn)) void __stdcall ExitThread(DWORD code);
+__declspec(dllimport) int __stdcall EnumSystemLocalesA(int (__stdcall*)(char*), DWORD);
+__declspec(dllimport) DWORD __stdcall GetLastError(void);
+__declspec(dllimport) void __stdcall SetLastError(DWORD);
 
 #define MEM_COMMIT 0x1000
 #define MEM_RESERVE 0x2000
@@ -40,6 +43,9 @@ static volatile DWORD g_fault_esi;
 static volatile DWORD g_fault_edi;
 static volatile DWORD g_value;
 static volatile DWORD g_saved_esp;
+static volatile DWORD g_outer_page, g_inner_page;
+static volatile DWORD g_outer_count, g_inner_count;
+static volatile DWORD g_after_hle;
 
 static DWORD Read32(const void* p, unsigned off) {
   return *(const volatile DWORD*)((const char*)p + off);
@@ -98,6 +104,104 @@ static void PushFault(void) {
       : "memory");
 }
 
+static DWORD ReleasedPage(void) {
+  PVOID page = VirtualAlloc(0, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (!page || !VirtualFree(page, 0, MEM_RELEASE)) ExitThread(20);
+  return (DWORD)page;
+}
+
+static int __stdcall NestedHandler(void* rec, void* frame, void* ctx, void* dc) {
+  (void)frame;
+  (void)dc;
+  DWORD addr = Read32(rec, 0x18);
+  if (Read32(ctx, 0xB8) != Read32(rec, 0x0C)) ExitThread(21);
+  if (addr == g_outer_page) {
+    if (Read32(ctx, 0xB0) != 0x71234567 || (Read32(ctx, 0xC0) & 0x8D5) != 0x45)
+      ExitThread(22);
+    if (g_after_hle && Read32(ctx, 0xB4) != 0) ExitThread(29);
+    if (++g_outer_count == 1) {
+      g_value = *(volatile DWORD*)g_inner_page;
+      // Leave the outer page inaccessible. The same host load retries,
+      // without re-running the snapshot that preceded it.
+      return 0;
+    }
+  } else if (addr == g_inner_page) {
+    ++g_inner_count;
+  } else {
+    ExitThread(23);
+  }
+  if (!VirtualAlloc((PVOID)addr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+    ExitThread(24);
+  return 0;
+}
+
+static __attribute__((naked, noinline, used)) void EntryFault(void) {
+  __asm__ __volatile__(
+      "movl _g_outer_page, %edx\n\t"
+      "movl (%edx), %edx\n\t"
+      "ret\n\t");
+}
+
+static int __attribute__((naked)) __stdcall LocaleCallback(char* locale) {
+  __asm__ __volatile__(
+      "movl $0x71234567, %eax\n\t"
+      "cmpl %eax, %eax\n\t"
+      "stc\n\t"
+      "call _EntryFault\n\t"
+      "movl $0, %eax\n\t"
+      "ret $4\n\t");
+}
+
+static __attribute__((naked, noinline, used)) void AfterHleFault(void) {
+  __asm__ __volatile__(
+      "pushl %ebp\n\t"
+      "movl $0, %ebp\n\t"
+      "cmpl %eax, %eax\n\t"
+      "stc\n\t"
+      "call *__imp__GetLastError@0\n\t"
+      "jnc 1f\n\t"
+      "movl $0x55556666, %ecx\n\t"
+      "1: movl _g_outer_page, %edx\n\t"
+      "movl (%edx), %edx\n\t"
+      "popl %ebp\n\t"
+      "ret\n\t");
+}
+
+static __attribute__((noinline)) void TestNestedAndCallback(void) {
+  g_outer_page = ReleasedPage();
+  // Keep the two inaccessible addresses distinct.
+  if (!VirtualAlloc((PVOID)g_outer_page, 0x1000, MEM_RESERVE, PAGE_NOACCESS))
+    ExitThread(25);
+  g_inner_page = ReleasedPage();
+  if (!VirtualFree((PVOID)g_outer_page, 0, MEM_RELEASE)) ExitThread(26);
+
+  Registration reg;
+  __asm__ __volatile__("movl %%fs:0, %0" : "=r"(reg.next));
+  reg.handler = NestedHandler;
+  __asm__ __volatile__("movl %0, %%fs:0" : : "r"(&reg) : "memory");
+  if (!EnumSystemLocalesA(LocaleCallback, 1)) ExitThread(27);
+  if (g_outer_count != 2 || g_inner_count != 1) ExitThread(28);
+  if (!VirtualFree((PVOID)g_outer_page, 0, MEM_RELEASE)) ExitThread(30);
+  g_after_hle = 1;
+  SetLastError(0x71234567);
+  AfterHleFault();
+  __asm__ __volatile__("movl %0, %%fs:0" : : "r"(reg.next) : "memory");
+  if (g_outer_count != 3 || g_inner_count != 1) ExitThread(31);
+}
+
+static __attribute__((noinline)) void TestMemoryHints(void) {
+  // None of these operands (including the encoded memory NOP) is read.
+  __asm__ __volatile__(
+      "leal 0x4(%%eax), %%edx\n\t"
+      "nopl 0x8(%%eax)\n\t"
+      "prefetchnta (%%eax)\n\t"
+      "prefetcht0 (%%eax)\n\t"
+      "prefetcht1 (%%eax)\n\t"
+      "prefetcht2 (%%eax)\n\t"
+      "prefetchw (%%eax)\n\t"
+      : : "a"(0) : "edx");
+}
+
 __declspec(noreturn) void entry(void) {
   // Reserve and commit a page, then release the whole reservation: the
   // load must fault, and the handler reserves and commits it again. This
@@ -150,5 +254,7 @@ __declspec(noreturn) void entry(void) {
         (g_fault_pc >= p && g_fault_pc < p + 0x80)))
     ExitThread(16);
   if (g_fault_esp != g_page + 0x7FC) ExitThread(17);
+  TestMemoryHints();
+  TestNestedAndCallback();
   ExitThread(42);
 }

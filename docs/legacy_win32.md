@@ -237,21 +237,35 @@ codes. `joyConfigChanged` returns `JOYERR_NOERROR` for zero flags and
 
 ## Access-violation context
 
-Lifted 32-bit code stores the guest PC, ESP, EBP, EFLAGS and the six
-cached GP registers before each instruction that can touch memory. Only
-registers written since the previous store are written again; a branch
-target publishes all of them because it joins paths. `RaiseAccessViolation`
-uses those values when the faulting PC is in guest code, so
-`EXCEPTION_RECORD.ExceptionAddress` and the CONTEXT's `Eip`, `Esp`, `Ebp`,
-GP registers and flags are the faulting instruction's entry state, not
-the last spill. A push, call or enter stores the decremented ESP before
-its stack write, and leave stores the frame pointer before reading it. An
-instruction with several sequential accesses (a repeated string
-operation, PUSHA/POPA) reports the state at its first access. x87 and SSE
-state already live in `Ctx` and are exact. A fault in host code, or a
-nested fault inside a handler, still falls back to the last spill.
-64-bit guests keep the host-fault report instead of guest SEH dispatch
-(ARCHITECTURE.md).
+Precise PE32 code publishes the guest PC and any possibly changed ESP,
+EBP, EFLAGS or cached GP register before a faultable instruction. LEA,
+memory NOPs and ignored prefetch hints do not access guest memory.
+Function entry, branch targets, returns from callees and hooks, and x87
+path joins invalidate reused snapshot fields. All arithmetic flags are
+spilled at call boundaries because an exception can read flags that
+normal execution would discard.
+
+`RaiseAccessViolation` uses the snapshot for `ExceptionAddress`, `Eip`,
+`Esp`, `Ebp`, GP registers and flags. A push or call whose only access is
+the stack write publishes its adjusted ESP once. Instructions with
+several accesses use the entry snapshot and existing stack-pointer
+updates as applicable. A guest handler can fault recursively; on
+continuation the runtime restores the interrupted activation's snapshot
+before the host instruction retries. Unwinding to a guest continuation
+keeps the unwound context. The runtime does not reconstruct partial REP
+or multi-access stack progress, guarantee a complete floating-point
+context within an optimized x87 run, or implement arbitrary CONTEXT
+edits on a host-instruction retry.
+
+`recomp_lift --fault-context fast` omits PE32 snapshots and makes
+unhandled host access violations fatal without invoking guest SEH.
+The generated dispatch table opts out for the whole image set, including
+modules. Lazy backing still gets the first opportunity to service a
+fault; explicit guest exceptions and traps still dispatch. HLE buffer
+probes, which can synthesize a fault from the spilled context in precise
+mode (with no lifted instruction address), report an inaccessible buffer
+in fast mode. PE32+ does not dispatch
+guest access violations in either mode and retains its host-fault report.
 
 ### Cost of exact fault contexts
 

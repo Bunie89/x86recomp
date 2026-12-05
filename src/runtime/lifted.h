@@ -30,6 +30,8 @@ extern const uint32_t kLiftedFunctionCount;
 // library cannot refer to it; called from runtime/lifted_table.cpp, which
 // recomp_add_lifted compiles into the game's lifted code.
 void RegisterLiftedFunctions(const LiftedFn* fns, uint32_t count);
+// Generated fast-mode tables opt out before main, for the entire image set.
+void DisableLiftedAccessViolationDispatch();
 
 // Thrown at manifest `resume` sites: the guest abandons the current call
 // chain and continues at `target` in the frame whose EBP is `ebp` (SEH

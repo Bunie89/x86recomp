@@ -10,7 +10,8 @@
 //             [--base HEX]]...
 //            [--only VA[,VA...]]   (just these functions and their callees;
 //                                   "entry" is the image's entry point)
-//            [--all-flags]   (spill every flag at calls and returns)
+//            [--all-flags]   (skip the diagnostic flag liveness analysis)
+//            [--fault-context precise|fast] (PE32, default precise)
 //            [--flags-check] (spill every flag, report reads the analysis
 //                             would not have spilled; see lifted.h)
 //            [--flags-table] (each mnemonic's flag reads and writes as the
@@ -137,6 +138,7 @@ int main(int argc, char** argv) {
   std::set<uint64_t> only;
   bool only_entry = false;
   bool all_flags = false, flags_check = false, flags_table = false;
+  bool fast_fault_context = false;
   std::set<uint64_t> flags_dump;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -150,7 +152,14 @@ int main(int argc, char** argv) {
     else if (a == "--insns-per-file") per_file = std::stoull(val());
     else if (a == "--dump") dump = std::stoull(val(), nullptr, 16);
     else if (a == "--all-flags") all_flags = true;
-    else if (a == "--flags-check") flags_check = true;
+    else if (a == "--fault-context") {
+      const std::string mode = val();
+      if (mode != "precise" && mode != "fast") {
+        std::fprintf(stderr, "--fault-context expects precise or fast\n");
+        return 2;
+      }
+      fast_fault_context = mode == "fast";
+    } else if (a == "--flags-check") flags_check = true;
     else if (a == "--flags-table") flags_table = true;
     else if (a == "--flags-dump") {
       std::string list = val();
@@ -191,11 +200,13 @@ int main(int argc, char** argv) {
   if (mods[0].path.empty()) {
     std::fprintf(stderr, "usage: recomp_lift --exe game.exe "
                          "[--symbols dir] [--out dir] "
+                         "[--fault-context precise|fast] "
                          "[--module game.dll --symbols dir]...\n");
     return 2;
   }
 
   lifter::Program p;
+  p.fast_fault_context = fast_fault_context;
   std::string err;
   for (const ModuleArgs& m : mods) {
     if (m.symdir.empty()) {
@@ -548,7 +559,11 @@ int main(int argc, char** argv) {
     table += buf;
   }
   table += "};\nextern const uint32_t kLiftedFunctionCount = " +
-           std::to_string(p.entries.size()) + ";\n}  // namespace recomp\n";
+           std::to_string(p.entries.size()) + ";\n";
+  if (!p.x64 && p.fast_fault_context)
+    table += "namespace {\nconst bool kFastFaultContext = "
+             "(DisableLiftedAccessViolationDispatch(), true);\n}\n";
+  table += "}  // namespace recomp\n";
   files["table.cpp"] = table;
 
   // Remove stale generated files from earlier runs with more files.

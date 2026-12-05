@@ -116,6 +116,8 @@ int WriteFlagsTest(const Decoder& dec, const std::string& out, const char* prolo
   int pi = 0;
   for (const Source& src : kSources) {
     Program q;
+    q.fast_fault_context = true;
+    q.test_elide_flag_spills = true;  // Compare normal-control-flow flag spills.
     if (!q.mem.Reserve(32)) return 1;
     q.mem.Commit(src.base, 0x1000, recomp::Prot::RWX);
     Module& m = q.modules.emplace_back();

@@ -65,18 +65,15 @@ struct Ctx {
   // that the last spill really meant to keep (lifted.h).
   uint32_t flags_valid = 0x8D5u;
   // The guest instruction (and its stack pointer/frame) that can fault.
-  // Lifted code stores these at every instruction with a memory access, so
-  // an access violation can report the exact guest PC and stack. Atomics
-  // keep the store from being sunk past the access by the host compiler;
-  // they are relaxed because the fault handler runs on this same thread.
+  // Precise PE32 code publishes these before instructions that can access
+  // memory. A zero PC means there is no lifted snapshot to dispatch.
   // Volatile, not atomic: the fault handler runs on the same thread, and
   // Ctx must stay copyable (tests and thread setup copy it). A compiler
   // barrier around each snapshot keeps the stores before the access.
   volatile uint64_t fault_pc = 0;
   volatile uint64_t fault_esp = 0;
   volatile uint64_t fault_ebp = 0;
-  // eax, ecx, edx, ebx, esi, edi, esp and ebp at the faulting instruction
-  // (the low 32 bits for 32-bit guests).
+  // EAX, ECX, EDX, EBX, ESI and EDI in the first six slots.
   volatile uint64_t fault_regs[8] = {};
   volatile uint64_t fault_eflags = 0;
   Thread* thread;    // runtime-owned per-thread data

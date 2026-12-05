@@ -153,6 +153,7 @@ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
     c.rsp = saved;
     return c.rax;
   }
+  c.fault_pc = 0;  // host-side callback stack setup has no guest instruction
   uint32_t saved = c.esp;
   for (auto it = std::rbegin(args); it != std::rend(args); ++it) {
     c.esp -= 4;
@@ -161,6 +162,7 @@ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
   c.esp -= 4;
   Wr32(c.esp, kReturnToHost);
   Dispatch(c, uint32_t(va), kReturnToHost);
+  c.fault_pc = 0;  // back in the host
   c.esp = saved;  // stdcall callees popped their args, cdecl didn't
   return c.eax;
 }

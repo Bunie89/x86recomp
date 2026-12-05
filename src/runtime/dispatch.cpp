@@ -312,7 +312,10 @@ bool HandleFault(uintptr_t a, void* context, const char* kind) {
   platform::FaultContext fc = platform::ReadFaultContext(context);
   if (guest32 && CurrentThread() &&
       t_fault_depth < kMaxFaultDepth && hle::t_hle_depth == 0) {
-    ++t_fault_depth;
+    struct FaultDepth {
+      FaultDepth() { ++t_fault_depth; }
+      ~FaultDepth() { --t_fault_depth; }
+    } depth;
     bool cont;
     if constexpr (platform::kThrowThroughSignalFrames) {
       cont = hle::RaiseAccessViolation(CurrentThread()->ctx, fc.write,
@@ -322,7 +325,6 @@ bool HandleFault(uintptr_t a, void* context, const char* kind) {
         cont = hle::RaiseAccessViolation(CurrentThread()->ctx, fc.write,
                                          uint32_t(a - base));
       } catch (...) {
-        --t_fault_depth;
         t_fault_exception = std::current_exception();
         if (platform::RedirectToCall(context, RethrowFaultException)) return true;
         FaultWrite("FATAL: cannot resume after a guest exception from a "
@@ -330,7 +332,6 @@ bool HandleFault(uintptr_t a, void* context, const char* kind) {
         std::_Exit(4);
       }
     }
-    --t_fault_depth;
     if (cont) return true;  // retry the faulting instruction
   }
   if (g_proc && a - base < g_proc->mem.size() * (g_proc->x64 ? 2 : 1))
@@ -537,6 +538,9 @@ void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
 }
 
 void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
+  // The target may be an HLE thunk or a native replacement. A lifted
+  // target publishes its own context before its first faulting access.
+  c.fault_pc = 0;
   if (const CodeRange* r = FindCode(g_exe, target)) {
     if (GuestFn fn = r->table[target - r->lo]) {
       fn(c);
@@ -627,6 +631,7 @@ void FlagCheckFail(Ctx& c, uint32_t va, uint32_t missing) {
 }
 
 void Trap(Ctx& c, uint32_t va, uint32_t code) {
+  c.fault_pc = 0;
   // int3 in shipped code is an assert/DebugBreak; deliver it to the guest
   // chain (a debugger's handler or the game's own) when it named a code.
   // hlt/ud2 have no guest exception to raise and stay fatal.

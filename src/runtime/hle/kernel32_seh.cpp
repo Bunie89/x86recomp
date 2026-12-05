@@ -17,6 +17,18 @@
 #include "runtime/lifted.h"
 #include "runtime/log.h"
 
+namespace recomp {
+namespace {
+// Set only at startup by a generated fast-mode PE32 table. Lazy backing
+// and explicit guest RaiseException/Trap dispatch do not consult this.
+bool g_dispatch_access_violations = true;
+}  // namespace
+
+void DisableLiftedAccessViolationDispatch() {
+  g_dispatch_access_violations = false;
+}
+}  // namespace recomp
+
 namespace recomp::hle {
 namespace {
 
@@ -202,34 +214,9 @@ void CompleteHostPage(Ctx& c, uint32_t addr) {
   }
 }
 
-}  // namespace
-
-// A host fault in guest memory, delivered as EXCEPTION_ACCESS_VIOLATION.
-// Called from the SIGSEGV handler on the faulting thread (signal stack).
-// Registers in `c` are those of the last spill (lifted code keeps them in
-// locals), so handlers get an approximate CONTEXT; the game's handlers
-// only use the exception record. The guest stack used for the handler
-// calls starts well below the stale ESP so live frames are not clobbered.
-bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
-  uint32_t saved_esp = c.esp;
-  uint32_t saved_ebp = c.ebp;
-  // Lifted code publishes the instruction it is about to execute before
-  // every memory access (Ctx::fault_pc). Keep that as the exception's PC
-  // and stack pointer when it names guest code; otherwise fall back to the
-  // last spill (a fault in host code or a nested runtime path).
-  const uint64_t fault_pc = c.fault_pc;
-  const uint64_t fault_esp = c.fault_esp;
-  const uint64_t fault_ebp = c.fault_ebp;
-  uint32_t eip = 0, context_esp = saved_esp;
-  const bool exact = !g_proc->x64 && fault_pc && ImageAt(uint32_t(fault_pc));
-  if (exact) {
-    eip = uint32_t(fault_pc);
-    if (fault_esp) context_esp = uint32_t(fault_esp);
-    if (fault_ebp) c.ebp = uint32_t(fault_ebp);
-    uint32_t* dst[6] = {&c.eax, &c.ecx, &c.edx, &c.ebx, &c.esi, &c.edi};
-    for (int i = 0; i < 6; i++) *dst[i] = uint32_t(c.fault_regs[i]);
-    c.eflags = uint32_t(c.fault_eflags);
-  }
+bool DeliverAccessViolation(Ctx& c, bool write, uint32_t addr, uint32_t eip,
+                            uint32_t context_esp) {
+  const uint32_t saved_esp = c.esp;
   // The live area below the last spilled ESP is small: stack allocations
   // over 4 KiB go through _chkstk, which is a call (and spills). Nested
   // faults (a filter faulting) each step down by this gap again.
@@ -243,7 +230,29 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
   bool cont = DispatchException(c, 0xC0000005, 0, 2, params, eip, context_esp);
   if (cont) CompleteHostPage(c, addr);
   c.esp = saved_esp;
-  c.ebp = saved_ebp;
+  return cont;
+}
+
+}  // namespace
+
+// Only host faults with a lifted snapshot may enter guest SEH. An
+// access-violation retry resumes the interrupted host instruction and
+// its locals, not a new lifted activation.
+bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
+  const uint32_t pc = uint32_t(c.fault_pc);
+  if (!g_dispatch_access_violations || !pc || !ImageAt(pc)) return false;
+  const Ctx saved = c;
+  c.fault_pc = 0;  // runtime work between lifted activations has no guest PC
+  c.ebp = uint32_t(saved.fault_ebp);
+  uint32_t* dst[6] = {&c.eax, &c.ecx, &c.edx, &c.ebx, &c.esi, &c.edi};
+  for (int i = 0; i < 6; i++) *dst[i] = uint32_t(saved.fault_regs[i]);
+  c.eflags = uint32_t(saved.fault_eflags);
+  const bool cont = DeliverAccessViolation(c, write, addr, pc, uint32_t(saved.fault_esp));
+  // Handler code can publish another snapshot, including during nested
+  // faults. Restore the original one for repeated retries and subsequent
+  // instructions that reuse unchanged fields. GuestResume bypasses this
+  // restoration: its continuation runs with the unwound context.
+  if (cont) c = saved;
   return cont;
 }
 
@@ -262,7 +271,8 @@ bool EnsureReadable(Ctx& c, gaddr va, uint64_t len) {
     // A guest handler may commit the page and continue; anything else
     // (a second fault on the same page, no handler) is a failure.
     if (!mem.IsCommitted(p) &&
-        (g_proc->x64 || !RaiseAccessViolation(c, false, uint32_t(std::max(p, va))) ||
+        (g_proc->x64 || !g_dispatch_access_violations ||
+         !DeliverAccessViolation(c, false, uint32_t(std::max(p, va)), 0, c.esp) ||
          !mem.IsCommitted(p)))
       return false;
     if (p >= (end & ~0xFFFull)) break;

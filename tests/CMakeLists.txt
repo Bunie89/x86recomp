@@ -409,7 +409,8 @@ add_test(NAME guest_memory COMMAND guest_memory_test)
 # 0x401000); LDFLAGS are extra linker options for fixtures with a custom
 # section layout.
 function(recomp_add_runtime_fixture test_name guest_name source)
-  cmake_parse_arguments(FIX "" "MANIFEST;LAUNCHER;FUNCTIONS3" "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
+  cmake_parse_arguments(FIX "FAST_FAULT_CONTEXT" "MANIFEST;LAUNCHER;FUNCTIONS3"
+    "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
   set(_fix "${CMAKE_CURRENT_BINARY_DIR}/fixture-${guest_name}")
   file(MAKE_DIRECTORY "${_fix}/symbols" "${_fix}/generated")
   # FUNCTIONS3 exercises the plain va/end_va/name function list (no Ghidra
@@ -438,6 +439,9 @@ function(recomp_add_runtime_fixture test_name guest_name source)
   if(NOT FIX_LAUNCHER)
     set(FIX_LAUNCHER launcher.cpp)
   endif()
+  if(FIX_FAST_FAULT_CONTEXT)
+    set(_fault_context --fault-context fast)
+  endif()
 
   add_custom_command(
     OUTPUT "${_fix}/${guest_name}.exe"
@@ -456,7 +460,7 @@ function(recomp_add_runtime_fixture test_name guest_name source)
     COMMAND "${CMAKE_COMMAND}" -E env "PATH=$<TARGET_FILE_DIR:recomp_image>;$ENV{PATH}"
             "$<TARGET_FILE:recomp_lift>" --exe "${_fix}/${guest_name}.exe"
             --symbols "${_fix}/symbols" --manifest "${_manifest}"
-            ${_only} --out "${_fix}/generated"
+            ${_only} ${_fault_context} --out "${_fix}/generated"
     DEPENDS recomp_lift "${_fix}/${guest_name}.exe" "${_manifest}"
     COMMENT "Lifting the 32-bit runtime fixture ${guest_name}"
     VERBATIM)
@@ -471,7 +475,15 @@ function(recomp_add_runtime_fixture test_name guest_name source)
   target_compile_options(${test_name}_launcher PRIVATE -O2
     -fno-strict-aliasing ${RECOMP_X87_FP_FLAGS})
   target_link_libraries(${test_name}_launcher PRIVATE recomp_runtime)
-  add_test(NAME ${test_name} COMMAND ${test_name}_launcher "${_fix}/${guest_name}.exe")
+  if(FIX_FAST_FAULT_CONTEXT)
+    add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}"
+      "-DLAUNCHER=$<TARGET_FILE:${test_name}_launcher>"
+      "-DIMAGE=${_fix}/${guest_name}.exe"
+      "-DGENERATED=${_fix}/generated/gen_000.cpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/fault_context_fast.cmake")
+  else()
+    add_test(NAME ${test_name} COMMAND ${test_name}_launcher "${_fix}/${guest_name}.exe")
+  endif()
   set_tests_properties(${test_name} PROPERTIES
     ENVIRONMENT_MODIFICATION
     "PATH=path_list_prepend:$<TARGET_FILE_DIR:recomp_runtime>")
@@ -526,7 +538,13 @@ if(WIN32)
     set_tests_properties(runtime_legacy_insn_fixture PROPERTIES TIMEOUT 15)
     recomp_add_runtime_fixture(runtime_fault_context_fixture fault_context fault_context.c
       MANIFEST fault_context.manifest)
-    set_tests_properties(runtime_fault_context_fixture PROPERTIES TIMEOUT 15)
+    recomp_add_runtime_fixture(runtime_fault_context_fast_fixture fault_context_fast fault_context.c
+      MANIFEST fault_context.manifest FAST_FAULT_CONTEXT)
+    add_test(NAME lift_fault_context_classification COMMAND "${CMAKE_COMMAND}"
+      "-DGENERATED=${CMAKE_CURRENT_BINARY_DIR}/fixture-fault_context/generated/gen_000.cpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/fault_context_classification.cmake")
+    set_tests_properties(runtime_fault_context_fixture runtime_fault_context_fast_fixture
+      PROPERTIES TIMEOUT 15)
     recomp_add_runtime_fixture(runtime_scoped_fixture scoped scoped.s
       MANIFEST scoped.manifest LAUNCHER scoped_launcher.cpp
       LDFLAGS "-Wl,--section-start,.extcode=0x406000")

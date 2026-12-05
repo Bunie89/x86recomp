@@ -105,6 +105,8 @@ struct Program {
   const FlagLiveness* flags = nullptr;
   // --flags-check: check the analysis as the game runs (lifted.h).
   bool flags_check = false;
+  bool test_elide_flag_spills = false;  // normal-control-flow flag oracle only
+  bool fast_fault_context = false;  // PE32 host access violations are fatal
 
   // Maps an image (at `base`, 0 for its preferred base) and reads its
   // symbols. The first one is the EXE.

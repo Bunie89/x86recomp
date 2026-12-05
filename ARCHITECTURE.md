@@ -252,7 +252,8 @@ lifter is tractable (rexglue-style: one C++ function per guest function).
   solves, over the whole program, which arithmetic flags each function
   may read at entry (`reads`) and which its callers may read after it
   returns (`ret`), as box64's and FEX's flag elimination do inside a
-  block, and a spill keeps only those (LIFT_SPILL_F/LIFT_SPILL_NF):
+  block. The analysis computes which flags a normal-control-flow spill
+  would need (LIFT_SPILL_F/LIFT_SPILL_NF):
   - per instruction, reads and writes from Zydis' flag table, plus the
     undefined flags the lifted code writes anyway (Logic clears AF, the
     shifts write AF/OF); no write where it depends on a count (shift or
@@ -282,14 +283,18 @@ lifter is tractable (rexglue-style: one C++ function per guest function).
   marked), the manifest hooks after which flags are read, and what first
   put each flag into `indirect`; `--flags-dump VA` shows the liveness
   per instruction, `--flags-table` each mnemonic's reads and writes, and
-  `--all-flags` lifts without the analysis. Checked by
+  `--all-flags` lifts without the analysis. Generated images spill all
+  flags because a guest exception may observe them across any call or
+  return, even when ordinary execution would not read them. The normal
+  control-flow analysis is checked by
   tests/lift_flags_test (programs whose flags cross calls, returns, tail
   and indirect calls, run with and without the analysis) and, on a game,
   by `--flags-check`: every spill keeps all flags as before,
   c.flags_valid records which the optimised spill would have kept, and
   an instruction reading a flag outside them is logged (FlagCheckFail).
-  In a game of 3.3M lifted instructions, all but 7 of 176k direct
-  calls, 75k returns and 41k indirect calls spill no flag.
+  In a historical 3.3M-instruction image, the analysis marked all but
+  7 of 176k direct calls, 75k returns and 41k indirect calls as needing
+  no arithmetic flags for normal control flow.
 - Calls: direct `call` -> C++ call; the real return address is pushed to
   the guest stack so code that reads it (__alloca_probe, SEH) still
   works. `ret N` pops. Tail `jmp` to another entry -> tail call.
