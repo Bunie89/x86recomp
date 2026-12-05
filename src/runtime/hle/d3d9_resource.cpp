@@ -1360,6 +1360,7 @@ template <typename T, size_t N, size_t W>
 uint32_t SetConstants(Ctx& c, T (&regs)[N][W]) {
   uint32_t start = Arg(c, 1), count = Arg(c, 3);
   if (start > N || count > N - start) return D3DERR_INVALIDCALL;
+  if (!count) return D3D_OK;
   std::memcpy(regs[start], GPtr(Arg(c, 2)), size_t(count) * sizeof(T) * W);
   if constexpr (std::is_same_v<T, float>) {
     uint32_t* u = reinterpret_cast<uint32_t*>(regs[start]);
@@ -1372,6 +1373,7 @@ template <typename T, size_t N, size_t W>
 uint32_t GetConstants(Ctx& c, T (&regs)[N][W]) {
   uint32_t start = Arg(c, 1), count = Arg(c, 3);
   if (start > N || count > N - start) return D3DERR_INVALIDCALL;
+  if (!count) return D3D_OK;
   std::memcpy(GPtr(Arg(c, 2)), regs[start], size_t(count) * sizeof(T) * W);
   return D3D_OK;
 }
@@ -1379,6 +1381,7 @@ template <size_t N>
 uint32_t SetBools(Ctx& c, BOOL (&regs)[N]) {
   uint32_t start = Arg(c, 1), count = Arg(c, 3);
   if (start > N || count > N - start) return D3DERR_INVALIDCALL;
+  if (!count) return D3D_OK;
   std::memcpy(&regs[start], GPtr(Arg(c, 2)), size_t(count) * sizeof(BOOL));
   return D3D_OK;
 }
@@ -1386,6 +1389,7 @@ template <size_t N>
 uint32_t GetBools(Ctx& c, BOOL (&regs)[N]) {
   uint32_t start = Arg(c, 1), count = Arg(c, 3);
   if (start > N || count > N - start) return D3DERR_INVALIDCALL;
+  if (!count) return D3D_OK;
   std::memcpy(GPtr(Arg(c, 2)), &regs[start], size_t(count) * sizeof(BOOL));
   return D3D_OK;
 }

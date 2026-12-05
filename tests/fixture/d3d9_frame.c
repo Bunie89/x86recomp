@@ -520,6 +520,9 @@ static void TestStateBlockLifetime(IDirect3DDevice9* device) {
 // Custom blocks restore shader, sampler and constant state; recorded blocks
 // restore the objects and state values their calls named.
 static void TestShaderAndSamplerStateBlocks(IDirect3DDevice9* device) {
+  if (FAILED(IDirect3DDevice9_SetVertexShaderConstantF(device, 256, 0, 0)) ||
+      FAILED(IDirect3DDevice9_GetVertexShaderConstantF(device, 256, 0, 0)))
+    ExitProcess(116);
   IDirect3DStateBlock9* block = 0;
   IDirect3DVertexShader9* vs = 0;
   IDirect3DPixelShader9* ps = 0;
@@ -588,6 +591,7 @@ static void TestShaderAndSamplerStateBlocks(IDirect3DDevice9* device) {
   // A recorded block stores the successful Set* calls: objects, sampler and
   // texture-stage state, and constants.
   if (FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_SetVertexShaderConstantF(device, 256, 0, 0)) ||
       FAILED(IDirect3DDevice9_SetPixelShader(device, ps)) ||
       FAILED(IDirect3DDevice9_SetVertexShader(device, vs)) ||
       FAILED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT)) ||

@@ -639,6 +639,7 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   }
   static void RecordFloatConstants(float (*regs)[4], uint64_t* mask,
                                    uint32_t start, uint32_t count, const void* src) {
+    if (!count) return;
     std::memcpy(regs[start], src, size_t(count) * sizeof(float) * 4);
     uint32_t* u = reinterpret_cast<uint32_t*>(regs[start]);
     for (size_t i = 0; i < size_t(count) * 4; ++i)
@@ -647,11 +648,13 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
   }
   static void RecordIntConstants(int32_t (*regs)[4], uint16_t& mask,
                                  uint32_t start, uint32_t count, const void* src) {
+    if (!count) return;
     std::memcpy(regs[start], src, size_t(count) * sizeof(int32_t) * 4);
     for (uint32_t i = 0; i < count; ++i) mask |= uint16_t(1u << (start + i));
   }
   static void RecordBoolConstants(guest::BOOL* regs, uint16_t& mask,
                                   uint32_t start, uint32_t count, const void* src) {
+    if (!count) return;
     std::memcpy(&regs[start], src, size_t(count) * sizeof(guest::BOOL));
     for (uint32_t i = 0; i < count; ++i) mask |= uint16_t(1u << (start + i));
   }

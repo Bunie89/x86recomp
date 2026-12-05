@@ -413,7 +413,13 @@ static void TestShaderSampler(IDirect3DTexture9* texture,
   block->lpVtbl->Release(block);
 
   constants[0] = 1;
+  CheckHr("empty float constant write at register limit",
+          device->lpVtbl->SetVertexShaderConstantF(device, 256, 0, 0), D3D_OK);
+  CheckHr("empty float constant read at register limit",
+          device->lpVtbl->GetVertexShaderConstantF(device, 256, 0, 0), D3D_OK);
   CheckHr("begin shader recording", device->lpVtbl->BeginStateBlock(device), D3D_OK);
+  CheckHr("record empty float constant write at register limit",
+          device->lpVtbl->SetVertexShaderConstantF(device, 256, 0, 0), D3D_OK);
   device->lpVtbl->SetPixelShader(device, ps);
   device->lpVtbl->SetVertexShader(device, vs);
   device->lpVtbl->SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
