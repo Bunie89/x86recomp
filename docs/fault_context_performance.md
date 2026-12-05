@@ -88,3 +88,24 @@ same instruction-level exactness.
 No mode or selective omission is enabled by this experiment. In
 particular, the existing exception-context fixture retains its exact
 PC, register, flag and memory checks.
+
+## Lifted execution follow-up
+
+A synthetic PE32 guest compiled with GCC `-O2 -fno-tree-vectorize`
+performed 50,000 passes of 4,096 DWORD additions and 200 million
+dependent loads through a 65,536-element table. Both versions ran the
+same guest image against the same Windows runtime; host Clang used
+`-O2`. The experimental control removed only snapshot stores and their
+signal fences from the generated C++. The two result checks agreed on
+all runs. Five alternating runs measured by guest `GetTickCount`:
+
+| Generated variant | Contiguous update | Dependent loads |
+| --- | ---: | ---: |
+| Experimental control | 6 ms | 557 ms |
+| Production precise | 269 ms | 1,019 ms |
+
+The 6 ms figure is close to the measurement granularity and is sensitive
+to host loop optimization. This guest and toolchain are not the earlier
+benchmark in `legacy_win32.md`, so these numbers do not show a regression
+between revisions. The control cannot report exact faults and is not a
+candidate runtime mode. No emitter changes were made.
