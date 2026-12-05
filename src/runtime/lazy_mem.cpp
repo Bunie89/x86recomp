@@ -43,7 +43,8 @@ Guard::~Guard() {
 Region::Region(GuestMemory& mem, gaddr va, uint32_t size)
     : mem_(mem), va_(va), size_(size), page_(uint32_t(mem.host_page_size())) {
   if (va % page_ || size % page_) {
-    std::fprintf(stderr, "lazy::Region %08X+%X is not host-page aligned\n", va, size);
+    std::fprintf(stderr, "lazy::Region %08llX+%X is not host-page aligned\n",
+                 static_cast<unsigned long long>(va), size);
     std::abort();
   }
 }
