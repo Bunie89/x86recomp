@@ -58,7 +58,10 @@ block.
 
 A state block holds COM references to its device and to the resources in its
 snapshot. Releasing the block drops them. Destroying a device drops an
-unfinished recording and the bindings it holds.
+unfinished recording and the bindings it holds. On `RunProcess` teardown,
+COM drops these bindings before forcibly retiring leaked interface objects.
+A recaptured block can own a resource published after the block, so guest
+address order does not imply a safe destruction order.
 
 Native D3D9 requires every user-created state block to be released before
 `Reset`, and refuses the call while any exists (or while recording). The

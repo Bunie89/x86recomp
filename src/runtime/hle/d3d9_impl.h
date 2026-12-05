@@ -248,6 +248,7 @@ struct SharedHeapUser {
 struct StateBlock;
 
 struct Device final : com::Tagged<com::TagOf("d3d9.Device")> {
+  void PrepareForShutdown() override;
   uint32_t d3d = 0;  // IDirect3D9 guest pointer
   // BeginStateBlock's block until EndStateBlock: the state calls in between
   // are recorded in it (and do not change the device until Apply).

@@ -24,6 +24,8 @@ namespace recomp::com {
 
 struct Object {
   virtual ~Object() = default;
+  // Drop cached bindings before forced retirement can invalidate their pointers.
+  virtual void PrepareForShutdown() {}
   uint32_t guest = 0;  // the guest interface pointer
   std::atomic<uint32_t> refs{1};
   uint32_t tag = 0;    // the class, for Tagged classes (As)

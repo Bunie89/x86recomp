@@ -1262,6 +1262,22 @@ void entry(void) {
 
   TestResetClearsState(device, window);
 
+  // Leave a recaptured block and an unfinished recording for process
+  // teardown. The buffer is published after the block, so an address-
+  // ordered forced release can retire it before either owner unbinds.
+  IDirect3DStateBlock9* leaked_block = 0;
+  IDirect3DVertexBuffer9* leaked_buffer = 0;
+  if (FAILED(IDirect3DDevice9_CreateStateBlock(device, D3DSBT_ALL, &leaked_block)) ||
+      FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 64, 0, D3DFVF_XYZ,
+          D3DPOOL_MANAGED, &leaked_buffer, 0)) ||
+      (uintptr_t)leaked_buffer <= (uintptr_t)leaked_block ||
+      FAILED(IDirect3DDevice9_SetStreamSource(device, 0, leaked_buffer, 0, 12)) ||
+      FAILED(IDirect3DStateBlock9_Capture(leaked_block)) ||
+      FAILED(IDirect3DDevice9_BeginStateBlock(device)) ||
+      FAILED(IDirect3DDevice9_SetStreamSource(device, 1, leaked_buffer, 0, 12)))
+    ExitProcess(115);
+  IDirect3DVertexBuffer9_Release(leaked_buffer);
+
   ExitThread(42);
 }
 

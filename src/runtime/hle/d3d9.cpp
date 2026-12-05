@@ -891,6 +891,8 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     if (!recorded || has_ps) Bind(ps, 0);
   }
 
+  void PrepareForShutdown() override { Unbind(); }
+
   ~StateBlock() override {
     Unbind();
     if (counted) {
@@ -899,6 +901,13 @@ struct StateBlock final : com::Tagged<com::TagOf("d3d9.StateBlock")> {
     }
   }
 };
+
+void Device::PrepareForShutdown() {
+  recording.reset();  // its destructor unbinds the unfinished recording
+  UnbindAll(*this);
+  for (auto& rt : render_targets) Bind(rt, 0);
+  Bind(depth_stencil, 0);
+}
 
 void RecordTexture(Device& d, uint32_t sampler, uint32_t texture) {
   if (d.recording) d.recording->RecordTexture(sampler, texture);
@@ -1227,13 +1236,7 @@ uint32_t ReleaseDevice(uint32_t self, Device* d) {
   // Last reference: what is bound, the implicit surfaces and the
   // IDirect3D9 go with it.
   uint32_t d3d = d->d3d;
-  if (d->recording) {
-    d->recording->Unbind();
-    d->recording.reset();
-  }
-  UnbindAll(*d);
-  for (auto& rt : d->render_targets) Bind(rt, 0);
-  Bind(d->depth_stencil, 0);
+  d->PrepareForShutdown();
   if (d->backbuffer) com::Release(d->backbuffer->guest);
   if (d->auto_depth) com::Release(d->auto_depth->guest);
   d->backbuffer.reset();

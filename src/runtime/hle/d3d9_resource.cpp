@@ -506,8 +506,7 @@ Texture::~Texture() {
     // release this level surface before its texture. Release it only
     // while it is still registered, so the owner's cleanup does not
     // release the same guest block twice.
-    if (l.surface && com::Find(l.surface->guest))
-      com::Release(l.surface->guest);
+    if (l.surface) com::ReleaseIfPublished(*l.surface);
   }
 }
 

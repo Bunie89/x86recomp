@@ -162,6 +162,14 @@ void ReleaseHeld(Object* o) {
 
 void Shutdown() {
   std::lock_guard<std::recursive_mutex> l(g_mu);
+  // Unbinding can remove entries, so do not iterate the live map while
+  // invoking the hooks. Each owned binding still keeps its target published.
+  std::vector<uint32_t> published;
+  published.reserve(g_objects.size());
+  for (const auto& entry : g_objects) published.push_back(entry.first);
+  for (uint32_t guest : published)
+    if (auto object = Lookup(guest)) object->PrepareForShutdown();
+
   // Through Release, so a parent (a texture level's surface) releases its
   // children as it goes. References a binding held go too.
   while (!g_objects.empty()) {
