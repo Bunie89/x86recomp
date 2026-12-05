@@ -140,9 +140,16 @@ std::map<Import, std::string> ReadManifest(const char* path) {
   std::map<Import, std::string> manifest;
   while (next_line()) {
     std::istringstream row(line);
-    std::string dll, name, status;
+    std::string dll, name, status, companion;
     if (!std::getline(row, dll, '\t') || !std::getline(row, name, '\t') ||
-        !std::getline(row, status, '\t') || row.eof() || dll.empty())
+        !std::getline(row, status, '\t') || row.eof() || dll.empty() ||
+        dll != recomp::hle::NormaliseDll(dll) ||
+        (name.empty() ? status != "provided-only"
+                      : status != "declared" && status != "data" && status != "companion-data" &&
+                            status != "handler-x86" && status != "handler-x86-x64"))
+      throw std::runtime_error("invalid HLE manifest row");
+    std::getline(row, companion);
+    if (companion.find('\t') != std::string::npos)
       throw std::runtime_error("invalid HLE manifest row");
     if (!manifest.emplace(Import{dll, name}, status).second)
       throw std::runtime_error("duplicate HLE manifest row");
@@ -187,7 +194,8 @@ Diagnostics ReadDiagnostics(const char* path) {
     std::string kind;
     Site site;
     if (!std::getline(row, kind, '\t') || !std::getline(row, site.address, '\t') ||
-        !std::getline(row, site.detail) || !site.address.starts_with("0x") ||
+        !std::getline(row, site.detail) || site.detail.empty() ||
+        !site.address.starts_with("0x") ||
         site.address.size() < 3 || site.address.size() > 18 ||
         site.address.find_first_not_of("0123456789abcdef", 2) != std::string::npos ||
         site.detail.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") !=
@@ -269,6 +277,8 @@ int Report(const char* exe, const char* manifest_path, const char* diagnostics_p
     if (reader.has_delay_imports) std::cout << "Delay imports present; not analyzed\n";
   }
   if (diagnostics_path) {
+    if (json) std::cout << ",\"lift_diagnostics_image_verified\":false";
+    else std::cout << "Lift diagnostics: image identity not verified\n";
     ReportSites("unsupported_instructions", "mnemonic", diagnostics.unsupported, json);
     ReportSites("unresolved_indirect_jumps", "kind", diagnostics.indirect, json);
   }

@@ -268,6 +268,9 @@ detail::LoadResult EnsureCompanion(const std::string& dll, detail::LoadFailure* 
 }
 
 bool WriteManifest(const std::string& path, std::string& error) {
+  // Only data exports present before companion loading can bind when
+  // runtime maps a PE's static imports.
+  const auto early_data = DataExportTable().Keys();
   std::map<detail::ExportKey, const char*> exports;
   for (const auto& dll : detail::ProvidedDlls()) {
     if (dll.host) {
@@ -287,7 +290,9 @@ bool WriteManifest(const std::string& path, std::string& error) {
   for (const auto& key : DeclaredExports().Keys()) exports[key] = "declared";
   for (const auto& key : Handlers().Keys())
     exports[key] = Handlers().Find(key)->x64 ? "handler-x86-x64" : "handler-x86";
-  for (const auto& key : DataExportTable().Keys()) exports[key] = "data";
+  for (const auto& key : DataExportTable().Keys())
+    exports[key] = std::find(early_data.begin(), early_data.end(), key) != early_data.end()
+                       ? "data" : "companion-data";
   std::ofstream out(path, std::ios::binary);
   out << "recomp-hle-manifest\t1\n";
   for (const auto& [key, status] : exports) {

@@ -58,7 +58,7 @@ The first line is `recomp-hle-manifest<TAB>1`, followed by:
 dll<TAB>export (name or #ordinal)<TAB>status<TAB>host companion
 ```
 
-Status is `handler-x86`, `handler-x86-x64`, `declared`, `data`, or
+Status is `handler-x86`, `handler-x86-x64`, `declared`, `data`, `companion-data`, or
 `provided-only`; the last has an empty export field. The optional
 companion column identifies the runtime's mapped DLL.
 
@@ -77,6 +77,17 @@ With `--lift-diagnostics` and `--json`, the analyzer adds
 `unsupported_instructions` and `unresolved_indirect_jumps` arrays. Each
 entry has `va` and either `mnemonic` or `kind`. These fields are absent
 when no diagnostics were supplied.
+
+Version 1 diagnostics have no image fingerprint. The analyzer accepts
+them as supplied, reports `lift_diagnostics_image_verified: false` in
+JSON, and cannot reject a stale report or one from another module.
+In JSON, `available` means that a compatible registration or data export
+exists in the supplied manifest. It does not assert that the registered
+function implements every behavior. Delay imports are only flagged;
+dynamic loading, middleware versions and unreached code are outside this
+report's coverage. Data first discovered by loading a companion is marked
+`companion-data` and unavailable for a static import: image mapping precedes
+lazy loading and would bind a function thunk instead of a data address.
 
 ### 3. Comparison and policy
 
