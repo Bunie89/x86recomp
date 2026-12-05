@@ -1012,6 +1012,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::StretchRect", D3DDev9_StretchRect, 6) {
   auto* src = com::As<Surface>(Arg(c, 1));
   auto* dst = com::As<Surface>(Arg(c, 3));
   if (!src || !dst || src == dst) return D3DERR_INVALIDCALL;
+  // Native D3D9 does not convert between G16R16 and other colour targets here.
+  if (src->desc.Format != dst->desc.Format &&
+      (src->desc.Format == D3DFMT_G16R16 || dst->desc.Format == D3DFMT_G16R16))
+    return D3DERR_INVALIDCALL;
   gfx::ColorTarget s = StretchTarget(src, "source"), t = StretchTarget(dst, "destination");
   // D3DTEXF_LINEAR (2) filters; NONE and POINT take the nearest texel.
   d->gfx->StretchRect(s, SurfaceRect(src, Arg(c, 2)), t, SurfaceRect(dst, Arg(c, 4)),

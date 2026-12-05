@@ -25,7 +25,7 @@ uint32_t BitsPerPixel(Format f) {
       return 8;
     case Format::R16F:
       return 16;
-    case Format::G16R16F: case Format::R32F:
+    case Format::G16R16F: case Format::G16R16: case Format::R32F:
       return 32;
     case Format::A16B16G16R16F: case Format::G32R32F:
       return 64;
@@ -248,6 +248,13 @@ uint32_t DecodePixel(const uint8_t* p, Format f) {
   uint32_t v = RawPixel(p, f);
   switch (f) {
     case Format::A8R8G8B8: return v;
+    case Format::G16R16: {
+      // D3D9 supplies one for both absent channels. Round to the nearest
+      // 8-bit UNORM for conversions; native RG16 copies bypass this path.
+      const uint32_t r = ((v & 0xFFFFu) + 128) / 257;
+      const uint32_t g = ((v >> 16) + 128) / 257;
+      return 0xFF0000FFu | (r << 16) | (g << 8);
+    }
     case Format::A16B16G16R16: {
       uint16_t c[4];
       std::memcpy(c, p, sizeof(c));
@@ -286,6 +293,7 @@ void EncodePixel(uint8_t* p, Format f, uint32_t c) {
   uint32_t v = 0;
   switch (f) {
     case Format::A8R8G8B8: case Format::X8R8G8B8: case Format::R8G8B8: v = c; break;
+    case Format::G16R16: v = r * 257u | (g * 257u) << 16; break;
     case Format::A16B16G16R16: {
       const uint16_t out[4] = {uint16_t(r * 257u), uint16_t(g * 257u),
                                uint16_t(b * 257u), uint16_t(a * 257u)};

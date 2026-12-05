@@ -31,6 +31,8 @@
 //                                   as the shader expects it (a depth
 //                                   texture stored otherwise than D3D9
 //                                   does; (v) if not defined).
+//   vec4 R_TEXTURE_READ(n, v)       format-specific channel defaults of
+//                                   sampler register n ((v) if not defined).
 // The body declares, if it reads them:
 //   layout(std140, R_FLOAT_BINDING) uniform r_float_regs { vec4 c[n]; };
 //   layout(std140, R_INT_BINDING) uniform r_int_regs { ivec4 r_i[16];
@@ -48,11 +50,13 @@
 
 namespace recomp::hlsl {
 
-// The body's defaults for the optional R_DEPTH_OUT and R_DEPTH_TEX.
+// The body's defaults for optional texture and depth hooks.
 inline constexpr const char* kDepthOutDefault =
     "#ifndef R_DEPTH_OUT\n#define R_DEPTH_OUT(d) (d)\n#endif\n";
 inline constexpr const char* kDepthTexDefault =
     "#ifndef R_DEPTH_TEX\n#define R_DEPTH_TEX(n, v) (v)\n#endif\n";
+inline constexpr const char* kTextureReadDefault =
+    "#ifndef R_TEXTURE_READ\n#define R_TEXTURE_READ(n, v) (v)\n#endif\n";
 
 struct Define {
   std::string name, value;

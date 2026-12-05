@@ -1038,6 +1038,85 @@ static void TestFillTexture(IDirect3DDevice9* device) {
   tex->lpVtbl->Release(tex);
 }
 
+static void TestRG16(IDirect3DDevice9* device, BOOL render_target) {
+  IDirect3DTexture9* tex = 0;
+  IDirect3DCubeTexture9* cube = 0;
+  D3DLOCKED_RECT lock;
+  if (FAILED(IDirect3DDevice9_CreateTexture(device, 64, 32, 1, 0,
+          D3DFMT_G16R16, D3DPOOL_MANAGED, &tex, 0)) ||
+      FAILED(D3DXFillTexture(tex, FillCallback, 0)) ||
+      FAILED(IDirect3DTexture9_LockRect(tex, 0, &lock, 0, D3DLOCK_READONLY)))
+    ExitProcess(171);
+  const WORD* words = (const WORD*)lock.pBits;
+  if (lock.Pitch != 64 * 4 || words[0] != 512 || words[1] != 1024)
+    ExitProcess(172);
+  IDirect3DTexture9_UnlockRect(tex, 0);
+  IDirect3DTexture9_Release(tex);
+
+  static const DWORD dds[36] = {
+      [0] = 0x20534444, [1] = 124, [2] = 0x100f, [3] = 2, [4] = 2, [5] = 8,
+      [19] = 32, [20] = 0x40, [22] = 32, [23] = 0x0000ffff, [24] = 0xffff0000,
+      [27] = 0x1000, [32] = 0xabc01234, [33] = 0xabc41238,
+      [34] = 0xabc8123c, [35] = 0xabcc1240,
+  };
+  if (FAILED(D3DXCreateTextureFromFileInMemory(device, dds, sizeof dds, &tex)) ||
+      FAILED(IDirect3DTexture9_LockRect(tex, 1, &lock, 0, D3DLOCK_READONLY)) ||
+      lock.Pitch != 4 || *(const DWORD*)lock.pBits != 0xabc6123au)
+    ExitProcess(181);
+  IDirect3DTexture9_UnlockRect(tex, 1);
+  IDirect3DTexture9_Release(tex);
+
+  if (FAILED(IDirect3DDevice9_CreateCubeTexture(device, 4, 2, 0,
+          D3DFMT_G16R16, D3DPOOL_MANAGED, &cube, 0)))
+    ExitProcess(173);
+  for (int face = 0; face < 6; ++face) {
+    if (FAILED(IDirect3DCubeTexture9_LockRect(cube, face, 1, &lock, 0, 0)) ||
+        lock.Pitch != 8)
+      ExitProcess(174);
+    WORD* pair = (WORD*)((BYTE*)lock.pBits + lock.Pitch + 4);
+    pair[0] = 0x1234 + face;
+    pair[1] = 0xabcd - face;
+    if (FAILED(IDirect3DCubeTexture9_UnlockRect(cube, face, 1))) ExitProcess(175);
+  }
+  for (int face = 0; face < 6; ++face) {
+    IDirect3DSurface9* surface = 0;
+    D3DSURFACE_DESC desc;
+    if (FAILED(IDirect3DCubeTexture9_GetCubeMapSurface(cube, face, 1, &surface)) ||
+        FAILED(IDirect3DSurface9_GetDesc(surface, &desc)) || desc.Format != D3DFMT_G16R16 ||
+        desc.Width != 2 || desc.Height != 2 ||
+        FAILED(IDirect3DSurface9_LockRect(surface, &lock, 0, D3DLOCK_READONLY)))
+      ExitProcess(176);
+    const WORD* pair = (const WORD*)((const BYTE*)lock.pBits + lock.Pitch + 4);
+    if (pair[0] != 0x1234 + face || pair[1] != 0xabcd - face) ExitProcess(177);
+    IDirect3DSurface9_UnlockRect(surface);
+    IDirect3DSurface9_Release(surface);
+  }
+  IDirect3DCubeTexture9_Release(cube);
+
+  if (render_target) {
+    IDirect3DSurface9 *back = 0, *target = 0, *copy = 0;
+    if (FAILED(IDirect3DDevice9_GetRenderTarget(device, 0, &back)) ||
+        FAILED(IDirect3DDevice9_CreateRenderTarget(device, 4, 4, D3DFMT_G16R16,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, 0)) ||
+        FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, 4, 4, D3DFMT_G16R16,
+            D3DPOOL_SYSTEMMEM, &copy, 0)) ||
+        IDirect3DDevice9_StretchRect(device, target, 0, back, 0, D3DTEXF_NONE) != D3DERR_INVALIDCALL ||
+        IDirect3DDevice9_StretchRect(device, back, 0, target, 0, D3DTEXF_NONE) != D3DERR_INVALIDCALL ||
+        FAILED(IDirect3DDevice9_SetRenderTarget(device, 0, target)) ||
+        FAILED(IDirect3DDevice9_Clear(device, 0, 0, D3DCLEAR_TARGET, 0xff2173b5u, 1, 0)) ||
+        FAILED(IDirect3DDevice9_GetRenderTargetData(device, target, copy)) ||
+        FAILED(IDirect3DSurface9_LockRect(copy, &lock, 0, D3DLOCK_READONLY)))
+      ExitProcess(178);
+    const WORD* pair = (const WORD*)lock.pBits;
+    if (pair[0] != 0x2121 || pair[1] != 0x7373) ExitProcess(179);
+    IDirect3DSurface9_UnlockRect(copy);
+    if (FAILED(IDirect3DDevice9_SetRenderTarget(device, 0, back))) ExitProcess(180);
+    IDirect3DSurface9_Release(copy);
+    IDirect3DSurface9_Release(target);
+    IDirect3DSurface9_Release(back);
+  }
+}
+
 void entry(void) {
   HWND window = CreateWindowExA(0, "static", "d3d9 frame", WS_POPUP, 0, 0, 64, 64,
                                 0, 0, 0, 0);
@@ -1063,6 +1142,17 @@ void entry(void) {
                                     D3DUSAGE_AUTOGENMIPMAP, D3DRTYPE_TEXTURE,
                                     D3DFMT_A8R8G8B8) != D3DOK_NOAUTOGEN)
     ExitProcess(74);
+
+  if (FAILED(IDirect3D9_CheckDeviceFormat(d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+          0, D3DRTYPE_TEXTURE, D3DFMT_G16R16)) ||
+      FAILED(IDirect3D9_CheckDeviceFormat(d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+          0, D3DRTYPE_CUBETEXTURE, D3DFMT_G16R16)) ||
+      IDirect3D9_CheckDeviceFormat(d3d, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+          D3DUSAGE_QUERY_SRGBREAD, D3DRTYPE_TEXTURE, D3DFMT_G16R16) != D3DERR_NOTAVAILABLE)
+    ExitProcess(170);
+  const BOOL rg16_target = SUCCEEDED(IDirect3D9_CheckDeviceFormat(d3d, 0,
+      D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE,
+      D3DFMT_G16R16));
 
   D3DPRESENT_PARAMETERS pp = {0};
   pp.Windowed = TRUE;
@@ -1098,6 +1188,7 @@ void entry(void) {
   TestCompressedUpload(device);
   TestNullTarget(device);
   TestFillTexture(device);
+  TestRG16(device, rg16_target);
 
   // The vertex shader reads clip-space POSITION from stream 0, passes it
   // through and takes its colour from c0; the pixel shader scales it by

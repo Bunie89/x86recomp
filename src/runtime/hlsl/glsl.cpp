@@ -114,6 +114,7 @@ class Emitter {
     for (const auto& name : helper_order_) h += helpers_[name];
     if (out_->writes_depth) h += kDepthOutDefault;
     if (depth_tex_) h += kDepthTexDefault;
+    if (texture_read_) h += kTextureReadDefault;
     out_->glsl = h + "\n" + funcs + init + main;
   }
 
@@ -341,7 +342,16 @@ class Emitter {
       case Expr::Call:
         if (e.fn) {
           std::string s = e.fn->glsl + "(";
-          for (size_t i = 0; i < e.args.size(); i++) s += (i ? ", " : "") + E(*e.args[i]);
+          for (size_t i = 0; i < e.args.size(); i++) {
+            s += i ? ", " : "";
+            const Expr& arg = *e.args[i];
+            if (e.fn->params[i]->type.base == Base::Sampler) {
+              const std::string sampler = SamplerName(arg);
+              s += sampler + ", " + SamplerSlot(sampler);
+            } else {
+              s += E(arg);
+            }
+          }
           return s + ")";
         }
         return Intrinsic(e);
@@ -665,14 +675,22 @@ class Emitter {
     Fail(s.loc, "unsupported sampler expression");
   }
 
-  // A 2D sampler register's read, as the shader expects it (R_DEPTH_TEX,
-  // hlsl.h: a depth texture may be stored otherwise).
+  static std::string SamplerSlot(const std::string& s) {
+    return s.starts_with("r_s") ? s.substr(3) : "r_slot_" + s;
+  }
+
+  // Pass the register alongside sampler parameters so helper functions
+  // can apply the channel defaults of the texture actually bound.
   std::string Texture(const Expr& e, const std::vector<std::string>& a) {
     const std::string s = SamplerName(*e.args[0]);
     std::string v = TextureRead(e, a, s);
-    if (Dim(1 + (e.intrinsic - kTex1D) / 5) != Dim::D2 || s.rfind("r_s", 0) != 0) return v;
-    depth_tex_ = true;
-    return "R_DEPTH_TEX(" + s.substr(3) + ", " + v + ")";
+    const std::string slot = SamplerSlot(s);
+    if (Dim(1 + (e.intrinsic - kTex1D) / 5) == Dim::D2 && s.starts_with("r_s")) {
+      depth_tex_ = true;
+      v = "R_DEPTH_TEX(" + slot + ", " + v + ")";
+    }
+    texture_read_ = true;
+    return "R_TEXTURE_READ(" + slot + ", " + v + ")";
   }
 
   std::string TextureRead(const Expr& e, const std::vector<std::string>& a, const std::string& s) {
@@ -827,6 +845,7 @@ class Emitter {
       Type t = p.type;
       if (t.base == Base::Sampler && t.dim == Dim::Any) t.dim = p.sampler_dim;
       s += Decl(t, p.glsl);
+      if (t.base == Base::Sampler) s += ", int " + SamplerSlot(p.glsl);
     }
     return s + ")";
   }
@@ -1007,6 +1026,7 @@ class Emitter {
   std::map<std::string, std::string> helpers_;
   std::vector<std::string> helper_order_;
   bool depth_tex_ = false;  // R_DEPTH_TEX used
+  bool texture_read_ = false;  // R_TEXTURE_READ used
   uint32_t max_c_ = 0;
   bool uses_int_ = false;
   bool has_init_ = false;

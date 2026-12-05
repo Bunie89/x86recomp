@@ -226,6 +226,92 @@ int main() {
     if (actual[i] != fill[i % 4]) return Fail("RGBA16 fill lost channels");
   dev->DestroyTexture(wide);
 
+  const auto rg_caps = recomp::gfx::QueryRG16Support(recomp::gfx::Backend::Gpu);
+  if (!rg_caps.texture || !rg_caps.cube) return Fail("RG16 sampling support");
+  const auto rg = dev->CreateTexture(4, 4, 2, Format::G16R16, rg_caps.render_target);
+  const auto cube = dev->CreateCubeTexture(4, 2, Format::G16R16);
+  if (!rg || !cube) return Fail("RG16 texture creation");
+  // Two 8-byte rows with different padding; both 16-bit channels must survive.
+  const uint16_t rg_data[2][6] = {{0x12ff, 0x5680, 0x0123, 0x4567, 0, 0},
+                                  {0x1357, 0x2468, 0xffff, 0x8001, 0, 0}};
+  const recomp::gfx::Rect mip{0, 0, 2, 2};
+  dev->UpdateTexture(rg, 1, mip, rg_data, sizeof rg_data[0]);
+  uint16_t rg_actual[2][6] = {};
+  dev->ReadBackTexture(rg, 1, mip, rg_actual, sizeof rg_actual[0], Format::G16R16);
+  if (!std::equal(&rg_data[0][0], &rg_data[0][0] + 6, rg_actual[0]) ||
+      !std::equal(&rg_data[1][0], &rg_data[1][0] + 6, rg_actual[1]))
+    return Fail("RG16 mip upload/readback lost precision or overwrote padding");
+  uint32_t argb = 0;
+  dev->ReadBackTexture(rg, 1, {0, 0, 1, 1}, &argb, 4, Format::A8R8G8B8);
+  if (argb != 0xff1356ffu) return Fail("RG16 to ARGB defaults and rounding");
+  for (int face = 0; face < 6; ++face) {
+    const uint16_t pair[2] = {uint16_t(0x1234 + face), uint16_t(0xabcd - face)};
+    dev->UpdateCubeTexture(cube, face, 0, {0, 0, 1, 1}, pair, sizeof pair);
+    dev->UpdateCubeTexture(cube, face, 1, {0, 0, 1, 1},
+                           rg_data[0] + 2 * (face % 2), 4);
+  }
+  for (int face = 0; face < 6; ++face) {
+    uint16_t pair[2] = {};
+    dev->ReadBackTexture(cube, 0, {0, 0, 1, 1}, pair, sizeof pair, Format::G16R16, face);
+    if (pair[0] != 0x1234 + face || pair[1] != 0xabcd - face)
+      return Fail("RG16 cube face isolation");
+    dev->ReadBackTexture(cube, 1, {0, 0, 1, 1}, pair, sizeof pair, Format::G16R16, face);
+    if (pair[0] != rg_data[0][2 * (face % 2)] || pair[1] != rg_data[0][2 * (face % 2) + 1])
+      return Fail("RG16 cube mip isolation");
+  }
+  if (rg_caps.render_target) {
+    dev->FillTexture(rg, {0, 0, 1, 1}, 0xff718293u);
+    uint16_t pair[2] = {};
+    dev->ReadBackTexture(rg, 0, {0, 0, 1, 1}, pair, sizeof pair, Format::G16R16);
+    if (pair[0] != 0x7171 || pair[1] != 0x8282) return Fail("RG16 fill lost channels");
+    dev->SetRenderTarget(rg, 0);
+    dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff274963u, 1.0f, 0);
+    dev->ReadBack({0, 0, 1, 1}, pair, sizeof pair, Format::G16R16);
+    if (pair[0] != 0x2727 || pair[1] != 0x4949) return Fail("RG16 render-target clear");
+    dev->SetRenderTarget(0, 0);
+  }
+  const uint16_t sample[2] = {0x34ff, 0xb180};
+  const auto rg_sample = dev->CreateTexture(1, 1, 1, Format::G16R16, false);
+  if (!rg_sample) return Fail("RG16 sampling texture");
+  dev->UpdateTexture(rg_sample, 0, {0, 0, 1, 1}, sample, sizeof sample);
+  dev->SetTexture(0, rg_sample);
+  dev->SetViewport({0, 0, kWidth, kHeight, 0.0f, 1.0f});
+  dev->Draw(D3DPT_TRIANGLELIST, kFvf, quad, 6, sizeof(Vertex), nullptr, 0);
+  dev->ReadBack({32, 32, 33, 33}, &argb, 4, Format::A8R8G8B8);
+  if (argb != 0xff35b1ffu) return Fail("fixed-function RG16 sampled channels");
+  if (rg_caps.render_target) {
+    dev->SetRenderTarget(rg, 0);
+    dev->SetViewport({0, 0, 4, 4, 0.0f, 1.0f});
+    dev->Draw(D3DPT_TRIANGLELIST, kFvf, quad, 6, sizeof(Vertex), nullptr, 0);
+    uint16_t pair[2] = {};
+    dev->ReadBack({2, 2, 3, 3}, pair, sizeof pair, Format::G16R16);
+    if (!std::equal(sample, sample + 2, pair))
+      return Fail("RG16 render target lost precision on draw");
+    dev->SetRenderTarget(0, 0);
+    dev->SetViewport({0, 0, kWidth, kHeight, 0.0f, 1.0f});
+  }
+
+  const char* kRgPs =
+      "sampler2D t : register(s3);\n"
+      "float4 fetch(sampler2D s, float2 uv) { return tex2D(s, uv); }\n"
+      "float4 main(float2 uv : TEXCOORD0) : COLOR { return fetch(t, uv).grba; }\n";
+  recomp::hlsl::Program rg_ps;
+  if (!recomp::hlsl::Compile(kRgPs, {}, "main", "ps_3_0", 0, &rg_ps, &err)) {
+    std::fprintf(stderr, "gpu_frame: RG16 HLSL: %s\n", err.c_str());
+    return Fail("RG16 sampling shader");
+  }
+  const auto rg_shader = dev->CreateShader(rg_ps);
+  auto rg_draw = sd;
+  rg_draw.ps = rg_shader;
+  rg_draw.textures[3] = rg_sample;
+  dev->DrawShader(rg_draw);
+  dev->ReadBack({48, 48, 49, 49}, &argb, 4, Format::A8R8G8B8);
+  if (argb != 0xffb135ffu) return Fail("programmable RG16 sampled channels");
+  dev->DestroyShader(rg_shader);
+  dev->DestroyTexture(rg_sample);
+  dev->DestroyTexture(cube);
+  dev->DestroyTexture(rg);
+
   // Repeated upload/draw/target switches cross the staging ring's initial
   // 32 MiB capacity. No CPU readback until all draws have been recorded.
   const auto streaming = dev->CreateTexture(1024, 1024, 1, Format::A8R8G8B8, false);

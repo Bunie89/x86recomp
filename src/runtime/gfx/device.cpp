@@ -107,4 +107,17 @@ std::unique_ptr<Device> CreateDevice(Backend b, SDL_Window* window) {
   return nullptr;
 }
 
+RG16Support QueryRG16Support(Backend b) {
+  switch (b) {
+#ifdef RECOMP_HAVE_D3D9
+    case Backend::D3D9: return QueryD3D9RG16Support();
+#endif
+#if defined(__APPLE__)
+    case Backend::Metal: return QueryMetalRG16Support();
+#endif
+    case Backend::Gpu: return QueryGpuRG16Support();
+    default: return {};
+  }
+}
+
 }  // namespace recomp::gfx

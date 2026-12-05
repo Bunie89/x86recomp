@@ -81,7 +81,7 @@ class RecordingDevice final : public gfx::Device {
                  const gfx::Rect&) override {}
   void ReadBackFront(const gfx::Rect&, void*, uint32_t, gfx::Format) override {}
   void ReadBackTexture(gfx::TextureId, int, const gfx::Rect&, void*, uint32_t,
-                       gfx::Format) override {}
+                       gfx::Format, int) override {}
   void PresentFront() override {}
   void SetRenderState(uint32_t, uint32_t) override {}
   void SetTextureStageState(uint32_t, uint32_t, uint32_t) override {}

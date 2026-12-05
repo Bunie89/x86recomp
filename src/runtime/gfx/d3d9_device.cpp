@@ -58,6 +58,7 @@ D3DFORMAT ToD3D(Format f) {
     case Format::DXT5: return D3DFMT_DXT5;
     case Format::R16F: return D3DFMT_R16F;
     case Format::G16R16F: return D3DFMT_G16R16F;
+    case Format::G16R16: return D3DFMT_G16R16;
     case Format::A16B16G16R16F: return D3DFMT_A16B16G16R16F;
     case Format::R32F: return D3DFMT_R32F;
     case Format::G32R32F: return D3DFMT_G32R32F;
@@ -261,6 +262,10 @@ class D3D9Device final : public Device {
     D3DSURFACE_DESC desc;
     it->second->GetLevelDesc(UINT(level), &desc);
     Format f = FromD3D(desc.Format);
+    if (f == Format::G16R16 && (desc.Usage & D3DUSAGE_RENDERTARGET)) {
+      UploadRG16Target(it->second, level, r, src, pitch);
+      return;
+    }
     RECT rc{r.left, r.top, r.right, r.bottom};
     D3DLOCKED_RECT lr;
     if (FAILED(it->second->LockRect(UINT(level), &lr, &rc, 0))) return;
@@ -386,18 +391,28 @@ class D3D9Device final : public Device {
   void ReadBack(const Rect& r, void* dst, uint32_t pitch, Format fmt) override {
     IDirect3DSurface9* rt = nullptr;
     dev_->GetRenderTarget(0, &rt);
-    ReadSurface(rt, r, dst, pitch, fmt);
+    D3DSURFACE_DESC desc;
+    rt->GetDesc(&desc);
+    if (desc.Format == D3DFMT_G16R16)
+      ReadSurfaceRaw(rt, r, dst, pitch, fmt);
+    else
+      ReadSurface(rt, r, dst, pitch, fmt);
     rt->Release();
   }
 
   void ReadBackTexture(TextureId id, int level, const Rect& r, void* dst,
-                       uint32_t pitch, Format fmt) override {
+                       uint32_t pitch, Format fmt, int face) override {
     IDirect3DSurface9* surface = nullptr;
+    if (level < 0 || face < 0 || face >= 6) return;
     if (!id) {
+      if (face || level) return;
       surface = backbuffer_;
+    } else if (auto cube = cubes_.find(id); cube != cubes_.end()) {
+      if (FAILED(cube->second->GetCubeMapSurface(D3DCUBEMAP_FACES(face), UINT(level), &surface)))
+        return;
     } else {
       auto it = textures_.find(id);
-      if (it == textures_.end()) return;
+      if (it == textures_.end() || face) return;
       if (FAILED(it->second->GetSurfaceLevel(UINT(level), &surface))) return;
     }
     ReadSurfaceRaw(surface, r, dst, pitch, fmt);
@@ -689,38 +704,75 @@ class D3D9Device final : public Device {
     }
   }
 
+  void UploadRG16Target(IDirect3DTexture9* texture, int level, const Rect& r,
+                        const void* src, uint32_t pitch) {
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    IDirect3DSurface9* staging = nullptr;
+    if (FAILED(dev_->CreateOffscreenPlainSurface(UINT(w), UINT(h), D3DFMT_G16R16,
+                                                D3DPOOL_SYSTEMMEM, &staging, nullptr)))
+      return;
+    D3DLOCKED_RECT lr;
+    if (SUCCEEDED(staging->LockRect(&lr, nullptr, 0))) {
+      for (int y = 0; y < h; y++)
+        std::memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch,
+                    static_cast<const uint8_t*>(src) + size_t(y) * pitch, size_t(w) * 4);
+      staging->UnlockRect();
+      IDirect3DSurface9* target = nullptr;
+      if (SUCCEEDED(texture->GetSurfaceLevel(UINT(level), &target))) {
+        const POINT origin{r.left, r.top};
+        dev_->UpdateSurface(staging, nullptr, target, &origin);
+        target->Release();
+      }
+    }
+    staging->Release();
+  }
+
   void ReadSurfaceRaw(IDirect3DSurface9* rt, const Rect& r, void* dst, uint32_t pitch,
                       Format fmt) {
     if (!rt || !dst) return;
     D3DSURFACE_DESC d;
     rt->GetDesc(&d);
-    if (readback_) {
-      D3DSURFACE_DESC rd;
-      readback_->GetDesc(&rd);
-      if (rd.Width != d.Width || rd.Height != d.Height || rd.Format != d.Format) {
-        readback_->Release();
-        readback_ = nullptr;
+    IDirect3DSurface9* readable = rt;
+    if (d.Usage & D3DUSAGE_RENDERTARGET) {
+      if (readback_) {
+        D3DSURFACE_DESC rd;
+        readback_->GetDesc(&rd);
+        if (rd.Width != d.Width || rd.Height != d.Height || rd.Format != d.Format) {
+          readback_->Release();
+          readback_ = nullptr;
+        }
       }
+      if (!readback_ &&
+          FAILED(dev_->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format,
+                                                   D3DPOOL_SYSTEMMEM, &readback_,
+                                                   nullptr))) {
+        readback_ = nullptr;
+        return;
+      }
+      if (FAILED(dev_->GetRenderTargetData(rt, readback_))) return;
+      readable = readback_;
     }
-    if (!readback_ &&
-        FAILED(dev_->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format,
-                                                 D3DPOOL_SYSTEMMEM, &readback_,
-                                                 nullptr))) {
-      readback_ = nullptr;
-      return;
-    }
-    if (FAILED(dev_->GetRenderTargetData(rt, readback_))) return;
+    const Format source_fmt = FromD3D(d.Format);
+    if (IsCompressed(source_fmt)) return;
     D3DLOCKED_RECT lr;
-    if (FAILED(readback_->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return;
+    if (FAILED(readable->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return;
     const uint32_t bpp = BitsPerPixel(fmt) / 8;
+    const bool convert_rg16 = source_fmt == Format::G16R16 && fmt != source_fmt;
+    const uint32_t src_bpp = convert_rg16 ? 4 : bpp;
     const int w = r.right - r.left;
     for (int y = r.top; y < r.bottom; y++) {
       const uint8_t* src = static_cast<const uint8_t*>(lr.pBits) +
-                           size_t(y) * uint32_t(lr.Pitch) + size_t(r.left) * bpp;
+                           size_t(y) * uint32_t(lr.Pitch) + size_t(r.left) * src_bpp;
       uint8_t* out = static_cast<uint8_t*>(dst) + size_t(y - r.top) * pitch;
-      std::memcpy(out, src, size_t(w) * bpp);
+      if (convert_rg16) {
+        for (int x = 0; x < w; x++)
+          EncodePixel(out + size_t(x) * bpp, fmt, DecodePixel(src + size_t(x) * 4, source_fmt));
+      } else {
+        std::memcpy(out, src, size_t(w) * bpp);
+      }
     }
-    readback_->UnlockRect();
+    readable->UnlockRect();
   }
 
   void ReadSurface(IDirect3DSurface9* rt, const Rect& r, void* dst, uint32_t pitch,
@@ -781,7 +833,7 @@ class D3D9Device final : public Device {
   };
 
   static Format FromD3D(D3DFORMAT f) {
-    for (uint32_t i = 0; i <= uint32_t(Format::A16B16G16R16); i++)
+    for (uint32_t i = 0; i <= uint32_t(Format::G16R16); i++)
       if (ToD3D(Format(i)) == f) return Format(i);
     return Format::Unknown;
   }
@@ -933,6 +985,20 @@ class D3D9Device final : public Device {
 };
 
 }  // namespace
+
+RG16Support QueryD3D9RG16Support() {
+  setenv("DXVK_WSI_DRIVER", "SDL3", 0);
+  IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+  if (!d3d) return {};
+  const auto supports = [&](DWORD usage, D3DRESOURCETYPE type) {
+    return SUCCEEDED(d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+                                           D3DFMT_X8R8G8B8, usage, type, D3DFMT_G16R16));
+  };
+  const RG16Support caps{supports(0, D3DRTYPE_TEXTURE), supports(0, D3DRTYPE_CUBETEXTURE),
+                        supports(D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE)};
+  d3d->Release();
+  return caps;
+}
 
 std::unique_ptr<Device> CreateD3D9Device(SDL_Window* window) {
   return std::make_unique<D3D9Device>(window);

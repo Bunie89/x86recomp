@@ -339,21 +339,25 @@ struct SamplerKey {
   bool operator<(const SamplerKey& o) const { return std::memcmp(this, &o, sizeof *this) < 0; }
 };
 
+#if defined(__APPLE__)
+constexpr auto kDeviceShaderFormat = SDL_GPU_SHADERFORMAT_MSL;
+#else
+constexpr auto kDeviceShaderFormat = SDL_GPU_SHADERFORMAT_SPIRV;
+#endif
+
 class GpuDevice final : public Device {
  public:
   explicit GpuDevice(SDL_Window* w) : window_(w) {}
 
   bool Init() {
 #if defined(__APPLE__)
-    const SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_MSL;
     const char* entry = "main0";  // SPIRV-Cross's name for main
     size_t vs_size = sizeof kFfVert - 1, fs_size = sizeof kFfFrag - 1;
 #else
-    const SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_SPIRV;
     const char* entry = "main";
     size_t vs_size = sizeof kFfVert, fs_size = sizeof kFfFrag;
 #endif
-    dev_ = SDL_CreateGPUDevice(format, false, nullptr);
+    dev_ = SDL_CreateGPUDevice(kDeviceShaderFormat, false, nullptr);
     if (!dev_) {
       WarnF("gfx: SDL_CreateGPUDevice: %s\n", SDL_GetError());
       return false;
@@ -366,7 +370,7 @@ class GpuDevice final : public Device {
     vs.code = reinterpret_cast<const Uint8*>(kFfVert);
     vs.code_size = vs_size;
     vs.entrypoint = entry;
-    vs.format = format;
+    vs.format = kDeviceShaderFormat;
     vs.stage = SDL_GPU_SHADERSTAGE_VERTEX;
     vs.num_uniform_buffers = 1;
     vs.num_storage_buffers = 1;
@@ -569,16 +573,18 @@ class GpuDevice final : public Device {
     int w = c.right - c.left, h = c.bottom - c.top;
     if (w <= 0 || h <= 0) return;
     if (Pending(it->second.tex)) Flush();
-    if (it->second.fmt == Format::A16B16G16R16) {
+    if (it->second.fmt == Format::A16B16G16R16 || it->second.fmt == Format::G16R16) {
       // Native 16-bit UNORM channels, in R,G,B,A order.
       uint16_t pixel[4];
       EncodePixel(reinterpret_cast<uint8_t*>(pixel), it->second.fmt, argb);
-      std::vector<uint16_t> px(size_t(w) * h * 4);
-      for (size_t i = 0; i < px.size(); i += 4)
-        std::memcpy(px.data() + i, pixel, sizeof(pixel));
-      MakeRoomForUpload(px.size() * sizeof(uint16_t));
-      QueueUpload(it->second.tex, 0, c.left, c.top, w, h, px.data(), uint32_t(w) * 8,
-                  uint32_t(h), uint32_t(w) * 8);
+      const uint32_t bpp = BitsPerPixel(it->second.fmt) / 8;
+      const uint32_t row = uint32_t(w) * bpp;
+      std::vector<uint8_t> px(size_t(row) * h);
+      for (size_t i = 0; i < px.size(); i += bpp)
+        std::memcpy(px.data() + i, pixel, bpp);
+      MakeRoomForUpload(px.size());
+      QueueUpload(it->second.tex, 0, c.left, c.top, w, h, px.data(), row,
+                  uint32_t(h), row);
       return;
     }
     MakeRoomForUpload(size_t(w) * h * 4);
@@ -600,9 +606,10 @@ class GpuDevice final : public Device {
     if (w <= 0 || h <= 0) return;
     // Draws recorded before the update must see the old contents.
     if (Pending(t.tex)) Flush();
+    const bool raw = IsFloat(t.fmt) || t.fmt == Format::A16B16G16R16 || t.fmt == Format::G16R16;
     MakeRoomForUpload(IsCompressed(t.fmt) && bc_
                           ? size_t(RowPitch(t.fmt, uint32_t(w))) * RowCount(t.fmt, uint32_t(h))
-                          : size_t(w) * h * ((IsFloat(t.fmt) || t.fmt == Format::A16B16G16R16) ? BitsPerPixel(t.fmt) / 8 : 4));
+                          : size_t(w) * h * (raw ? BitsPerPixel(t.fmt) / 8 : 4));
     const uint8_t* s = static_cast<const uint8_t*>(src);
     if (IsCompressed(t.fmt) && !bc_) {  // stored as B8G8R8A8
       std::vector<uint32_t> px(size_t(w) * h);
@@ -616,7 +623,7 @@ class GpuDevice final : public Device {
       QueueUpload(t.tex, level, c.left, c.top, w, h, s, pitch, rows, row, false, true, layer);
       return;
     }
-    if (IsFloat(t.fmt) || t.fmt == Format::A16B16G16R16) {  // same layout as the GPU format
+    if (raw) {  // same layout as the GPU format
       QueueUpload(t.tex, level, c.left, c.top, w, h, s, pitch, uint32_t(h),
                   RowPitch(t.fmt, uint32_t(w)), false, false, layer);
       return;
@@ -868,26 +875,28 @@ class GpuDevice final : public Device {
   }
 
   void ReadBackTexture(TextureId id, int level, const Rect& r, void* dst,
-                       uint32_t pitch, Format fmt) override {
+                       uint32_t pitch, Format fmt, int face) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     SDL_GPUTexture* tex = nullptr;
     SDL_GPUTextureFormat gpu_format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     bool alpha = false;
     int w = 0, h = 0;
     if (!id) {
+      if (face || level) return;
       tex = backbuffer_;
       w = bb_w_;
       h = bb_h_;
     } else {
       auto it = textures_.find(id);
       if (it == textures_.end() || level < 0 || level >= it->second.levels) return;
+      if (face < 0 || face >= (it->second.cube ? 6 : 1) || IsCompressed(it->second.fmt)) return;
       tex = it->second.tex;
       alpha = HasAlpha(it->second.fmt);
       w = LevelSize(it->second.w, level);
       h = LevelSize(it->second.h, level);
       gpu_format = GpuFormat(it->second.fmt);
     }
-    ReadTexture(tex, w, h, r, dst, pitch, fmt, level, gpu_format, alpha);
+    ReadTexture(tex, w, h, r, dst, pitch, fmt, level, gpu_format, alpha, face);
   }
 
   void PresentFront() override {
@@ -1138,10 +1147,10 @@ class GpuDevice final : public Device {
 
   struct VsState {
     int32_t in[16][4];  // per input slot: byte offset of vertex 0, stride, D3DDECLTYPE (-1: none), 0
-    float pixel[4];     // 1 / viewport width, 1 / viewport height
+    float pixel[4];     // 1 / viewport width, 1 / viewport height, RG16 sampler mask
   };
   struct PsState {
-    int32_t alpha[4];  // D3DCMPFUNC (ALWAYS when the test is off), ALPHAREF
+    int32_t alpha[4];  // D3DCMPFUNC (ALWAYS when off), ALPHAREF, RG16 sampler mask
     float bias[16];    // per sampler register: MIPMAPLODBIAS (R_BIAS on Metal)
   };
 
@@ -1210,6 +1219,11 @@ vec4 r_fetch(int slot) {
 // D3D9 puts pixel centres on integers, SDL_GPU on halves: half a pixel
 // right and down (clip space is y-up).
 vec4 r_position(vec4 p) { return vec4(p.x + p.w * r_pixel.x, p.y - p.w * r_pixel.y, p.zw); }
+#define R_TEXTURE_READ(n, v) r_texture_read(n, v)
+vec4 r_texture_read(int n, vec4 v) {
+  if ((int(r_pixel.z) & (1 << n)) != 0) v.b = 1.0;
+  return v;
+}
 )";
     } else {
       p += "#define R_FLOAT_BINDING " + binding(3, 0) + "\n";
@@ -1222,6 +1236,11 @@ vec4 r_position(vec4 p) { return vec4(p.x + p.w * r_pixel.x, p.y - p.w * r_pixel
       p += metal ? "#define R_BIAS(n) r_bias[(n) >> 2][(n) & 3]\n" : "#define R_BIAS(n) 0.0\n";
       p += R"(vec2 r_vpos() { return gl_FragCoord.xy - 0.5; }
 float r_vface() { return gl_FrontFacing ? 1.0 : -1.0; }
+#define R_TEXTURE_READ(n, v) r_texture_read(n, v)
+vec4 r_texture_read(int n, vec4 v) {
+  if ((r_alpha.z & (1 << n)) != 0) v.b = 1.0;
+  return v;
+}
 // The alpha test, on the alpha at 8-bit precision.
 void r_color0(inout vec4 c) {
   int a = int(round(clamp(c.a, 0.0, 1.0) * 255.0)), ref = r_alpha.y;
@@ -1421,7 +1440,6 @@ void r_color0(inout vec4 c) {
     PushUniform(sc, 0, d.vs_float, vs.float_regs * 16);
     auto vi = ints(d.vs_int, d.vs_bool);
     PushUniform(sc, 1, vi.data(), sizeof vi);
-    PushUniform(sc, 2, &st, sizeof st);
     PushUniform(sc, 3, d.ps_float, ps.float_regs * 16);
     auto pi = ints(d.ps_int, d.ps_bool);
     PushUniform(sc, 4, pi.data(), sizeof pi);
@@ -1429,11 +1447,11 @@ void r_color0(inout vec4 c) {
     pst.alpha[0] = rs_[15] ? int32_t(rs_[25]) : 8;
     pst.alpha[1] = int32_t(rs_[24] & 0xFF);
     for (uint32_t r = 0; r < 16 && d.sampler_states; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]);
-    PushUniform(sc, 5, &pst, sizeof pst);
 
     // Samplers: pixel 0-15 at 0-15, vertex 0-3 at 16-19.
     sc.nps = ps.samplers;
     sc.nvs = vs.samplers;
+    uint32_t vertex_rg16 = 0;
     for (uint32_t r = 0; r < 20; r++) {
       bool vertex = r >= 16;
       const Shader& sh = vertex ? vs : ps;
@@ -1446,14 +1464,22 @@ void r_color0(inout vec4 c) {
       sc.tex[r] = dummy;
       auto it = textures_.find(d.textures[r]);
       if (it != textures_.end() && it->second.cube == (want == hlsl::ParamType::SamplerCube) &&
-          want != hlsl::ParamType::Sampler3D)
+          want != hlsl::ParamType::Sampler3D) {
         sc.tex[r] = it->second.tex;
+        if (it->second.fmt == Format::G16R16) {
+          if (vertex) vertex_rg16 |= 1u << reg;
+          else pst.alpha[2] |= int32_t(1u << reg);
+        }
+      }
       SamplerKey sk = D3D9Sampler(d.sampler_states ? d.sampler_states[r] : nullptr);
 #if defined(__APPLE__)
       sk.lod_bias = 0;  // in the shader (R_BIAS)
 #endif
       sc.smp[r] = Sampler(sk);
     }
+    st.pixel[2] = float(vertex_rg16);
+    PushUniform(sc, 2, &st, sizeof st);
+    PushUniform(sc, 5, &pst, sizeof pst);
     ShaderPipeline(sc.key);
     c.shader = int(shader_cmds_.size());
     shader_cmds_.push_back(sc);
@@ -1671,6 +1697,7 @@ void r_color0(inout vec4 c) {
       case Format::DXT4: case Format::DXT5: return SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
       case Format::R16F: return SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
       case Format::G16R16F: return SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+      case Format::G16R16: return SDL_GPU_TEXTUREFORMAT_R16G16_UNORM;
       case Format::A16B16G16R16F: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
       case Format::A16B16G16R16: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
       case Format::R32F: return SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
@@ -2256,8 +2283,8 @@ void main() {
   void ReadTexture(SDL_GPUTexture* tex, int tw, int th, const Rect& r, void* dst, uint32_t pitch,
                    Format fmt, int level = 0,
                    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
-                   bool alpha = false) {
-    Read rd = StartRead(tex, tw, th, r, true, level, format, alpha);
+                   bool alpha = false, int face = 0) {
+    Read rd = StartRead(tex, tw, th, r, true, level, format, alpha, face);
     FinishRead(rd, dst, pitch, fmt);
   }
 
@@ -2275,7 +2302,7 @@ void main() {
   // finished at once (ReadTexture), else one of the read's own.
   Read StartRead(SDL_GPUTexture* tex, int tw, int th, const Rect& r, bool shared, int level = 0,
                  SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
-                 bool alpha = false) {
+                 bool alpha = false, int face = 0) {
     Flush();
     Read rd;
     rd.r = r;
@@ -2284,7 +2311,7 @@ void main() {
     if (w <= 0 || h <= 0 || !tex) return rd;
     rd.format = format;
     rd.alpha = alpha;
-    // Only colour render targets reach this path; use the actual GPU format.
+    // Read the actual GPU format, without packing native formats into BGRA8.
     const uint32_t block = SDL_GPUTextureFormatTexelBlockSize(format);
     if (!block || uint64_t(w) * block > UINT32_MAX / uint32_t(h))
       FatalF("gfx: invalid readback size");
@@ -2306,6 +2333,7 @@ void main() {
     SDL_GPUTextureRegion src{};
     src.texture = tex;
     src.mip_level = Uint32(level);
+    src.layer = Uint32(face);
     src.x = Uint32(rd.c.left);
     src.y = Uint32(rd.c.top);
     src.w = Uint32(w);
@@ -2339,9 +2367,14 @@ void main() {
         const uint8_t* row = px + size_t(y) * rd.row_bytes;
         uint8_t* out = static_cast<uint8_t*>(dst) + size_t(y + oy) * pitch + size_t(ox) * bpp;
         if (rd.format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM) {
-          if (GpuFormat(fmt) != rd.format || uint64_t(w) * bpp != rd.row_bytes)
+          if (GpuFormat(fmt) == rd.format && uint64_t(w) * bpp == rd.row_bytes) {
+            std::memcpy(out, row, rd.row_bytes);
+          } else if (rd.format == SDL_GPU_TEXTUREFORMAT_R16G16_UNORM) {
+            for (int x = 0; x < w; x++)
+              EncodePixel(out + size_t(x) * bpp, fmt, DecodePixel(row + size_t(x) * 4, Format::G16R16));
+          } else {
             FatalF("gfx: unsupported readback format conversion");
-          std::memcpy(out, row, rd.row_bytes);
+          }
           continue;
         }
         const auto* s = reinterpret_cast<const uint32_t*>(row);
@@ -2786,7 +2819,8 @@ void main() {
       std::memset(&u, 0, sizeof u);
       for (int s = 0; s < 8; s++) {
         const auto& t = tss_[s];
-        const bool bound = textures_.count(stage_tex_[s]) != 0;
+        const auto tex = textures_.find(stage_tex_[s]);
+        const bool bound = tex != textures_.end();
         u.color[s][0] = int(t[1]);
         // A colour operation using an unbound texture terminates the cascade.
         // Alpha-only reads of an unbound texture instead see zero (ff.frag).
@@ -2813,6 +2847,7 @@ void main() {
         u.stage[s][1] = bound ? 1 : 0;
         uint32_t ttf = t[24], count = ttf & 0xFF;
         u.stage[s][2] = (ttf & 256) && count >= 2 ? int(count) - 1 : -1;
+        u.stage[s][3] = bound && tex->second.fmt == Format::G16R16;
       }
       Argb(u.tfactor, rs_[60]);
       Argb(u.fog_color, rs_[34]);
@@ -3059,6 +3094,20 @@ void main() {
 };
 
 }  // namespace
+
+RG16Support QueryGpuRG16Support() {
+  SDL_GPUDevice* dev = SDL_CreateGPUDevice(kDeviceShaderFormat, false, nullptr);
+  if (!dev) return {};
+  constexpr auto fmt = SDL_GPU_TEXTUREFORMAT_R16G16_UNORM;
+  constexpr auto sample = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+  const RG16Support caps{
+      SDL_GPUTextureSupportsFormat(dev, fmt, SDL_GPU_TEXTURETYPE_2D, sample),
+      SDL_GPUTextureSupportsFormat(dev, fmt, SDL_GPU_TEXTURETYPE_CUBE, sample),
+      SDL_GPUTextureSupportsFormat(dev, fmt, SDL_GPU_TEXTURETYPE_2D,
+                                   sample | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)};
+  SDL_DestroyGPUDevice(dev);
+  return caps;
+}
 
 std::unique_ptr<Device> CreateGpuDevice(SDL_Window* window) {
   auto d = std::make_unique<GpuDevice>(window);

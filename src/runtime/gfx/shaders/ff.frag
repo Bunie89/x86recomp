@@ -9,7 +9,7 @@
 layout(std140, set = 3, binding = 0) uniform FsUniforms {
   ivec4 color[8];   // per stage: COLOROP, COLORARG1, COLORARG2, COLORARG0
   ivec4 alpha[8];   // per stage: ALPHAOP, ALPHAARG1, ALPHAARG2, ALPHAARG0
-  ivec4 stage[8];   // per stage: RESULTARG, texture bound, projected divisor index (-1 none), -
+  ivec4 stage[8];   // per stage: RESULTARG, texture bound, projected divisor index (-1 none), RG16
   vec4 tfactor;
   vec4 fog_color;
   vec4 fog;         // start, end, density
@@ -123,6 +123,7 @@ void main() {
         case 6: tex = texture(tx6, uv); break;
         default: tex = texture(tx7, uv); break;
       }
+      if (u.stage[s].w != 0) tex.b = 1.0;  // D3D9 G16R16 samples as (R, G, 1, 1).
     }
     ivec4 c = u.color[s], a = u.alpha[s];
     vec4 c1 = Arg(c.y, diff, cur, tex, u.tfactor, spec, temp);

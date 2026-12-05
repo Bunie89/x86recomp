@@ -595,6 +595,8 @@ uint32_t NewTexture(Device& d, uint32_t device, bool cube, uint32_t w, uint32_t 
     t->tex = d.gfx->CreateDepthTexture(int(w), int(h), &t->depth);
     if (!t->tex) return 0x8876017C;  // D3DERR_OUTOFVIDEOMEMORY
   } else if (pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH) {
+    if (f == gfx::Format::G16R16 && !(cube ? RG16Caps().cube : RG16Caps().texture))
+      return D3DERR_NOTAVAILABLE;
     t->tex = cube ? d.gfx->CreateCubeTexture(int(w), int(levels), f)
                   : d.gfx->CreateTexture(int(w), int(h), int(levels), f,
                                          (usage & D3DUSAGE_RENDERTARGET) != 0);

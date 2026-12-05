@@ -225,6 +225,7 @@ MTLPixelFormat PixelFormat(Format f) {
     case Format::DXT4: case Format::DXT5: return MTLPixelFormatBC3_RGBA;
     case Format::R16F: return MTLPixelFormatR16Float;
     case Format::G16R16F: return MTLPixelFormatRG16Float;
+    case Format::G16R16: return MTLPixelFormatRG16Unorm;
     case Format::A16B16G16R16F: return MTLPixelFormatRGBA16Float;
     case Format::R32F: return MTLPixelFormatR32Float;
     case Format::G32R32F: return MTLPixelFormatRG32Float;
@@ -1227,8 +1228,11 @@ class MetalDevice final : public Device {
     Rect c = Clip(r, it->second.w, it->second.h);
     int w = c.right - c.left, h = c.bottom - c.top;
     if (w <= 0 || h <= 0) return;
-    std::vector<uint32_t> px(size_t(w) * h, argb);
-    Upload(it->second, 0, 0, c, px.data(), uint32_t(w) * 4, Format::A8R8G8B8);
+    const Format fmt = it->second.fmt == Format::G16R16 ? Format::G16R16 : Format::A8R8G8B8;
+    uint32_t pixel = argb;
+    if (fmt == Format::G16R16) EncodePixel(reinterpret_cast<uint8_t*>(&pixel), fmt, argb);
+    std::vector<uint32_t> px(size_t(w) * h, pixel);
+    Upload(it->second, 0, 0, c, px.data(), uint32_t(w) * 4, fmt);
   }
 
   void UpdateTexture(TextureId tid, int level, const Rect& r, const void* src,
@@ -1433,17 +1437,21 @@ class MetalDevice final : public Device {
   }
 
   void ReadBackTexture(TextureId id, int level, const Rect& r, void* dst,
-                       uint32_t pitch, Format fmt) override {
+                       uint32_t pitch, Format fmt, int face) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     if (!id) {
+      if (face || level) return;
       ReadTexture(backbuffer_, bb_w_, bb_h_, 0, r, dst, pitch, fmt);
       return;
     }
     auto it = textures_.find(id);
     if (it == textures_.end()) return;
     const Tex& t = it->second;
+    if (level < 0 || level >= t.levels || face < 0 || face >= (t.cube ? 6 : 1) ||
+        IsCompressed(t.fmt))
+      return;
     ReadTexture(t.tex, std::max(1, int(t.tex.width) >> level),
-                std::max(1, int(t.tex.height) >> level), level, r, dst, pitch, fmt);
+                std::max(1, int(t.tex.height) >> level), level, r, dst, pitch, fmt, face);
   }
 
   uint32_t StartReadBack(const Rect& r) override {
@@ -2270,7 +2278,7 @@ class MetalDevice final : public Device {
                        // bit n: sampler n reads a reversed depth texture (R_DEPTH_TEX),
                        // 1 if the depth buffer is reversed (R_DEPTH_OUT)
     float bias[16];    // per sampler register: MIPMAPLODBIAS (R_BIAS)
-    float vscale[4];   // game pixels per pixel of the target (r_vpos)
+    float vscale[4];   // xy: game pixels per pixel of the target (r_vpos); z: RG16 sampler mask
   };
 
   static std::string Prelude(hlsl::Stage stage) { return MetalShaderPrelude(stage); }
@@ -3245,9 +3253,15 @@ class MetalDevice final : public Device {
   void ClipState(VsState& st, const ShaderDraw& d, const Shader& vs) {
     st.clip_mask[0] = int32_t(rs_[152] & 0x3F);
     if (st.clip_mask[0]) std::memcpy(st.clip, clip_planes_, sizeof st.clip);
-    for (uint32_t r = 0; r < vs.samplers && r < 4; r++)
-      if (const Tex* t = FindTex(d.textures[16 + r]); t && t->depth && ReversedDepth(t->tex.pixelFormat))
-        st.clip_mask[2] |= int32_t(1u << r);
+    for (uint32_t r = 0; r < vs.samplers && r < 4; r++) {
+      const Tex* t = FindTex(d.textures[16 + r]);
+      if (!t) continue;
+      if (t->depth && ReversedDepth(t->tex.pixelFormat)) st.clip_mask[2] |= int32_t(1u << r);
+      const hlsl::ParamType want = vs.sampler_type[r];
+      if (t->fmt == Format::G16R16 && t->cube == (want == hlsl::ParamType::SamplerCube) &&
+          want != hlsl::ParamType::Sampler3D)
+        st.clip_mask[3] |= int32_t(1u << r);
+    }
     st.clip_mask[1] = pass_.reversed ? 1 : 0;
     st.depth[2] = clip_bias_;
     if (!pass_.reversed || wvp_reg_ < 0 || !d.vs_float) return;
@@ -6749,14 +6763,21 @@ void main() {
     const int mask_reg = RtShadowSampler(ps.shadow_claimed, ps.shadow.mask_sampler, rt_mask_ != nil);
     const int refl_reg = RtShadowSampler(ps.reflection_claimed, ps.reflection.output_sampler, rt_refl_ != nil);
     const int ao_reg = ps.ray_occlusion && rt_ao_ ? int(ps.occlusion.occlusion_sampler) : -1;
-    for (uint32_t r = 0; r < ps.samplers; r++)
-      if (const Tex* t = FindTex(d.textures[r]); int(r) != mask_reg && int(r) != refl_reg && int(r) != ao_reg && t &&
-                                                 t->depth && ReversedDepth(t->tex.pixelFormat))
-        pst.alpha[2] |= int32_t(1u << r);
+    uint32_t rg16 = 0;
+    for (uint32_t r = 0; r < ps.samplers; r++) {
+      const Tex* t = FindTex(d.textures[r]);
+      if (!t || int(r) == mask_reg || int(r) == refl_reg || int(r) == ao_reg) continue;
+      if (t->depth && ReversedDepth(t->tex.pixelFormat)) pst.alpha[2] |= int32_t(1u << r);
+      const hlsl::ParamType want = ps.sampler_type[r];
+      if (t->fmt == Format::G16R16 && t->cube == (want == hlsl::ParamType::SamplerCube) &&
+          want != hlsl::ParamType::Sampler3D)
+        rg16 |= 1u << r;
+    }
     const float lod_bias = jitter_draw_ && upscaler_ == Upscaler::Taa ? kTaaLodBias : 0.0f;
     for (uint32_t r = 0; r < 16 && d.sampler_states; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]) + lod_bias;
     pst.vscale[0] = 1.0f / pass_.sx;
     pst.vscale[1] = 1.0f / pass_.sy;
+    pst.vscale[2] = float(rg16);
     Uniform(5, &pst, sizeof pst);
 
     // Samplers: pixel 0-15, then vertex 0-3.
@@ -8681,7 +8702,8 @@ void main() {
       // Data in shared memory, in the texture's own layout: copied by the
       // GPU from there (the front end keeps it until this frame is done).
       const bool decode = IsCompressed(fmt) && !bc_;
-      const bool raw = (IsCompressed(fmt) && !decode) || IsFloat(fmt) || fmt == Format::A8R8G8B8 ||
+      const bool native = (IsCompressed(fmt) && !decode) || IsFloat(fmt) || fmt == Format::G16R16;
+      const bool raw = native || fmt == Format::A8R8G8B8 ||
                        (fmt == Format::X8R8G8B8 && t.opaque);
       const uint32_t unit = IsCompressed(fmt) ? RowPitch(fmt, 4) : BitsPerPixel(fmt) / 8;
       if (raw && shared_buf_ && s >= shared_lo_ && unit && size_t(s - shared_lo_) % unit == 0 &&
@@ -8721,7 +8743,7 @@ void main() {
         }
       }
       uint32_t row, rows;
-      if ((IsCompressed(fmt) && !decode) || IsFloat(fmt)) {  // as the GPU format stores it
+      if (native) {  // as the GPU format stores it
         row = RowPitch(fmt, uint32_t(w));
         rows = RowCount(fmt, uint32_t(h));
       } else {
@@ -8733,7 +8755,7 @@ void main() {
       if (perf_ && in_order) pc_.in_order_bytes += size_t(row) * rows;
       if (decode) {
         DecodeDxt(s, pitch, fmt, w, h, reinterpret_cast<uint32_t*>(dst.cpu));
-      } else if (IsCompressed(fmt) || IsFloat(fmt)) {
+      } else if (native) {
         for (uint32_t y = 0; y < rows; y++)
           std::memcpy(dst.cpu + size_t(y) * row, s + size_t(y) * pitch, row);
       } else {
@@ -8893,7 +8915,7 @@ void main() {
   // `r` of level `level` of `tex` (tw x th), as everything recorded so far
   // leaves it, into dst in `fmt`. Waits for the GPU.
   void ReadTexture(__unsafe_unretained id<MTLTexture> tex, int tw, int th, int level, const Rect& r, void* dst,
-                   uint32_t pitch, Format fmt) {
+                   uint32_t pitch, Format fmt, int face = 0) {
     @autoreleasepool {
       if (!tex) return;
       if (ml_add_.on && tex == ml_add_.target) {  // (the many lights' light first)
@@ -8916,7 +8938,7 @@ void main() {
       Rec([=, this] {
         id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "readback");
         [bl copyFromTexture:src
-                         sourceSlice:0
+                         sourceSlice:NSUInteger(face)
                          sourceLevel:NSUInteger(level)
                         sourceOrigin:MTLOriginMake(NSUInteger(c.left), NSUInteger(c.top), 0)
                           sourceSize:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
@@ -8931,12 +8953,19 @@ void main() {
       [last_cb_ waitUntilCompleted];
       const auto* px = static_cast<const uint32_t*>(readback_.contents);
       const uint32_t bpp = BitsPerPixel(fmt) / 8;
+      const bool rg16 = tex.pixelFormat == MTLPixelFormatRG16Unorm;
       // Rows of the requested rectangle outside the target stay as they were.
       const int ox = c.left - r.left, oy = c.top - r.top;
       for (int y = 0; y < h; y++) {
         const uint32_t* s = px + size_t(y) * uint32_t(w);
         uint8_t* out = static_cast<uint8_t*>(dst) + size_t(y + oy) * pitch + size_t(ox) * bpp;
-        if (fmt == Format::X8R8G8B8 || fmt == Format::A8R8G8B8) {
+        if (rg16 && fmt == Format::G16R16) {
+          std::memcpy(out, s, size_t(w) * 4);
+        } else if (rg16) {
+          const auto* row = reinterpret_cast<const uint8_t*>(s);
+          for (int x = 0; x < w; x++)
+            EncodePixel(out + size_t(x) * bpp, fmt, DecodePixel(row + size_t(x) * 4, Format::G16R16));
+        } else if (fmt == Format::X8R8G8B8 || fmt == Format::A8R8G8B8) {
           auto* o = reinterpret_cast<uint32_t*>(out);
           for (int x = 0; x < w; x++) o[x] = s[x] | 0xFF000000u;
         } else {
@@ -9953,6 +9982,14 @@ void main() {
 };
 
 }  // namespace
+
+RG16Support QueryMetalRG16Support() {
+  @autoreleasepool {
+    // RG16Unorm is sampleable and color-renderable on the supported Metal GPUs.
+    const bool available = MTLCreateSystemDefaultDevice() != nil;
+    return {available, available, available};
+  }
+}
 
 std::unique_ptr<Device> CreateMetalDevice(SDL_Window* window) {
   auto d = std::make_unique<MetalDevice>(window);

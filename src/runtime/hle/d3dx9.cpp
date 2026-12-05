@@ -91,6 +91,7 @@ uint32_t DdsFormat(const DdsHeader& h) {
   if (p.flags & DDPF_RGB) {
     if (masks(32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000)) return D3DFMT_A8R8G8B8;
     if (masks(32, 0xFF0000, 0xFF00, 0xFF, 0)) return D3DFMT_X8R8G8B8;
+    if (masks(32, 0x0000FFFF, 0xFFFF0000, 0, 0)) return D3DFMT_G16R16;
     if (masks(24, 0xFF0000, 0xFF00, 0xFF, 0)) return D3DFMT_R8G8B8;
     if (masks(16, 0xF800, 0x7E0, 0x1F, 0)) return D3DFMT_R5G6B5;
     if (masks(16, 0x7C00, 0x3E0, 0x1F, 0x8000)) return D3DFMT_A1R5G5B5;
@@ -194,7 +195,7 @@ bool ParseDds(const uint8_t* p, uint32_t size, Image* img, std::string* why,
 
 // The next mip level of an uncompressed image: each pixel the average of
 // the 2x2 (or 2x1 / 1x2 at the edges of odd sizes) block above it, per
-// channel, through A8R8G8B8.
+// channel. RG16 keeps its original 16-bit precision.
 std::vector<uint8_t> Downsample(const uint8_t* src, uint32_t w, uint32_t h, gfx::Format f) {
   uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
   uint32_t bpp = gfx::BitsPerPixel(f) / 8, pitch = gfx::RowPitch(f, w);
@@ -205,13 +206,25 @@ std::vector<uint8_t> Downsample(const uint8_t* src, uint32_t w, uint32_t h, gfx:
       for (uint32_t dy = 0; dy < 2; dy++)
         for (uint32_t dx = 0; dx < 2; dx++) {
           uint32_t sx = std::min(w - 1, 2 * x + dx), sy = std::min(h - 1, 2 * y + dy);
-          uint32_t argb = gfx::DecodePixel(src + size_t(sy) * pitch + size_t(sx) * bpp, f);
-          for (int ch = 0; ch < 4; ch++) sum[ch] += (argb >> (8 * ch)) & 0xFF;
+          const uint8_t* pixel = src + size_t(sy) * pitch + size_t(sx) * bpp;
+          if (f == gfx::Format::G16R16) {
+            const uint32_t rg = gfx::RawPixel(pixel, f);
+            sum[0] += rg & 0xFFFF;
+            sum[1] += rg >> 16;
+          } else {
+            const uint32_t argb = gfx::DecodePixel(pixel, f);
+            for (int ch = 0; ch < 4; ch++) sum[ch] += (argb >> (8 * ch)) & 0xFF;
+          }
           n++;
         }
-      uint32_t argb = 0;
-      for (int ch = 0; ch < 4; ch++) argb |= ((sum[ch] + n / 2) / n) << (8 * ch);
-      gfx::EncodePixel(out.data() + (size_t(y) * nw + x) * bpp, f, argb);
+      uint8_t* pixel = out.data() + (size_t(y) * nw + x) * bpp;
+      if (f == gfx::Format::G16R16) {
+        gfx::PutRawPixel(pixel, f, ((sum[1] + n / 2) / n) << 16 | ((sum[0] + n / 2) / n));
+      } else {
+        uint32_t argb = 0;
+        for (int ch = 0; ch < 4; ch++) argb |= ((sum[ch] + n / 2) / n) << (8 * ch);
+        gfx::EncodePixel(pixel, f, argb);
+      }
     }
   return out;
 }
@@ -686,6 +699,11 @@ void StoreFillPixel(uint8_t* p, gfx::Format f, const float* rgba) {
     }
     case gfx::Format::G16R16F: {
       const uint16_t out[2] = {FillHalf(rgba[0]), FillHalf(rgba[1])};
+      std::memcpy(p, out, sizeof out);
+      return;
+    }
+    case gfx::Format::G16R16: {
+      const uint16_t out[2] = {unorm16(rgba[0]), unorm16(rgba[1])};
       std::memcpy(p, out, sizeof out);
       return;
     }

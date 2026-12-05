@@ -43,6 +43,7 @@ gfx::Format FormatFromD3D(uint32_t f) {
     case D3DFMT_X1R5G5B5: return F::X1R5G5B5;
     case D3DFMT_A1R5G5B5: return F::A1R5G5B5;
     case D3DFMT_A4R4G4B4: return F::A4R4G4B4;
+    case D3DFMT_G16R16: return F::G16R16;
     case D3DFMT_A16B16G16R16: return F::A16B16G16R16;
     case D3DFMT_X4R4G4B4: return F::X4R4G4B4;
     case D3DFMT_R3G3B2: return F::R3G3B2;
@@ -82,7 +83,13 @@ bool IsBackBufferFormat(uint32_t f) {
          f == D3DFMT_X1R5G5B5 || f == D3DFMT_A1R5G5B5;
 }
 
+gfx::RG16Support RG16Caps() {
+  static const gfx::RG16Support caps = gfx::QueryRG16Support(hle::GfxBackend());
+  return caps;
+}
+
 bool IsRenderTargetFormat(uint32_t f) {
+  if (f == D3DFMT_G16R16) return RG16Caps().render_target;
   // Rendering to a BGRA surrogate does not enforce L8 luminance semantics.
   // Retain the approximation as an explicit diagnostic option.
   static const bool approximate_l8 = [] {
@@ -1146,6 +1153,13 @@ HLE_NAMED("d3d9.dll", "IDirect3D9::CheckDeviceFormat", D3D9_CheckDeviceFormat, 7
   if (ok && rtype != D3DRTYPE_SURFACE && rtype != D3DRTYPE_TEXTURE &&
       rtype != D3DRTYPE_CUBETEXTURE)
     ok = false;
+  if (ok && fmt == D3DFMT_G16R16) {
+    const auto caps = RG16Caps();
+    if (rtype == D3DRTYPE_CUBETEXTURE)
+      ok = caps.cube && !(usage & D3DUSAGE_RENDERTARGET);
+    if (rtype == D3DRTYPE_TEXTURE)
+      ok = caps.texture;
+  }
   RECOMP_TRACE("  CheckDeviceFormat(usage %X, rtype %u, fmt %X) -> %s\n", usage,
                rtype, fmt, ok ? "ok" : "not available");
   if (!ok) return D3DERR_NOTAVAILABLE;

@@ -42,8 +42,8 @@ enum class Format : uint32_t {
   // Floating point, in D3D9's memory layout (red first): uploaded and
   // stored as is.
   R16F, G16R16F, A16B16G16R16F, R32F, G32R32F, A32B32G32R32F,
-  // 16-bit unsigned integer, in D3D9's memory layout (red first).
-  A16B16G16R16,
+  // 16-bit UNORM channels in D3D9's memory layout (red first).
+  A16B16G16R16, G16R16,
 };
 uint32_t BitsPerPixel(Format f);
 bool IsCompressed(Format f);
@@ -614,7 +614,7 @@ class Device {
   // target, in the texture's own memory layout for `fmt`: D3D9's
   // GetRenderTargetData.
   virtual void ReadBackTexture(TextureId tex, int level, const Rect& r,
-                               void* dst, uint32_t pitch, Format fmt) = 0;
+                               void* dst, uint32_t pitch, Format fmt, int face = 0) = 0;
   // Shows the front buffer as it is now.
   virtual void PresentFront() = 0;
 
@@ -954,6 +954,14 @@ enum class Backend {
   Gpu,   // SDL_GPU
   Metal,  // Metal directly; only on Apple platforms
 };
+struct RG16Support {
+  bool texture = false, cube = false, render_target = false;
+};
+// Available before a window or a graphics device has been created.
+RG16Support QueryRG16Support(Backend b);
+RG16Support QueryGpuRG16Support();
+RG16Support QueryMetalRG16Support();
+RG16Support QueryD3D9RG16Support();
 // Null if `b` is not in this build or cannot start on this host.
 std::unique_ptr<Device> CreateDevice(Backend b, SDL_Window* window);
 

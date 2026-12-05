@@ -22,7 +22,7 @@ layout(std140, set = 0, binding = 2) uniform r_vs_state {
   ivec4 r_in[16];
   vec4 r_pixel;
   vec4 r_clip[6];      // the user clip planes, in clip space (D3D9's with shaders)
-  ivec4 r_clip_mask;   // x: CLIPPLANEENABLE; y: depth (r_position); z: R_DEPTH_TEX's
+  ivec4 r_clip_mask;   // x: CLIPPLANEENABLE; y: depth mode; z: reversed depth sampler mask; w: RG16 mask
   vec4 r_depth;        // xy: depth from w's k0, k1; z: depth bias (reversed_z.h)
 };
 out float gl_ClipDistance[6];
@@ -89,6 +89,11 @@ vec4 r_position(vec4 p) {
 // depth texture (r_clip_mask.z bit n), 1 - the depth stored.
 vec4 r_depth_tex(int n, vec4 v) { return (r_clip_mask.z & (1 << n)) != 0 ? vec4(1.0 - v.rgb, v.a) : v; }
 #define R_DEPTH_TEX(n, v) r_depth_tex(n, v)
+#define R_TEXTURE_READ(n, v) r_texture_read(n, v)
+vec4 r_texture_read(int n, vec4 v) {
+  if ((r_clip_mask.w & (1 << n)) != 0) v.b = 1.0;
+  return v;
+}
 )";
   } else {
     p += R"(#define R_FLOAT_BINDING set = 0, binding = 0
@@ -103,6 +108,11 @@ layout(std140, set = 0, binding = 2) uniform r_ps_state { ivec4 r_alpha; vec4 r_
 // texture (depth in r, g and b), 1 - the depth stored.
 vec4 r_depth_tex(int n, vec4 v) { return (r_alpha.z & (1 << n)) != 0 ? vec4(1.0 - v.rgb, v.a) : v; }
 #define R_DEPTH_TEX(n, v) r_depth_tex(n, v)
+#define R_TEXTURE_READ(n, v) r_texture_read(n, v)
+vec4 r_texture_read(int n, vec4 v) {
+  if ((int(r_vscale.z) & (1 << n)) != 0) v.b = 1.0;
+  return v;
+}
 // Metal samplers have no LOD bias: the shader adds it where the level is
 // implicit.
 #define R_BIAS(n) r_bias[(n) >> 2][(n) & 3]
