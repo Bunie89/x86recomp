@@ -582,6 +582,8 @@ int main(int argc, char** argv) {
   report += "functions " + std::to_string(p.entries.size()) + "\n";
   report += "instructions " + std::to_string(stats.insns) + "\n";
   report += "files " + std::to_string(files.size()) + "\n";
+  report += std::string("fault_context ") +
+            (p.x64 ? "host-report-only" : p.fast_fault_context ? "fast" : "precise") + "\n";
   report += "unimplemented:\n";
   uint64_t unimpl = 0;
   for (const auto& [m, n] : stats.unimplemented) {

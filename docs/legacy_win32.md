@@ -267,6 +267,17 @@ mode (with no lifted instruction address), report an inaccessible buffer
 in fast mode. PE32+ does not dispatch guest access violations in either
 mode and reports the full guest VA in the host-fault diagnostic.
 
+For a multi-module application, lift the EXE and all DLLs in one
+`recomp_lift --exe … --module …` invocation. `--fault-context` applies
+to the whole invocation, independent of where the option appears.
+Use `GameConfig::lifted_dlls` to map the same modules at runtime (and
+match any `--base` overrides). Build separate output directories for
+precise and fast variants and link every generated unit and its
+`table.cpp` through `recomp_add_lifted`. The table communicates the mode
+to the runtime; there is no launcher environment toggle. The effective
+mode is in `lift_report.txt`. If the lift is a CMake build rule, pass
+its complete output list with `recomp_add_lifted(target dir SOURCES …)`.
+
 ### Cost of exact fault contexts
 
 A 32-bit guest loop of 50,000 rounds x 4,096 DWORD read-modify-writes

@@ -501,12 +501,17 @@ else()
   set(RECOMP_HOST_CPU "" CACHE STRING "-mcpu for lifted code (empty: the compiler's default)")
 endif()
 
-# recomp_add_lifted(<target> <dir>): an OBJECT library of the lifter's
+# recomp_add_lifted(<target> <dir> [SOURCES <file>...]): an OBJECT library of the lifter's
 # output in <dir> (globbed, so re-run cmake after lifting), with the
 # registration of its function table (runtime/lifted_table.cpp). Defines
-# nothing when <dir> has no lifted code yet.
+# nothing when <dir> has no lifted code yet. Pass the complete output
+# list, including table.cpp, when lifting through a build-time rule.
 function(recomp_add_lifted target dir)
-  file(GLOB _gen CONFIGURE_DEPENDS "${dir}/*.cpp")
+  cmake_parse_arguments(LIFT "" "" "SOURCES" ${ARGN})
+  set(_gen ${LIFT_SOURCES})
+  if(NOT _gen)
+    file(GLOB _gen CONFIGURE_DEPENDS "${dir}/*.cpp")
+  endif()
   if(NOT _gen)
     return()
   endif()
