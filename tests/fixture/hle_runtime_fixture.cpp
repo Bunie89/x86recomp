@@ -437,7 +437,7 @@ void TestModules() {
   // A data export that is already published before an image's imports are
   // bound resolves to its guest data address, not a function thunk. A
   // definition that exists only in a not-yet-loaded companion cannot be
-  // known at bind time; SWARC_INTEGRATION.md records that limitation.
+  // known at bind time, before lazy companion loading.
   static recomp::hle::DataExport data_export{
       "fixture_data.dll", "HleFixtureStaticData", 4, &InitStaticData};
   const gaddr data = ImportThunk("fixture_data.dll", "HleFixtureStaticData");
