@@ -409,7 +409,7 @@ add_test(NAME guest_memory COMMAND guest_memory_test)
 # 0x401000); LDFLAGS are extra linker options for fixtures with a custom
 # section layout.
 function(recomp_add_runtime_fixture test_name guest_name source)
-  cmake_parse_arguments(FIX "FAST_FAULT_CONTEXT" "MANIFEST;LAUNCHER;FUNCTIONS3"
+  cmake_parse_arguments(FIX "FAST_FAULT_CONTEXT;X64" "MANIFEST;LAUNCHER;FUNCTIONS3;FATAL_VA"
     "ONLY;LDFLAGS;IMPORT_LIBS" ${ARGN})
   set(_fix "${CMAKE_CURRENT_BINARY_DIR}/fixture-${guest_name}")
   file(MAKE_DIRECTORY "${_fix}/symbols" "${_fix}/generated")
@@ -429,7 +429,11 @@ function(recomp_add_runtime_fixture test_name guest_name source)
     file(APPEND "${_fix}/symbols/functions.tsv" "00406010\t00406010\t00406015\t1\tfalse\t0\t\texcluded\n")
   else()
     if(NOT FIX_ONLY)
-      set(FIX_ONLY 00401000)
+      if(FIX_X64)
+        set(FIX_ONLY entry)
+      else()
+        set(FIX_ONLY 00401000)
+      endif()
     endif()
     string(REPLACE ";" "," FIX_ONLY "${FIX_ONLY}")
     set(_only --only "${FIX_ONLY}")
@@ -442,17 +446,28 @@ function(recomp_add_runtime_fixture test_name guest_name source)
   if(FIX_FAST_FAULT_CONTEXT)
     set(_fault_context --fault-context fast)
   endif()
+  if(FIX_X64)
+    set(_guest_cc "${CMAKE_C_COMPILER}")
+    set(_guest_bits 64)
+    set(_entry entry)
+    get_filename_component(_guest_cc_bin "${_guest_cc}" DIRECTORY)
+  else()
+    set(_guest_cc "${RECOMP_I686_CC}")
+    set(_guest_bits 32)
+    set(_entry _entry)
+    set(_guest_cc_bin "${RECOMP_I686_BIN}")
+  endif()
 
   add_custom_command(
     OUTPUT "${_fix}/${guest_name}.exe"
-    COMMAND "${CMAKE_COMMAND}" -E env "PATH=${RECOMP_I686_BIN};$ENV{PATH}"
-            "${RECOMP_I686_CC}" -m32 -nostdlib -O2
-            "-Wl,--entry,_entry" "-Wl,--subsystem,console"
+    COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_guest_cc_bin};$ENV{PATH}"
+            "${_guest_cc}" -m${_guest_bits} -nostdlib -O2
+            "-Wl,--entry,${_entry}" "-Wl,--subsystem,console"
             ${FIX_LDFLAGS}
             -o "${_fix}/${guest_name}.exe"
             "${CMAKE_CURRENT_SOURCE_DIR}/fixture/${source}" -lkernel32 ${FIX_IMPORT_LIBS}
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixture/${source}"
-    COMMENT "Building the 32-bit runtime fixture ${guest_name}"
+    COMMENT "Building the ${_guest_bits}-bit runtime fixture ${guest_name}"
     VERBATIM)
 
   add_custom_command(
@@ -462,7 +477,7 @@ function(recomp_add_runtime_fixture test_name guest_name source)
             --symbols "${_fix}/symbols" --manifest "${_manifest}"
             ${_only} ${_fault_context} --out "${_fix}/generated"
     DEPENDS recomp_lift "${_fix}/${guest_name}.exe" "${_manifest}"
-    COMMENT "Lifting the 32-bit runtime fixture ${guest_name}"
+    COMMENT "Lifting the ${_guest_bits}-bit runtime fixture ${guest_name}"
     VERBATIM)
 
   add_executable(${test_name}_launcher
@@ -475,12 +490,13 @@ function(recomp_add_runtime_fixture test_name guest_name source)
   target_compile_options(${test_name}_launcher PRIVATE -O2
     -fno-strict-aliasing ${RECOMP_X87_FP_FLAGS})
   target_link_libraries(${test_name}_launcher PRIVATE recomp_runtime)
-  if(FIX_FAST_FAULT_CONTEXT)
+  if(FIX_FAST_FAULT_CONTEXT OR FIX_FATAL_VA)
     add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}"
       "-DLAUNCHER=$<TARGET_FILE:${test_name}_launcher>"
       "-DIMAGE=${_fix}/${guest_name}.exe"
       "-DGENERATED=${_fix}/generated/gen_000.cpp"
-      -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/fault_context_fast.cmake")
+      "-DFATAL_VA=${FIX_FATAL_VA}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/fixture/fault_context_fatal.cmake")
   else()
     add_test(NAME ${test_name} COMMAND ${test_name}_launcher "${_fix}/${guest_name}.exe")
   endif()
@@ -490,6 +506,11 @@ function(recomp_add_runtime_fixture test_name guest_name source)
 endfunction()
 
 if(WIN32)
+  if(MINGW AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    recomp_add_runtime_fixture(runtime_fault_context_x64_fixture fault_context_x64
+      fault_context_x64.c X64 FATAL_VA 180000000)
+    set_tests_properties(runtime_fault_context_x64_fixture PROPERTIES TIMEOUT 15)
+  endif()
   get_filename_component(_recomp_compiler_bin "${CMAKE_C_COMPILER}" DIRECTORY)
   get_filename_component(_recomp_msys_prefix "${_recomp_compiler_bin}" DIRECTORY)
   get_filename_component(_recomp_msys_root "${_recomp_msys_prefix}" DIRECTORY)

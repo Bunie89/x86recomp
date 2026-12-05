@@ -336,8 +336,8 @@ bool HandleFault(uintptr_t a, void* context, const char* kind) {
   }
   if (g_proc && a - base < g_proc->mem.size() * (g_proc->x64 ? 2 : 1))
     std::snprintf(buf, sizeof buf,
-                  "FATAL: %s: guest memory fault at guest %08lX\n", kind,
-                  static_cast<unsigned long>(a - base));
+                  "FATAL: %s: guest memory fault at guest %08llX\n", kind,
+                  static_cast<unsigned long long>(a - base));
   else
     std::snprintf(buf, sizeof buf,
                   "FATAL: %s: host fault at %p (runtime bug)\n", kind,

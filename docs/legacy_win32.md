@@ -264,8 +264,8 @@ modules. Lazy backing still gets the first opportunity to service a
 fault; explicit guest exceptions and traps still dispatch. HLE buffer
 probes, which can synthesize a fault from the spilled context in precise
 mode (with no lifted instruction address), report an inaccessible buffer
-in fast mode. PE32+ does not dispatch
-guest access violations in either mode and retains its host-fault report.
+in fast mode. PE32+ does not dispatch guest access violations in either
+mode and reports the full guest VA in the host-fault diagnostic.
 
 ### Cost of exact fault contexts
 

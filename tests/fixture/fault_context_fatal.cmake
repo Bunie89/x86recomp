@@ -1,0 +1,13 @@
+file(READ "${GENERATED}" source)
+if(source MATCHES "c\\.fault_" OR source MATCHES "atomic_signal_fence")
+  message(FATAL_ERROR "Lifted code with fatal access violations still publishes fault snapshots")
+endif()
+execute_process(COMMAND "${LAUNCHER}" "${IMAGE}"
+  RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
+set(expected "FATAL: .*guest memory fault")
+if(FATAL_VA)
+  string(APPEND expected " at guest ${FATAL_VA}[\r\n]")
+endif()
+if(NOT status STREQUAL "4" OR NOT err MATCHES "${expected}")
+  message(FATAL_ERROR "Expected fatal guest access violation: ${status}\n${out}\n${err}")
+endif()

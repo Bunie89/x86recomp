@@ -175,7 +175,9 @@ A downstream PE32 application subsystem pilot re-lifted 128 real
 methods. ABI, initialization, object-copy, indexed setter, startup
 buffer and offline networking checks passed in all modes. Nine process
 launches per mode, after a warm-up, gave 404.29 ms baseline, 403.82 ms
-precise and 403.47 ms fast. The ranges overlapped; image mapping and
+precise and 403.47 ms fast. Both instrumented variants lifted 595 instructions
+without unsupported sites; snapshot assignments fell from 2,428 to
+1,893. The timing ranges overlapped; image mapping and
 startup are included. This gives no measurable application speedup and
 does not measure a full application session or a PE32+ application.
 
