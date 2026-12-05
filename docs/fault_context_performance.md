@@ -107,5 +107,14 @@ all runs. Five alternating runs measured by guest `GetTickCount`:
 The 6 ms figure is close to the measurement granularity and is sensitive
 to host loop optimization. This guest and toolchain are not the earlier
 benchmark in `legacy_win32.md`, so these numbers do not show a regression
-between revisions. The control cannot report exact faults and is not a
-candidate runtime mode. No emitter changes were made.
+between the audit commits. The control cannot report exact faults and is
+not a candidate runtime mode.
+
+A second run used the real pre-context lifter at `203a5e3` in place of
+the edited control. Against the same runtime, five alternating runs
+measured 6 / 564 ms with the historical lifter and 271 / 1,032 ms with
+the precise lifter (contiguous / dependent). Holding the precise lifted
+code fixed and comparing a fresh build of the `f04591c` runtime with
+the audited runtime gave 287 / 514 ms and 288 / 514 ms respectively,
+in a separate five-run series. Compare results within each series;
+the absolute times varied between sessions. No emitter changes were made.
