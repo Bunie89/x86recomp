@@ -25,6 +25,7 @@ foreach(mode precise fast)
   set(generated "${root}/${mode}")
   set(units "${generated}/gen_000.cpp" "${generated}/gen_fault_module_000.cpp" "${generated}/table.cpp")
   add_custom_command(OUTPUT ${units}
+    BYPRODUCTS "${generated}/lift_report.txt"
     COMMAND "${CMAKE_COMMAND}" -E env "PATH=$<TARGET_FILE_DIR:recomp_image>;$ENV{PATH}"
       "$<TARGET_FILE:recomp_lift>" --exe "${image}" --symbols "${root}/exe-symbols"
       --manifest "${root}/empty.manifest" --module "${dll}" --symbols "${root}/dll-symbols"

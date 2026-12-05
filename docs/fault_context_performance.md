@@ -209,3 +209,67 @@ faultable instruction. Differential tests should force faults at range
 edges, protection changes in another thread, aliased inputs, and
 fallback after a failed guard. Also measure guard/lease overhead on short
 loops. This pass does not ship such a region fast path.
+
+## Application follow-up
+
+Two downstream PE32 workloads were rebuilt with explicit `precise` and
+`fast` lifts and the same Windows x64 runtime. These measurements are
+separate from the kernel timings and the earlier launch-only pilot
+comparison above.
+
+- A rendered legacy DirectDraw application used its scripted input
+  sequence, a 640×480 guest back buffer and SDL_GPU/Vulkan on an RTX 3060.
+  PresentMon 2.6.1 recorded Windows presentation events for the launcher
+  process. Frame statistics use the interval from 15 to 45 seconds after
+  launch, including submitted frames that the compositor dropped.
+  Startup is measured from process launch to the first submitted present;
+  it does not measure time to a playable scene. CPU time is the sum of
+  process kernel and user time from `GetProcessTimes`, divided by wall
+  time and the 14 logical processors for whole-machine utilization.
+  Each run used a fresh user overlay and a 45-second observation window.
+  The launcher was stopped by the harness after the window, so survival
+  does not establish orderly shutdown or long-session stability.
+- The non-rendering application pilot checks 128 lifted methods,
+  initialization and copy paths, startup buffers, ABI behavior, and
+  offline networking. It measures launch through completion of the
+  checks; it has no frame metrics. Its full startup scope was rejected
+  by the current lifter because the supplied manifest contains a
+  multi-target `return_jump`, where the lifter requires a single target.
+  The full application's loading and rendering timings are unavailable.
+
+Rendered workload, medians of three runs per mode (ranges in brackets
+where useful):
+
+| Metric | Precise | Fast |
+| --- | ---: | ---: |
+| Submitted frame interval, p50 | 8.62 ms | 5.81 ms |
+| Submitted frame interval, p95 | 10.71 ms | 6.82 ms |
+| Submitted frame interval, p99 | 11.73 ms | 7.20 ms |
+| Displayed frame interval, p50 | 10.00 ms | 10.00 ms |
+| Displayed frame interval, p95 | 10.15 ms [10.09–50.00] | 29.99 ms [10.05–989.98] |
+| Dropped submissions | 30.6% [10.8–61.9] | 74.5% [36.0–91.8] |
+| Launch to first present | 503 ms [492–897] | 509 ms [495–524] |
+| Process CPU time per 45 s | 43.16 s | 43.14 s |
+| Whole-machine CPU utilization | 6.85% | 6.85% |
+| Finished the observation window | 3/3 | 3/3 |
+
+Fast mode shortened the median submitted-frame interval by 33% at
+similar CPU utilization. The median displayed interval was unchanged,
+and the compositor dropped more fast-mode submissions with widely
+varying display tails. This does not show smoother display output.
+Startup ranges overlap. The comparison is not a like-for-like render
+of one fixed scene because the input sequence is wall-clock driven.
+
+The non-rendering pilot passed all nine measured launches per mode.
+Launch through completion was 314.97 ms in precise mode and 313.41 ms in
+fast mode, with overlapping ranges (306.58–320.89 and 300.94–322.66 ms).
+Median process CPU time was 312.50 ms in both modes. These short runs
+include launch and image mapping and do not establish long-session
+stability or a speedup.
+
+The multi-module regression separately checks build integration. It
+generates one table from a PE32 EXE and a PE32 DLL, builds both modes via
+`recomp_add_lifted`, and makes a DLL export fault. Precise mode confirms
+the exception PC lies in the DLL and retries the load; fast mode confirms
+both generated units omit snapshots and the process exits with the
+expected fault address.
